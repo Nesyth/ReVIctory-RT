@@ -148,6 +148,13 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::bvh_page_reuse() {
             bytes.extend_from_slice(b"VICTORY_BVH_PAGE_REUSE=0");
         }
+        // The card's own node test (`VICTORY_BVH_HW=1`), likewise only when set.
+        if victory_shader::emit::bvh_hardware_asked() {
+            bytes.extend_from_slice(b"VICTORY_BVH_HW=1");
+            if let Some(boxes) = victory_shader::emit::bvh_hardware_kind() {
+                bytes.extend_from_slice(if boxes { b"KIND=box" } else { b"KIND=tri" });
+            }
+        }
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.
         if let Some(form) = victory_shader::emit::legacy_mul_key() {

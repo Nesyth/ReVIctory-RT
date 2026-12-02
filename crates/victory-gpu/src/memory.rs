@@ -284,6 +284,8 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// The GPU address of the BVH arena pool (copy 1), or 0 without one.
+    pub(crate) arena: u64,
 }
 
 impl Memory {
@@ -323,6 +325,8 @@ impl Memory {
                 pool = 0,
                 slot = 0,
                 size_mb = ARENA_POOL_BYTES >> 20,
+                // SAFETY: a live buffer.
+                gpu = format_args!("{:#x}", unsafe { arena_pools[0].buffer.GetGPUVirtualAddress() }),
                 "title memory by address: unified reserved arena pool ready (VICTORY_BVH_ONE_ARENA)"
             );
         }
@@ -1420,8 +1424,11 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
+    // SAFETY: a live buffer.
+    let arena = m.arena_pools.first().map_or(0, |p| unsafe { p.buffer.GetGPUVirtualAddress() });
     Some(Ready {
         directory: directory.gpu(directory.span().0),
+        arena,
         faults,
         base,
     })

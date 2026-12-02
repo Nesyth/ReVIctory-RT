@@ -2053,9 +2053,15 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{USER_ARENA_ADDRESS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_ARENA_ADDRESS {
+            return memory.map_or(0, |m| m.arena as u32);
+        }
+        if kind == USER_ARENA_ADDRESS + 1 {
+            return memory.map_or(0, |m| (m.arena >> 32) as u32);
         }
         // All of every group, unless the dispatch says otherwise. (A split
         // mesh program's mark says nothing to it: `dispatch_mesh`.)
@@ -2694,6 +2700,14 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_AMD_EXT {
+                    // AMD's intrinsics UAV: the driver takes the instruction
+                    // words and stores nothing; any live buffer will do.
+                    if let Some(m) = &memory {
+                        self.set_root_view(list, compute, param, RootKind::Uav, m.faults);
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     // (The buffer lives as long as the process and the list

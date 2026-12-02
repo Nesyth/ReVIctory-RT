@@ -102,6 +102,24 @@ pub fn early_depth() -> bool {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The root UAV of AMD's shader intrinsics (`VICTORY_BVH_HW`): listed among
+/// the root UAVs as this slot, but bound at AMD's own place, `u0` in
+/// [`AMD_EXT_SPACE`] ([`root_uav_binding`]); the driver does not take the
+/// intrinsics at a place moved with `SetExtensionUavBinding` (it crashes in
+/// pipeline creation, RX 7900 XTX). The driver reads the instruction words
+/// of the compare-exchanges on it; nothing is stored. Bound to any buffer.
+pub const SLOT_AMD_EXT: u8 = 252;
+/// The register space of AMD's shader-intrinsics UAV.
+pub const AMD_EXT_SPACE: u32 = 0x7FFF_0ADE;
+
+/// Where root UAV `slot` is bound: `(register, space)`.
+pub fn root_uav_binding(slot: u8) -> (u32, u32) {
+    if slot == SLOT_AMD_EXT { (0, AMD_EXT_SPACE) } else { (u32::from(slot), ROOT_CBV_SPACE) }
+}
+/// `RootType::Other` code of a user-data dword the host computes: the low 32
+/// bits of the GPU address of the BVH arena pool (copy 1 of [`SLOT_MEMORY`]);
+/// [`USER_ARENA_ADDRESS`] + 1: its bits from 32 up.
+pub const USER_ARENA_ADDRESS: u32 = 0x108;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -475,8 +493,9 @@ impl Shader {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
-        let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
+        let (register, space) = root_uav_binding(slot);
+        let r = self.m.i32(register);
+        let bind = [r, r, self.m.i32(space), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -758,6 +777,7 @@ impl Shader {
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                    let (register, space) = root_uav_binding(slot);
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
                     // rasterizer ordered, no extra properties.
@@ -765,8 +785,8 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(no),
@@ -777,8 +797,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register,
                         dxil_kind: 11,
                     });
                 }

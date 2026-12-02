@@ -172,10 +172,16 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
+    // View memory: known from the runtime without asking Windows. One run of
+    // a committed section (`VICTORY_POOL_COMMIT`) is placed over the heap
+    // opened on the whole section.
+    match cover(start as usize, len as usize) {
+        Cover::None => {}
+        Cover::Run(section, offset) => return place_section(len, section, offset, window),
+        _ => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
     }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
@@ -200,6 +206,70 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             None
         }
     }
+}
+
+/// A heap opened on a whole committed section of the title's page pool and
+/// the buffer placed over all of it, by the section's handle. Shared by every
+/// title buffer and window that is one run of the section.
+struct SectionHeap {
+    section: usize,
+    heap: ID3D12Heap,
+    buffer: ID3D12Resource,
+}
+
+// SAFETY: Direct3D 12 objects are free-threaded.
+unsafe impl Send for SectionHeap {}
+
+static SECTION_HEAPS: std::sync::Mutex<Vec<SectionHeap>> = std::sync::Mutex::new(Vec::new());
+/// Title buffers and windows placed over section heaps, and their bytes.
+static SECTION_PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The heap and buffer of committed section `section` of `bytes`, opened
+/// when first asked for; None if the section is not committed or the host
+/// refuses it.
+fn section_heap(device: &ID3D12Device, section: usize) -> Option<(ID3D12Heap, ID3D12Resource)> {
+    let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = heaps.iter().find(|h| h.section == section) {
+        return Some((h.heap.clone(), h.buffer.clone()));
+    }
+    let bytes = views().sections.iter().find(|s| s.0 == section && s.2).map(|s| s.1)?;
+    let opened = open(device, From::Section(section)).and_then(|heap| place(device, &heap, 0, bytes).map(|buffer| (heap, buffer)));
+    match opened {
+        Ok((heap, buffer)) => {
+            tracing::info!(
+                section = format_args!("{section:#x}"),
+                mb = bytes >> 20,
+                gpu = format_args!("{:#x}", unsafe { buffer.GetGPUVirtualAddress() }),
+                "title page pool section opened as a host heap (VICTORY_POOL_COMMIT): its pages are used in place"
+            );
+            heaps.push(SectionHeap { section, heap: heap.clone(), buffer: buffer.clone() });
+            Some((heap, buffer))
+        }
+        Err(e) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(section = format_args!("{section:#x}"), mb = bytes >> 20, error = %e, "a page pool section not opened as a heap");
+            }
+            None
+        }
+    }
+}
+
+/// [`place_for`] of `len` bytes that are one run of `section` from byte
+/// `offset` on: the section's heap and buffer, the run at its offset.
+fn place_section(len: u64, section: usize, offset: u64, window: bool) -> Option<Placed> {
+    let host = crate::host::host()?;
+    let Some((heap, buffer)) = section_heap(&host.device, section) else {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+    let at = if window { 0 } else { 2 };
+    STATS[at].fetch_add(1, Ordering::Relaxed);
+    STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+    SECTION_PLACED[0].fetch_add(1, Ordering::Relaxed);
+    SECTION_PLACED[1].fetch_add(len, Ordering::Relaxed);
+    Some(Placed { buffer, heap, gpu, bias: offset })
 }
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
@@ -243,12 +313,15 @@ fn say() {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); of them over page pool sections {} ({} MB, {} sections opened); \
+         turned down: {} view memory or not private memory committed whole, {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        SECTION_PLACED[0].load(Ordering::Relaxed),
+        SECTION_PLACED[1].load(Ordering::Relaxed) >> 20,
+        SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).len(),
         s[4],
         s[5],
         s[6],
@@ -363,6 +436,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    // Its heap goes when the last buffer placed over it does.
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.section != section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);

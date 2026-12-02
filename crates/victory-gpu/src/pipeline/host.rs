@@ -556,7 +556,7 @@ impl HostPipeline {
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_AMD_EXT
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
@@ -594,12 +594,17 @@ impl HostPipeline {
                         continue;
                     }
                     out.push((slot, params.len() as u32));
+                    let (register, space) = if uav {
+                        victory_shader::emit::root_uav_binding(slot)
+                    } else {
+                        (u32::from(slot), ROOT_CBV_SPACE)
+                    };
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
+                                ShaderRegister: register,
+                                RegisterSpace: space,
                                 Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                             },
                         },

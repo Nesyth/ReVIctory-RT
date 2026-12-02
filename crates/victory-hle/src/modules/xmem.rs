@@ -727,6 +727,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    if pool_commit() && !on_wine() {
+        return allocate_committed(flags, n, count, pages);
+    }
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -778,6 +781,94 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
+    drop(table);
+    for index in 0..n {
+        // SAFETY: the title passes room for `n` page numbers.
+        unsafe { pages.add(index).write(first + index * FRAMES) };
+    }
+    1
+}
+
+/// `VICTORY_POOL_COMMIT=1`: the title's physical pages in sections made
+/// committed whole, at most [`pool_section_pages`] pages each, so the GPU
+/// side can open every one as a host heap (`OpenExistingHeapFromFileMapping`
+/// takes a committed section under 4 GiB) and use the title's pages in
+/// place, whatever view shows them.
+fn pool_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_POOL_COMMIT").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Pages of one committed pool section (`VICTORY_POOL_SECTION_MB`, 256 by
+/// default, at most 4032: the host opens no heap of 4 GiB on a section).
+/// Small: a heap the card reads pins all of its section in the PC's memory,
+/// and three of 4 GiB ran the host out of memory (0x8007000E, then the
+/// device lost).
+fn pool_section_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_POOL_SECTION_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
+        (mb.clamp(64, 4032) << 20) / PAGE
+    });
+    *PAGES
+}
+
+/// [`XMemAllocatePhysicalPages`] with [`pool_commit`]: the pages in committed
+/// sections of at most [`pool_section_pages`]; all or nothing.
+fn allocate_committed(flags: u64, n: usize, count: *mut usize, pages: *mut usize) -> BOOL {
+    let mut sections = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let take = left.min(pool_section_pages());
+        let size = take * PAGE;
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, take, %error, "XMemAllocatePhysicalPages (committed sections) failed");
+            for (h, _) in sections {
+                // SAFETY: our own handles, never shown to the title.
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+            }
+            // SAFETY: checked non-null by the caller.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        sections.push((handle, take));
+        left -= take;
+    }
+    tracing::debug!(n, sections = sections.len(), flags = format_args!("{flags:#x}"), "XMemAllocatePhysicalPages (committed)");
+    let sections: Vec<Arc<Section>> = sections
+        .into_iter()
+        .map(|(handle, take)| {
+            victory_gpu::title_memory_section(handle as usize, (take * PAGE) as u64, true);
+            let all = take.div_ceil(64);
+            Arc::new(Section {
+                handle,
+                pages: take,
+                window: std::sync::OnceLock::new(),
+                committed: (0..all).map(|_| std::sync::atomic::AtomicU64::new(u64::MAX)).collect(),
+            })
+        })
+        .collect();
+    let mut table = page_table_mut();
+    let first = table.next_page;
+    table.next_page += n * FRAMES;
+    for index in 0..n {
+        let slice = Slice {
+            section: sections[index / pool_section_pages()].clone(),
+            index: index % pool_section_pages(),
+        };
+        table.pages.insert(first + index * FRAMES, slice);
+    }
     drop(table);
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.

@@ -1302,6 +1302,7 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         tracing::info!("host D3D12 device ready");
+        crate::amd_ext::enable(&device);
         // Said once here rather than only as one refusal per pipeline
         // (#168): without these flags nothing the title draws is made.
         if let Some(why) =

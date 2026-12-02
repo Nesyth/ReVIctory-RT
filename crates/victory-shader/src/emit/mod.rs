@@ -141,8 +141,8 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, legacy_mul_key, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, root_uav_binding,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_ARENA_ADDRESS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
 
@@ -231,6 +231,39 @@ pub fn builder_bounds() -> bool {
 pub fn bvh_page_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// Whether `VICTORY_BVH_HW=1` asks for the host card's own ray-tracing node
+/// test (AMD's `IntersectBvhNode` shader intrinsic) on nodes in the BVH arena
+/// pool. Part of the translation: the shader cache keys on it when it is set.
+pub fn bvh_hardware_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_HW").is_some_and(|v| v == "1"))
+}
+
+static BVH_HARDWARE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host says AMD's shader intrinsics are enabled on its device, with the
+/// intrinsics UAV at [`SLOT_AMD_EXT`].
+pub fn set_bvh_hardware_ready(on: bool) {
+    BVH_HARDWARE_READY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_BVH_HW_KIND`: the card's node test on box nodes only (`box`:
+/// Some(true)) or triangle nodes only (`triangle`: Some(false)); unset, both.
+/// Part of the translation: the shader cache keys on it.
+pub fn bvh_hardware_kind() -> Option<bool> {
+    static KIND: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| match std::env::var("VICTORY_BVH_HW_KIND").ok().as_deref() {
+        Some("box") => Some(true),
+        Some("triangle") => Some(false),
+        _ => None,
+    })
+}
+
+/// Whether translations use the card's node test: asked for, and enabled.
+pub fn bvh_hardware() -> bool {
+    bvh_hardware_asked() && BVH_HARDWARE_READY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The f32 denormal mode a translation declares (DXIL's `fp32-denorm-mode`

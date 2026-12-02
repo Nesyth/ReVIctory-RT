@@ -45,8 +45,8 @@ enum NodeAt {
     /// At this byte of a raw buffer of the host.
     Buffer { handle: V, byte: V },
     /// In title memory: the copy's raw view, the byte in it, the node's title
-    /// address, and whether its page had a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    /// address, whether its page had a copy, and the copy's number.
+    Memory { handle: V, byte: V, low: V, high: V, mapped: V, copy: V },
 }
 
 /// The ray operands, as floats.
@@ -190,6 +190,33 @@ impl<'a> Lower<'a> {
             }
             _ => unreachable!(),
         };
+        let card = match at {
+            NodeAt::Memory { byte, mapped, copy, .. } if !cfg!(test) && super::super::bvh_hardware() => {
+                let from = self.cur;
+                let one = self.s.m.i32(1);
+                let pooled = self.s.m.cmp(from, pred::EQ, copy, one);
+                let mut pooled = self.s.m.bin(from, Bin::And, pooled, mapped);
+                if let Some(boxes) = super::super::bvh_hardware_kind() {
+                    let is_box = self.s.m.cmp(from, pred::IUGE, kind, k4);
+                    let wanted = if boxes {
+                        is_box
+                    } else {
+                        let yes = self.s.m.bool(true);
+                        self.s.m.bin(from, Bin::Xor, is_box, yes)
+                    };
+                    pooled = self.s.m.bin(from, Bin::And, pooled, wanted);
+                }
+                let (card_block, emulated) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(from, Term::CondBr(pooled, card_block, emulated));
+                self.cur = card_block;
+                let result = self.bvh_card(byte, kind, &x[1 + usize::from(wide)..], sort);
+                let card_end = self.cur;
+                self.s.m.terminate(card_end, Term::Br(join));
+                self.cur = emulated;
+                Some((result, card_end))
+            }
+            _ => None,
+        };
         // Both box nodes (kinds 4, 5) and triangle nodes (kinds 0..=3) consume
         // bytes 0..63 (one 64-byte cache line): load all 16 dwords once before
         // diverging on `is_box` so mixed box+triangle waves coalesce their node
@@ -218,14 +245,15 @@ impl<'a> Lower<'a> {
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
             let phi = self.s.m.phi(join, i32t);
-            self.s.m.set_phi(
-                phi,
-                vec![
-                    (boxes[k], box_end),
-                    (triangle[k], triangle_end),
-                    (other[k], head),
-                ],
-            );
+            let mut incoming = vec![
+                (boxes[k], box_end),
+                (triangle[k], triangle_end),
+                (other[k], head),
+            ];
+            if let Some((result, card_end)) = card {
+                incoming.push((result[k], card_end));
+            }
+            self.s.m.set_phi(phi, incoming);
             results.push((phi, zero));
         }
         let results = self.end_guarded(gate, &results);
@@ -255,12 +283,14 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
+            let copy = self.s.m.i32(0);
             return NodeAt::Memory {
                 handle,
                 byte: at,
                 low,
                 high,
                 mapped: inside,
+                copy,
             };
         }
         let (copy, base, byte, mapped) = self.memory_lookup(low, high, guard, false);
@@ -271,7 +301,57 @@ impl<'a> Lower<'a> {
             low,
             high,
             mapped,
+            copy,
         }
+    }
+
+    /// The host card's own node test (`VICTORY_BVH_HW`): AMD's
+    /// `IntersectBvhNode` shader intrinsic on the node at `byte` of the BVH
+    /// arena pool (copy 1), whose GPU address the host gives as user data.
+    /// Fourteen compare-exchanges on the intrinsics UAV hand the driver the
+    /// operands (instruction word phase 0), four more take the result (phase
+    /// 1): the node pointer as `address >> 3 | kind`, the ray, and the flags
+    /// (bit 0 sorted boxes, bit 1 barycentrics). Box results are the
+    /// instruction's; a triangle's numerators and denominator come at another
+    /// scale than [`bvh::intersect`]'s, with the same quotients and signs.
+    fn bvh_card(&mut self, byte: V, kind: V, operands: &[V], sort: bool) -> [V; 4] {
+        use crate::emit::{SLOT_AMD_EXT, USER_ARENA_ADDRESS};
+        const INTERSECT_BVH_NODE: u32 = 0x22;
+        let word = |phase: u32| 5 << 28 | phase << 24 | INTERSECT_BVH_NODE;
+        let low = self.host_word(crate::RootType::Other(USER_ARENA_ADDRESS), 0, 0);
+        let high = self.host_word(crate::RootType::Other(USER_ARENA_ADDRESS + 1), 0, 0);
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let zero = self.s.m.i32(0);
+        let base = self.join64(low, high);
+        let offset = self.join64(byte, zero);
+        let address = self.s.m.bin(c, Bin::Add, base, offset);
+        let k3 = self.s.m.int_const(i64t, 3);
+        let pointer = self.s.m.bin(c, Bin::LShr, address, k3);
+        let kind64 = self.join64(kind, zero);
+        let pointer = self.s.m.bin(c, Bin::Or, pointer, kind64);
+        self.s.flags |= flags::INT64;
+        let (pointer_low, pointer_high) = self.split64(pointer);
+        let h = self.s.root_uav_handle(SLOT_AMD_EXT);
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let mut input = vec![pointer_low, pointer_high];
+        input.extend_from_slice(operands);
+        input.push(self.s.m.i32(if sort { 3 } else { 2 }));
+        input.push(zero);
+        let c = self.cur;
+        let phase0 = self.s.m.i32(word(0));
+        for (k, &v) in input.iter().enumerate() {
+            let index = self.s.m.i32(k as u32);
+            self.s.op(c, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &[h, phase0, iu, iu, index, v]);
+        }
+        let phase1 = self.s.m.i32(word(1));
+        let mut out = [zero; 4];
+        for (k, o) in out.iter_mut().enumerate() {
+            let index = self.s.m.i32(k as u32);
+            *o = self.s.op(c, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &[h, phase1, iu, iu, index, zero]);
+        }
+        out
     }
 
     /// The 24 box words of a 128-byte node past its first 64 bytes (its

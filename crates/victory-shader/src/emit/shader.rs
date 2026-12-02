@@ -111,6 +111,18 @@ pub const SLOT_FAULTS: u8 = 253;
 pub const SLOT_AMD_EXT: u8 = 252;
 /// The register space of AMD's shader-intrinsics UAV.
 pub const AMD_EXT_SPACE: u32 = 0x7FFF_0ADE;
+/// The root SRV of the host's ray-tracing structure that mirrors the
+/// title's top level (`VICTORY_RT_SHORTCUT`): a DXR acceleration structure
+/// at `t<SLOT_RT_SCENE>` in [`ROOT_CBV_SPACE`], bound by the host.
+pub const SLOT_RT_SCENE: u8 = 251;
+/// The root UAV of the ray-tracing shortcut's counts
+/// (`VICTORY_RT_SHORTCUT_COUNT=1`): dword 0 queries asked, 1 rays that hit
+/// nothing; bound by the host.
+pub const SLOT_RT_COUNTS: u8 = 250;
+/// `RootType::Other` code of a user-data dword the host computes: the low 32
+/// bits of the title address of the top level [`SLOT_RT_SCENE`] mirrors (0:
+/// none); [`USER_RT_TLAS`] + 1: its bits from 32 up.
+pub const USER_RT_TLAS: u32 = 0x10A;
 
 /// Where root UAV `slot` is bound: `(register, space)`.
 pub fn root_uav_binding(slot: u8) -> (u32, u32) {
@@ -184,6 +196,8 @@ pub(crate) mod flags {
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// `RaytracingTier1_1` (ray queries); feature bit 0x10_0000.
+    pub const RAYTRACING: u64 = 1 << 25;
 }
 
 pub(crate) struct Types {
@@ -311,6 +325,10 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Of `root_srvs`, those that are ray-tracing acceleration structures.
+    pub root_scenes: Vec<u8>,
+    /// The ray query of the shader, made in the entry block.
+    ray_query: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -370,6 +388,8 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            root_scenes: Vec::new(),
+            ray_query: None,
             flags: 0,
             nonuniform_handles: 0,
             zero_tests: 0,
@@ -485,6 +505,40 @@ impl Shader {
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
         h
+    }
+
+    /// The handle of the root SRV of root parameter `slot` that is a DXR
+    /// acceleration structure ([`SLOT_RT_SCENE`]).
+    pub fn root_scene_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // Resource kind 16: RTAccelerationStructure.
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING;
+        self.root_srvs.push((slot, h));
+        self.root_scenes.push(slot);
+        h
+    }
+
+    /// The shader's ray query (`AllocateRayQuery`, in the entry block): its
+    /// fixed flags force every triangle opaque, end at the first hit and skip
+    /// procedural primitives (0x205).
+    pub fn ray_query(&mut self) -> V {
+        if let Some(q) = self.ray_query {
+            return q;
+        }
+        let fixed = self.m.i32(0x205);
+        let block = self.entry;
+        let q = self.op(block, "allocateRayQuery", Attr::NoUnwind, self.t.i32, 178, &[fixed]);
+        self.ray_query = Some(q);
+        q
     }
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
@@ -745,6 +799,36 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    if self.root_scenes.contains(&slot) {
+                        // As DXC declares one: kind 16, and the extra
+                        // properties it gives (tag 0, 4).
+                        let ty = self
+                            .m
+                            .named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let scene = self.m.undef(p);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        let extra = self.m.md_node(extra);
+                        let ops = vec![
+                            Some(i32c(&mut self, n as u32)),
+                            Some(self.m.md_value(scene)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 16)),
+                            Some(i32c(&mut self, 0)),
+                            Some(extra),
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 4,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: 16,
+                        });
+                        continue;
+                    }
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -1024,6 +1108,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::RAYTRACING != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

@@ -97,6 +97,8 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 #[cfg(windows)]
+mod rtmirror;
+#[cfg(windows)]
 mod commit;
 pub mod resource;
 pub mod root;
@@ -170,6 +172,8 @@ pub fn borderless() -> bool {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+#[cfg(windows)]
+pub use rtmirror::{RtBuild, RtGeometry, build as rt_mirror_build, copy as rt_mirror_copy, on as rt_mirror_on, rehydrate as rt_mirror_rehydrate};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

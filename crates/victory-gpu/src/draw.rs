@@ -486,6 +486,10 @@ pub(crate) struct State {
     /// What the host list holds in each root parameter of our root
     /// signatures, graphics and compute ([`HostArgs`]).
     host_args: [HostArgs; 2],
+    /// The mirrored top level the dispatch being bound traces
+    /// (`rtmirror::scene`, read once a dispatch: its user data and its view
+    /// must name the same one).
+    rt_scene: Option<(u64, u64)>,
     /// The resources its fresh tables show (`crate::descriptor::host::Held`).
     held: crate::descriptor::host::Held,
     /// Its dynamic slots made so: made null before they are given back.
@@ -2063,6 +2067,11 @@ impl State {
         if kind == USER_ARENA_ADDRESS + 1 {
             return memory.map_or(0, |m| (m.arena >> 32) as u32);
         }
+        if kind == victory_shader::emit::USER_RT_TLAS || kind == victory_shader::emit::USER_RT_TLAS + 1 {
+            // The top level the scene SRV mirrors (0: none, no shortcut).
+            let tlas = self.rt_scene.map_or(0, |s| s.0);
+            return if kind == victory_shader::emit::USER_RT_TLAS { tlas as u32 } else { (tlas >> 32) as u32 };
+        }
         // All of every group, unless the dispatch says otherwise. (A split
         // mesh program's mark says nothing to it: `dispatch_mesh`.)
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X || kind == victory_shader::emit::USER_MESH_SPLIT {
@@ -2580,6 +2589,12 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // The mirrored top level it may trace, once for the dispatch.
+            self.rt_scene = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_SCENE) {
+                crate::rtmirror::bound(crate::rtmirror::scene())
+            } else {
+                None
+            };
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
@@ -2650,6 +2665,20 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_RT_SCENE {
+                        // Ours: the host's mirror of the title's top level
+                        // (`rtmirror.rs`). Without one the shader is told no
+                        // top level (user data 0) and never traces: any live
+                        // buffer is bound.
+                        match (self.rt_scene, crate::rtmirror::blank(), &memory) {
+                            (Some((_, gpu)), _, _) | (None, Some(gpu), _) => {
+                                self.set_root_view(list, compute, param, RootKind::Srv, gpu)
+                            }
+                            (None, None, Some(m)) => self.set_root_view(list, compute, param, RootKind::Srv, m.directory),
+                            (None, None, None) => once!("a shader traces the host's mirror without title memory by address"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -2705,6 +2734,15 @@ impl State {
                     // words and stores nothing; any live buffer will do.
                     if let Some(m) = &memory {
                         self.set_root_view(list, compute, param, RootKind::Uav, m.faults);
+                    }
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_RT_COUNTS {
+                    // Ours: the ray-tracing shortcut's counts.
+                    match (crate::rtmirror::counts_gpu(), &memory) {
+                        (Some(gpu), _) => self.set_root_view(list, compute, param, RootKind::Uav, gpu),
+                        (None, Some(m)) => self.set_root_view(list, compute, param, RootKind::Uav, m.faults),
+                        (None, None) => {}
                     }
                     continue;
                 }

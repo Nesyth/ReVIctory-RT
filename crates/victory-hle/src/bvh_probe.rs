@@ -331,7 +331,52 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
     let original = ORIGINAL[0].load(Ordering::Relaxed);
     // SAFETY: the DLL's export of this signature, bound before the title ran.
     let f: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
-    f(this, list, count, descs)
+    f(this, list, count, descs);
+    #[cfg(windows)]
+    if victory_gpu::rt_mirror_on() && !descs.is_null() && count < 1 << 20 {
+        // SAFETY: as above.
+        let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+        victory_gpu::rt_mirror_build(list, &mirror_builds(all));
+    }
+}
+
+/// The builds of a batch as the host mirrors take them (`VICTORY_RT_MIRROR`);
+/// bottom levels with boxes instead of triangles are left out.
+#[cfg(windows)]
+fn mirror_builds(all: &[BatchedDesc2]) -> Vec<victory_gpu::RtBuild> {
+    let mut out = Vec::with_capacity(all.len());
+    for d in all {
+        let i = &d.desc.inputs;
+        // SAFETY: the title's descriptions, valid for the call.
+        let g = unsafe { geometries(i) };
+        if i.kind != TOP && (g.is_empty() || g.iter().any(|g| g.kind != TRIANGLES)) {
+            continue;
+        }
+        out.push(victory_gpu::RtBuild {
+            dest: d.desc.dest,
+            top: i.kind == TOP,
+            flags: i.flags,
+            source: d.desc.source,
+            instances: if i.kind == TOP { i.descs } else { 0 },
+            count: i.count,
+            layout: i.layout,
+            geometries: g
+                .iter()
+                .map(|g| victory_gpu::RtGeometry {
+                    flags: g.flags,
+                    transform: g.transform,
+                    index_format: g.index_format,
+                    vertex_format: g.vertex_format,
+                    index_count: g.index_count,
+                    vertex_count: g.vertex_count,
+                    index_buffer: g.index_buffer,
+                    vertex_start: g.vertex_start,
+                    vertex_stride: g.vertex_stride,
+                })
+                .collect(),
+        });
+    }
+    out
 }
 
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
@@ -339,7 +384,9 @@ extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: 
     let original = ORIGINAL[1].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: CopyFn = unsafe { std::mem::transmute::<usize, CopyFn>(original) };
-    f(this, list, dest, source, mode)
+    f(this, list, dest, source, mode);
+    #[cfg(windows)]
+    victory_gpu::rt_mirror_copy(list, dest, source);
 }
 
 extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const BuildDesc, sizes: *const u64) -> i32 {
@@ -350,7 +397,71 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const
     let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: RehydrateFn = unsafe { std::mem::transmute::<usize, RehydrateFn>(original) };
-    f(this, list, count, descs, sizes)
+    let result = f(this, list, count, descs, sizes);
+    #[cfg(windows)]
+    if victory_gpu::rt_mirror_on() && !descs.is_null() && !sizes.is_null() && count < 1 << 20 {
+        // SAFETY: the title passes `count` descriptions and sizes, valid for the call.
+        let (all, sizes) = unsafe { (std::slice::from_raw_parts(descs, count as usize), std::slice::from_raw_parts(sizes, count as usize)) };
+        rehydrations_said(all, sizes);
+        // Their vertex and index memory is the packed form (indices past the
+        // vertex count): the host walks the unpacked nodes, with room for the
+        // triangles the descriptions count.
+        let structures: Vec<(u64, u64)> = all
+            .iter()
+            .map(|d| {
+                // SAFETY: the title's descriptions, valid for the call.
+                let triangles: u64 = unsafe { geometries(&d.inputs) }
+                    .iter()
+                    .filter(|g| g.kind == TRIANGLES)
+                    .map(|g| u64::from(if g.index_format == NO_INDICES { g.vertex_count } else { g.index_count }) / 3)
+                    .sum();
+                (d.dest, triangles)
+            })
+            .collect();
+        victory_gpu::rt_mirror_rehydrate(list, &structures);
+    }
+    result
+}
+
+/// The first rehydrations, said once each (what the host mirrors take them
+/// for: the structure's address and its size in bytes).
+#[cfg(windows)]
+fn rehydrations_said(all: &[BuildDesc], sizes: &[u64]) {
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    for (d, &size) in all.iter().zip(sizes) {
+        if SAID.fetch_add(1, Ordering::Relaxed) >= 12 {
+            return;
+        }
+        let i = &d.inputs;
+        // SAFETY: the title's description, valid for the call.
+        for g in unsafe { geometries(i) }.iter().take(2) {
+            tracing::info!(
+                "structure builder (VICTORY_RT_MIRROR): rehydration geometry kind {} flags {:#x} transform {:#x} formats vertex {} index {} counts vertex {} index {} index buffer {:#x} vertices {:#x} stride {}",
+                g.kind,
+                g.flags,
+                g.transform,
+                g.vertex_format,
+                g.index_format,
+                g.vertex_count,
+                g.index_count,
+                g.index_buffer,
+                g.vertex_start,
+                g.vertex_stride
+            );
+        }
+        tracing::info!(
+            "structure builder (VICTORY_RT_MIRROR): rehydration dest {:#x} size {size} ({:#x}); inputs kind {} flags {:#x} count {} layout {} descs {:#x}; source {:#x} scratch {:#x}",
+            d.dest,
+            size,
+            i.kind,
+            i.flags,
+            i.count,
+            i.layout,
+            i.descs,
+            d.source,
+            d.scratch
+        );
+    }
 }
 
 /// Our wrapper of export `name` of `dll` found at `address`, if the probe

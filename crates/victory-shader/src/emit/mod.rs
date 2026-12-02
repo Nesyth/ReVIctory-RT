@@ -141,7 +141,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, legacy_mul_key, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, root_uav_binding,
+    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RT_COUNTS, SLOT_RT_SCENE, SLOT_STRIDES, USER_RT_TLAS, root_uav_binding,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_ARENA_ADDRESS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
@@ -259,6 +259,30 @@ pub fn bvh_hardware_kind() -> Option<bool> {
         Some("triangle") => Some(false),
         _ => None,
     })
+}
+
+/// The shortcut's code version, in the shader cache's key with it (bump on
+/// any change of what `intersect.rs` emits for it: the translator's own
+/// version does not move with it).
+pub const RT_SHORTCUT_VERSION: u32 = 4;
+
+/// `VICTORY_RT_SHORTCUT=1`: at the root of a top level the host mirrors
+/// (`victory-gpu` `rtmirror.rs`), a node test asks the host's ray tracing
+/// whether the ray hits anything at all, and a ray that hits nothing ends
+/// there (the root's test returns no children). The mirror holds every
+/// triangle the title's structures hold, opaque or not, so the title's own
+/// traversal would find no hit either. Part of the translation: the shader
+/// cache keys on it.
+pub fn rt_shortcut() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_SHORTCUT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_RT_SHORTCUT_COUNT=1`: the shortcut counts its queries and the
+/// rays that hit nothing ([`SLOT_RT_COUNTS`]). Part of the translation.
+pub fn rt_shortcut_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_SHORTCUT_COUNT").is_some_and(|v| v == "1"))
 }
 
 /// Whether translations use the card's node test: asked for, and enabled.

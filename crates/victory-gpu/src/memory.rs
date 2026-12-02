@@ -1220,6 +1220,19 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// The GPU addresses of the directory of title memory by address and of
+/// the BVH arena pool (copy 1; 0 without one), once there is title memory
+/// by address.
+#[cfg(windows)]
+pub(crate) fn directory_and_arena() -> Option<(u64, u64)> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.as_ref()?;
+    let directory = &m.directory.1;
+    // SAFETY: a live buffer.
+    let arena = m.arena_pools.first().map_or(0, |p| unsafe { p.buffer.GetGPUVirtualAddress() });
+    Some((directory.gpu(directory.span().0), arena))
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the

@@ -190,6 +190,15 @@ impl<'a> Lower<'a> {
             }
             _ => unreachable!(),
         };
+        // `VICTORY_RT_SHORTCUT`: at the root of the top level the host
+        // mirrors, a ray its mirror does not hit at all gets no children.
+        let none = self.s.m.i32(0xffff_ffff);
+        let shortcut = match at {
+            NodeAt::Memory { low, high, .. } if !cfg!(test) && super::super::rt_shortcut() => {
+                Some(self.bvh_shortcut(low, high, kind, &ray, k4, join))
+            }
+            _ => None,
+        };
         let card = match at {
             NodeAt::Memory { byte, mapped, copy, .. } if !cfg!(test) && super::super::bvh_hardware() => {
                 let from = self.cur;
@@ -253,6 +262,9 @@ impl<'a> Lower<'a> {
             if let Some((result, card_end)) = card {
                 incoming.push((result[k], card_end));
             }
+            if let Some(from) = shortcut {
+                incoming.push((none, from));
+            }
             self.s.m.set_phi(phi, incoming);
             results.push((phi, zero));
         }
@@ -261,6 +273,92 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// `VICTORY_RT_SHORTCUT` (`crate::emit::rt_shortcut`): when the node at
+    /// `low`/`high` is a box node and the root of the top level the host
+    /// mirrors (its title address is user data [`USER_RT_TLAS`]; the root's
+    /// pointer is the structure's dword 12, relative to it), the host's ray
+    /// query on the mirror ([`SLOT_RT_SCENE`]) is asked whether the ray hits
+    /// anything between 0 and its extent. Returns the block that goes to
+    /// `join` when it does not (the caller gives the root's test no
+    /// children there); the code goes on in `self.cur` otherwise.
+    ///
+    /// [`USER_RT_TLAS`]: crate::emit::USER_RT_TLAS
+    /// [`SLOT_RT_SCENE`]: crate::emit::SLOT_RT_SCENE
+    fn bvh_shortcut(&mut self, low: V, high: V, kind: V, ray: &Ray, k4: V, join: usize) -> usize {
+        use crate::emit::{SLOT_RT_SCENE, USER_RT_TLAS};
+        let tl = self.host_word(crate::RootType::Other(USER_RT_TLAS), 0, 0);
+        let th = self.host_word(crate::RootType::Other(USER_RT_TLAS + 1), 0, 0);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let any = self.s.m.bin(c, Bin::Or, tl, th);
+        let set = self.s.m.cmp(c, pred::NE, any, zero);
+        let same = self.s.m.cmp(c, pred::EQ, high, th);
+        let delta = self.s.m.bin(c, Bin::Sub, low, tl);
+        let range = self.s.m.i32(64 << 20);
+        let near = self.s.m.cmp(c, pred::IULT, delta, range);
+        let is_box = self.s.m.cmp(c, pred::IUGE, kind, k4);
+        let a = self.s.m.bin(c, Bin::And, set, same);
+        let b = self.s.m.bin(c, Bin::And, near, is_box);
+        let candidate = self.s.m.bin(c, Bin::And, a, b);
+        let (check, query, after) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(candidate, check, after));
+        // The root's pointer, from the structure's header.
+        self.cur = check;
+        let header = self.bvh_memory(tl, th, None);
+        let words = self.bvh_node_words(header, None, 48, 1);
+        let c2 = self.cur;
+        let (mask, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
+        let root = self.s.m.bin(c2, Bin::And, words[0], mask);
+        let root = self.s.m.bin(c2, Bin::Shl, root, k3);
+        let root = self.s.m.bin(c2, Bin::Add, tl, root);
+        let is_root = self.s.m.cmp(c2, pred::EQ, root, low);
+        self.s.m.terminate(c2, Term::CondBr(is_root, query, after));
+        // The host's ray query: any triangle, opaque or not, ends it.
+        self.cur = query;
+        let q = self.s.ray_query();
+        let scene = self.s.root_scene_handle(SLOT_RT_SCENE);
+        let (flags, everything, tmin) = (self.s.m.i32(0), self.s.m.i32(0xff), self.s.m.f32(0));
+        let void = self.s.t.void;
+        let args = [
+            q,
+            scene,
+            flags,
+            everything,
+            ray.origin[0],
+            ray.origin[1],
+            ray.origin[2],
+            tmin,
+            ray.direction[0],
+            ray.direction[1],
+            ray.direction[2],
+            ray.extent,
+        ];
+        self.s.op(query, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        let i1 = self.s.t.i1;
+        self.s.op(query, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[q]);
+        let i32t = self.s.t.i32;
+        // CommittedStatus: 0 nothing committed.
+        let status = self.s.op(query, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[q]);
+        let missed = self.s.m.cmp(query, pred::EQ, status, zero);
+        if super::super::rt_shortcut_count() {
+            // Counts: dword 0 every query, dword 1 the rays that hit nothing.
+            let h = self.s.root_uav_handle(crate::emit::SLOT_RT_COUNTS);
+            let (iu, one, four) = (self.s.m.undef(i32t), self.s.m.i32(1), self.s.m.i32(4));
+            let miss_one = self.s.m.select(query, missed, one, zero);
+            self.s.op(query, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, zero, iu, iu, one]);
+            self.s.op(query, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, four, iu, iu, miss_one]);
+        }
+        self.s.m.terminate(query, Term::Br(after));
+        self.cur = after;
+        let no = self.s.m.bool(false);
+        let miss = self.s.m.phi(after, i1);
+        self.s.m.set_phi(miss, vec![(no, c), (no, c2), (missed, query)]);
+        let go_on = self.s.m.new_block();
+        self.s.m.terminate(after, Term::CondBr(miss, join, go_on));
+        self.cur = go_on;
+        after
     }
 
     /// Title memory at `low`/`high` for a node's bytes: one non-uniform heap

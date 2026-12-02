@@ -155,6 +155,16 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(if boxes { b"KIND=box" } else { b"KIND=tri" });
             }
         }
+        // The ray-tracing shortcut (`VICTORY_RT_SHORTCUT=1`), likewise only when set.
+        if victory_shader::emit::rt_shortcut() {
+            // With the shortcut's own version: its code changes without the
+            // translator's version.
+            bytes.extend_from_slice(b"VICTORY_RT_SHORTCUT=1 v");
+            bytes.extend_from_slice(&victory_shader::emit::RT_SHORTCUT_VERSION.to_le_bytes());
+            if victory_shader::emit::rt_shortcut_count() {
+                bytes.extend_from_slice(b"COUNT=1");
+            }
+        }
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.
         if let Some(form) = victory_shader::emit::legacy_mul_key() {

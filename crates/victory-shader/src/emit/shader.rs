@@ -115,6 +115,11 @@ pub const AMD_EXT_SPACE: u32 = 0x7FFF_0ADE;
 /// title's top level (`VICTORY_RT_SHORTCUT`): a DXR acceleration structure
 /// at `t<SLOT_RT_SCENE>` in [`ROOT_CBV_SPACE`], bound by the host.
 pub const SLOT_RT_SCENE: u8 = 251;
+/// The root SRVs of the host's top-level mirrors a native walk
+/// (`crate::rtpatch`) may trace, in order; the first is [`SLOT_RT_SCENE`].
+/// Their title addresses are user data [`USER_RT_TLAS`] + 2 k (low dword)
+/// and + 2 k + 1.
+pub const SLOT_RT_SCENES: [u8; 4] = [251, 249, 248, 247];
 /// The root UAV of the ray-tracing shortcut's counts
 /// (`VICTORY_RT_SHORTCUT_COUNT=1`): dword 0 queries asked, 1 rays that hit
 /// nothing; bound by the host.

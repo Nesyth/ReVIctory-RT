@@ -251,6 +251,9 @@ pub fn track(
                 Ok(())
             };
             match &inst.fields {
+                // The host ray query's marker (`crate::rtpatch`): no descriptor.
+                Fields::Image { cache, .. }
+                    if inst.name().starts_with("image_bvh") && cache.glc && crate::emit::rt_native() => {}
                 Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose

@@ -180,6 +180,25 @@ static SCENE: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 /// Frames after a top level's first build before shaders trace it.
 const SETTLE_FRAMES: u64 = 3;
 
+/// The top levels mirrored lately: title address, mirror, first build's
+/// frame, last build's frame, instances.
+static TOPS_LATELY: Mutex<Vec<(u64, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Up to four mirrored top levels a native walk may trace (built within the
+/// last frames, their first build surely run), most instances first.
+pub(crate) fn scenes() -> [Option<(u64, u64)>; 4] {
+    let frame = crate::frame::current();
+    let mut lately: Vec<(u64, u64, u64)> = TOPS_LATELY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|t| frame >= t.2 + SETTLE_FRAMES && t.3 + 8 >= frame)
+        .map(|t| (t.0, t.1, t.4))
+        .collect();
+    lately.sort_by(|a, b| b.2.cmp(&a.2));
+    std::array::from_fn(|k| lately.get(k).map(|t| (t.0, t.1)))
+}
+
 /// Dispatches bound with a scene, and without.
 static BOUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -1184,6 +1203,18 @@ fn mirror_top(device: &ID3D12Device, device5: &ID3D12Device5, list4: &ID3D12Grap
     unsafe { list4.BuildRaytracingAccelerationStructure(&desc, None) };
     uav_barrier(list4);
     drop(guard);
+    {
+        let frame = crate::frame::current();
+        let mut lately = TOPS_LATELY.lock().unwrap_or_else(|e| e.into_inner());
+        lately.retain(|t| t.3 + 64 >= frame && t.0 != b.dest || t.0 == b.dest && t.1 == tlas);
+        match lately.iter_mut().find(|t| t.0 == b.dest) {
+            Some(t) => {
+                t.3 = frame;
+                t.4 = n;
+            }
+            None => lately.push((b.dest, tlas, first, frame, n)),
+        }
+    }
     {
         // The scene: the top level with the most instances built lately (the
         // title builds several a frame; the small ones are not the world).

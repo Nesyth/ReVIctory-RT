@@ -130,6 +130,9 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    // Known trace programs' walks on the host's ray queries (`VICTORY_RT_NATIVE`).
+    let patched = crate::rtpatch::patch(code);
+    let code = patched.as_deref().unwrap_or(code);
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };

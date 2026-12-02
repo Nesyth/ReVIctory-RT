@@ -89,6 +89,28 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
+                // `VICTORY_SHADER_INFO_ONLY=<hash>,<hash>`: only those containers
+                // (16 hex digits, as a run's log names them); with
+                // `VICTORY_SHADER_INFO_DUMP=<folder>` their native programs are
+                // written there as `<hash>-<n>.bin`.
+                let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_INFO_ONLY")
+                    .ok()
+                    .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
+                if let Some(only) = &only {
+                    let hash = blake3::hash(&bytes).to_hex();
+                    if !only.iter().any(|h| hash.starts_with(h.as_str())) {
+                        continue;
+                    }
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_INFO_DUMP")
+                        && let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC))
+                        && let Ok(programs) = native_programs(dxil.data)
+                    {
+                        for (k, n) in programs.iter().enumerate() {
+                            let file = std::path::Path::new(&dir).join(format!("{}-{k}.bin", &hash[..16]));
+                            let _ = std::fs::write(file, &n.code);
+                        }
+                    }
+                }
                 found_here += 1;
                 t.containers += 1;
                 let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));

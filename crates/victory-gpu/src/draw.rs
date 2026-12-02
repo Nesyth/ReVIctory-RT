@@ -490,6 +490,9 @@ pub(crate) struct State {
     /// (`rtmirror::scene`, read once a dispatch: its user data and its view
     /// must name the same one).
     rt_scene: Option<(u64, u64)>,
+    /// The mirrored top levels a native walk may trace (`rtmirror::scenes`),
+    /// read once a dispatch as `rt_scene`.
+    rt_scenes: [Option<(u64, u64)>; 4],
     /// The resources its fresh tables show (`crate::descriptor::host::Held`).
     held: crate::descriptor::host::Held,
     /// Its dynamic slots made so: made null before they are given back.
@@ -2067,10 +2070,12 @@ impl State {
         if kind == USER_ARENA_ADDRESS + 1 {
             return memory.map_or(0, |m| (m.arena >> 32) as u32);
         }
-        if kind == victory_shader::emit::USER_RT_TLAS || kind == victory_shader::emit::USER_RT_TLAS + 1 {
-            // The top level the scene SRV mirrors (0: none, no shortcut).
-            let tlas = self.rt_scene.map_or(0, |s| s.0);
-            return if kind == victory_shader::emit::USER_RT_TLAS { tlas as u32 } else { (tlas >> 32) as u32 };
+        if (victory_shader::emit::USER_RT_TLAS..victory_shader::emit::USER_RT_TLAS + 8).contains(&kind) {
+            // The top levels the scene SRVs mirror (0: none; slot 0 is the
+            // shortcut's scene too).
+            let k = ((kind - victory_shader::emit::USER_RT_TLAS) / 2) as usize;
+            let tlas = if k == 0 { self.rt_scene.or(self.rt_scenes[0]) } else { self.rt_scenes[k] }.map_or(0, |s| s.0);
+            return if (kind - victory_shader::emit::USER_RT_TLAS) % 2 == 0 { tlas as u32 } else { (tlas >> 32) as u32 };
         }
         // All of every group, unless the dispatch says otherwise. (A split
         // mesh program's mark says nothing to it: `dispatch_mesh`.)
@@ -2595,6 +2600,11 @@ impl State {
             } else {
                 None
             };
+            self.rt_scenes = if t.host.root_srvs.iter().any(|s| victory_shader::emit::SLOT_RT_SCENES[1..].contains(s)) {
+                crate::rtmirror::scenes()
+            } else {
+                [None; 4]
+            };
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
@@ -2665,12 +2675,13 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_RT_SCENE {
-                        // Ours: the host's mirror of the title's top level
+                    if srv && let Some(k) = victory_shader::emit::SLOT_RT_SCENES.iter().position(|&s| s == slot) {
+                        // Ours: the host's mirrors of the title's top levels
                         // (`rtmirror.rs`). Without one the shader is told no
-                        // top level (user data 0) and never traces: any live
-                        // buffer is bound.
-                        match (self.rt_scene, crate::rtmirror::blank(), &memory) {
+                        // top level (user data 0) and never traces: an empty
+                        // one (or any live buffer) is bound.
+                        let scene = if k == 0 { self.rt_scene.or(self.rt_scenes[0]) } else { self.rt_scenes[k] };
+                        match (scene, crate::rtmirror::blank(), &memory) {
                             (Some((_, gpu)), _, _) | (None, Some(gpu), _) => {
                                 self.set_root_view(list, compute, param, RootKind::Srv, gpu)
                             }

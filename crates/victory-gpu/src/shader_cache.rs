@@ -165,6 +165,11 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"COUNT=1");
             }
         }
+        // Native walks (`VICTORY_RT_NATIVE=1`), with their own version.
+        if victory_shader::emit::rt_native() {
+            bytes.extend_from_slice(b"VICTORY_RT_NATIVE=1 v");
+            bytes.extend_from_slice(&victory_shader::emit::RT_NATIVE_VERSION.to_le_bytes());
+        }
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.
         if let Some(form) = victory_shader::emit::legacy_mul_key() {

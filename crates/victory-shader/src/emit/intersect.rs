@@ -60,6 +60,12 @@ struct Ray {
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        if let Fields::Image { cache, .. } = &inst.fields
+            && cache.glc
+            && super::super::rt_native()
+        {
+            return self.bvh_query(inst, b, i);
+        }
         let Fields::Image {
             data,
             addr,
@@ -359,6 +365,106 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(after, Term::CondBr(miss, join, go_on));
         self.cur = go_on;
         after
+    }
+
+    /// The host ray query's marker (`crate::rtpatch`, `VICTORY_RT_NATIVE`):
+    /// `image_bvh64_intersect_ray` with `glc`, addresses `[tmin, -, tmax,
+    /// origin x3, direction x3, -, -, -]`, resource words (the top level's
+    /// address as the program holds it: low dword, high byte; ray flags;
+    /// instance mask). One DXR ray query on the host's mirror of that top
+    /// level (the scene slot whose title address it is: user data
+    /// `USER_RT_TLAS + 2 k`), first hit, every triangle opaque. Result dword
+    /// 0: 0 nothing, 1 a triangle, `0xFFFFFFFF` no mirror of that top level;
+    /// dword 1: the hit distance.
+    fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        use crate::emit::{SLOT_RT_SCENES, USER_RT_TLAS};
+        let Fields::Image { data, addr, rsrc, .. } = &inst.fields else { unreachable!() };
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        if regs.len() != 12 {
+            return Err("a host ray query's operands");
+        }
+        let Operand::Vector { reg: dst, .. } = *data else {
+            return Err("a host ray query's result");
+        };
+        let Operand::Scalar { code, .. } = *rsrc else {
+            return Err("a host ray query's top level not in SGPRs");
+        };
+        let guard = self.guard(b, i)?;
+        let mut x = Vec::with_capacity(12);
+        for &r in &regs {
+            let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
+            x.push(self.i32_of(v)?);
+        }
+        let mut w = Vec::with_capacity(4);
+        for k in 0..4u8 {
+            let v = inst.read(Reg::S(code + k)).ok_or("an unread operand")?;
+            w.push(self.i32_of(v)?);
+        }
+        // The scenes' title addresses, in the entry's user data.
+        let scenes: Vec<(V, V)> = (0..SLOT_RT_SCENES.len() as u32)
+            .map(|k| {
+                (
+                    self.host_word(crate::RootType::Other(USER_RT_TLAS + 2 * k), 0, 0),
+                    self.host_word(crate::RootType::Other(USER_RT_TLAS + 2 * k + 1), 0, 0),
+                )
+            })
+            .collect();
+        let gate = self.begin_guarded(guard);
+        let tmin = self.as_float(x[0]);
+        let tmax = self.as_float(x[2]);
+        let origin: Vec<V> = x[3..6].iter().map(|&v| self.as_float(v)).collect();
+        let direction: Vec<V> = x[6..9].iter().map(|&v| self.as_float(v)).collect();
+        let c = self.cur;
+        let (zero, mask8) = (self.s.m.i32(0), self.s.m.i32(0xff));
+        let mask = self.s.m.bin(c, Bin::And, w[3], mask8);
+        let join = self.s.m.new_block();
+        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let mut incoming_status = Vec::new();
+        let mut incoming_t = Vec::new();
+        for (k, &(lo, hi)) in scenes.iter().enumerate() {
+            let c = self.cur;
+            let same_lo = self.s.m.cmp(c, pred::EQ, w[0], lo);
+            let same_hi = self.s.m.cmp(c, pred::EQ, w[1], hi);
+            let any = self.s.m.bin(c, Bin::Or, lo, hi);
+            let set = self.s.m.cmp(c, pred::NE, any, zero);
+            let a = self.s.m.bin(c, Bin::And, same_lo, same_hi);
+            let this = self.s.m.bin(c, Bin::And, a, set);
+            let (trace, next) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(this, trace, next));
+            let q = self.s.ray_query();
+            let scene = self.s.root_scene_handle(SLOT_RT_SCENES[k]);
+            let args = [q, scene, zero, mask, origin[0], origin[1], origin[2], tmin, direction[0], direction[1], direction[2], tmax];
+            self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+            self.s.op(trace, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[q]);
+            let status = self.s.op(trace, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[q]);
+            let t = self.s.op(trace, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[q]);
+            let t = self.s.m.cast(trace, super::Cast::Bitcast, t, i32t);
+            self.s.m.terminate(trace, Term::Br(join));
+            incoming_status.push((status, trace));
+            incoming_t.push((t, trace));
+            self.cur = next;
+        }
+        // No mirror of that top level: the program's own walk.
+        let none = self.s.m.i32(0xffff_ffff);
+        let last = self.cur;
+        self.s.m.terminate(last, Term::Br(join));
+        incoming_status.push((none, last));
+        incoming_t.push((zero, last));
+        self.cur = join;
+        let status = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(status, incoming_status);
+        let t = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(t, incoming_t);
+        let results = self.end_guarded(gate, &[(status, zero), (t, zero), (zero, zero), (zero, zero)]);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
     }
 
     /// Title memory at `low`/`high` for a node's bytes: one non-uniform heap

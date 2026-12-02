@@ -4209,6 +4209,31 @@ impl State {
                 self.host_args[1].forget(param);
             }
         }
+        // A stage of the structure builder reads what the stage before it
+        // stored (the header's offsets, counters in scratch memory), and the
+        // console's own code between them is not a call the host sees: with
+        // no barrier the host card may run two stages at once
+        // ([`builder_barrier`]). The first dispatch after the builder's waits
+        // for it the same way.
+        if builder_barrier() {
+            static AFTER_BUILDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let builder = crate::pipeline::is_builder(self.pipeline as This);
+            let key = std::ptr::from_ref(list) as usize;
+            if builder || AFTER_BUILDER.load(Ordering::Relaxed) == key {
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                // SAFETY: an open list; a barrier that names no resource.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                AFTER_BUILDER.store(if builder { key } else { 0 }, Ordering::Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let rt = self.rt_begin(list, p);
         // SAFETY: an open list with everything set.
@@ -7849,4 +7874,18 @@ mod memo_tests {
 /// `VICTORY_CBV_DIRECT`).
 fn cbv_direct() -> bool {
     crate::toggled!("VICTORY_CBV_DIRECT")
+}
+
+/// Whether the structure builder's dispatches are kept apart by a barrier:
+/// `VICTORY_BVH_BARRIER=1`, off by default. Without it the stage that
+/// answers a structure's compacted size could read the structure's header
+/// before the stage building it had stored its node count: the title sized
+/// the clone's target from the smaller answer and the clone, which copies
+/// the node count the header holds by then, ran over the structures behind
+/// it (rooms speckled and darkened indoors). From the Whiplash-AMD fork
+/// (2026-11-28: clones longer than their target 165 of 1,543 -> 56 of 975;
+/// with `VICTORY_SLOT_COPY_LATE=1` as well, 0).
+fn builder_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_some_and(|v| v == "1"))
 }

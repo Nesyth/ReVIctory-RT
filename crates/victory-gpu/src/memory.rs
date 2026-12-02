@@ -1220,6 +1220,99 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// Whether the index and vertex buffers the builder's leaf unpacking stage
+/// reads are made ready before it runs: `VICTORY_BVH_GEOMETRY=1`, off by
+/// default (see where [`geometry_records`] is used in [`ready`]). From the
+/// Whiplash-AMD fork.
+fn geometry_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_GEOMETRY").is_some_and(|v| v == "1"))
+}
+
+/// The geometry records at `table` in title memory, while they look like
+/// D3D12 triangle records (48 bytes: transform, index format, vertex
+/// format, index count, vertex count, index buffer, vertex buffer, stride;
+/// the leaf stage's third view): each one's index buffer and its bytes (0
+/// without one) and vertex buffer and its bytes.
+fn geometry_records(table: u64) -> Vec<(u64, u64, u64, u64)> {
+    const RECORD: usize = 48;
+    const MOST: usize = 1024;
+    const BIGGEST: u64 = 64 << 20;
+    let title = |a: u64| (1 << 32..1 << 40).contains(&a);
+    let mut out = Vec::new();
+    let mut bytes = [0u8; RECORD];
+    for i in 0..MOST {
+        crate::host::copy_mapped(bytes.as_mut_ptr(), (table as usize + i * RECORD) as *const u8, RECORD, false);
+        let d = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        let q = |at: usize| u64::from(d(at)) | u64::from(d(at + 4)) << 32;
+        let (index_format, indices, vertices) = (d(8), u64::from(d(16)), u64::from(d(20)));
+        let (ib, vb, stride) = (q(24), q(32), q(40));
+        // The title's records carry the console's own format codes (0x35 for
+        // its 16-bit indices); the program takes 42 (R32_UINT) for 32-bit
+        // indices and any other for 16-bit ones. A record past the last has
+        // no buffers.
+        let index_size = match (index_format, ib) {
+            (_, 0) => 0,
+            (42, _) => 4,
+            _ => 2,
+        };
+        if !title(vb)
+            || !(4..=256).contains(&stride)
+            || vertices == 0
+            || vertices >= 1 << 24
+            || indices >= 1 << 26
+            || (index_size > 0 && (!title(ib) || indices == 0))
+        {
+            break;
+        }
+        let ib_len = (indices * index_size).min(BIGGEST);
+        let vb_len = (vertices * stride).min(BIGGEST);
+        out.push((if index_size > 0 { ib } else { 0 }, if index_size > 0 { ib_len } else { 0 }, vb, vb_len));
+    }
+    out
+}
+
+/// The slots the builder was asked structures' compacted sizes into (8-byte
+/// aligned addresses), for [`is_size_slot`].
+static SIZE_SLOTS: std::sync::RwLock<Option<std::collections::HashSet<u64>>> = std::sync::RwLock::new(None);
+
+fn note_size_slot(slot: u64) {
+    let mut set = SIZE_SLOTS.write().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() > 1 << 16 {
+        set.clear();
+    }
+    set.insert(slot & !7);
+}
+
+/// Whether `[at, at + len)` holds a slot the builder was asked a
+/// structure's compacted size into (only with [`slot_copies_late`]).
+///
+/// The title copies each answer into read-back memory with a buffer copy
+/// behind the dispatch that writes it, and reads it there once told the
+/// submission ran. A copy into memory without a host copy is done at
+/// submission, on the CPU, before any dispatch of the submission ran: the
+/// title read the slot's previous answer, sized the clone's target from it,
+/// and the clone (which copies the size the structure has) ran over the
+/// structures behind its target. Such copies are made once the list has run.
+/// From the Whiplash-AMD fork (its run ring2, 2026-11-28).
+pub(crate) fn is_size_slot(at: u64, len: u64) -> bool {
+    if len == 0 || len > 4096 || !slot_copies_late() {
+        return false;
+    }
+    let set = SIZE_SLOTS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = set.as_ref() else { return false };
+    (at & !7..at + len).step_by(8).any(|a| set.contains(&a))
+}
+
+/// Whether copies out of size slots are made once their list has run
+/// ([`is_size_slot`]): `VICTORY_SLOT_COPY_LATE=1`, off by default (at
+/// submission, as before).
+fn slot_copies_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_COPY_LATE").is_some_and(|v| v == "1"))
+}
+
 /// The GPU addresses of the directory of title memory by address and of
 /// the BVH arena pool (copy 1; 0 without one), once there is title memory
 /// by address.
@@ -1272,6 +1365,44 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+    }
+    if builds
+        && slot_copies_late()
+        && asks_size(written, constants, threads)
+        && let [_, _, 1, ..] = *constants
+        && let Some(&slot) = written.first()
+    {
+        note_size_slot(slot);
+    }
+    // The builder's stage that unpacks a streamed structure's leaves (groups
+    // of 1,024 threads, 2,048 leaves a group): it reads each triangle's
+    // indices and corners from the title's own index and vertex buffers,
+    // through 48-byte geometry records. No view names those buffers, so in
+    // the builder's first frames, when it unpacks hundreds of structures,
+    // most of their pages had no copy: the reads gave 0, the corners came out
+    // at one point, and the unpacking is not done again (walls and floors
+    // rays went through). The records are the title's CPU's: what they name
+    // is made ready here ([`geometry_ready`], from the Whiplash-AMD fork).
+    // (Its constants: three zeros, the count, the three axes' scales, 1.)
+    if builds
+        && threads == Some([1024, 1, 1])
+        && geometry_ready()
+        && let [0, 0, 0, _, _, _, _, 1, ..] = *constants
+    {
+        for &table in addresses {
+            if !(1 << 32..1 << 40).contains(&table)
+                || table & 7 != 0
+                || !list.first_use(usize::MAX - (3 << 26) - (table / PAGE) as usize)
+            {
+                continue;
+            }
+            for (ib, ib_len, vb, vb_len) in geometry_records(table) {
+                if ib_len > 0 {
+                    m.ready(ib, ib_len);
+                }
+                m.ready(vb, vb_len);
+            }
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;

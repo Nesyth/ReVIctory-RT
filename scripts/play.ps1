@@ -195,7 +195,13 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
-if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($RayTracing) {
+    $settings.VICTORY_BVH_BUILDER = '1'
+    # The structure builder's fixes from the Whiplash-AMD fork: the leaf stage's geometry made ready, structure-size
+    # answers copied once their list has run, a barrier between the builder's stages (15 -> 22 fps at the parking
+    # spot, 2026-12-02).
+    $settings.VICTORY_BVH_GEOMETRY = '1'; $settings.VICTORY_SLOT_COPY_LATE = '1'; $settings.VICTORY_BVH_BARRIER = '1'
+}
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
     $Fsr4K = $Fsr3; $FsrVersion = '3'

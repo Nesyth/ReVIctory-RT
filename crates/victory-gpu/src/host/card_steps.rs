@@ -519,10 +519,31 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
+    if shadow.in_place() && !in_place() {
+        return Err("what holds it is title memory in place (VICTORY_CARD_STEPS_IN_PLACE off)");
+    }
     Ok(shadow)
+}
+
+/// Whether a step may read or write title memory in place (`crate::inplace`)
+/// on the card (`VICTORY_CARD_STEPS_IN_PLACE=1`; off by default until measured). The flights
+/// write such memory itself, ahead of our list on the queue, and our list
+/// reads it there: the bytes the CPU would have read after the wait. A copy
+/// into it writes title memory itself, declared as any shader's write to it
+/// ([`Shadow::gpu_writes`]). The wait it saves: one copy of 2 KiB a frame
+/// (at 0xdbb52c570, in 14 KiB a pass writes in place), 0.5-0.9 waits and
+/// 5-13 ms a frame of the submitting thread at the parking spot (runs rel42
+/// to sp52), the card running dry behind it.
+fn in_place() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_STEPS_IN_PLACE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_IN_PLACE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,

@@ -39,6 +39,16 @@ const PAGE: usize = 4096;
 /// About this many bytes to a job.
 const JOB: usize = 256 << 10;
 
+/// Told the title memory a landing wrote, page lines (`[at, at + len)`),
+/// once it is written: the write-combined memory census of `victory_hle`
+/// (`VICTORY_WC_READS`), which guards it again to see who reads it next.
+static LANDED_HOOK: OnceLock<fn(usize, usize)> = OnceLock::new();
+
+/// Sets [`LANDED_HOOK`] (once).
+pub fn set_landed_hook(hook: fn(usize, usize)) {
+    let _ = LANDED_HOOK.set(hook);
+}
+
 /// See the file.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -725,6 +735,16 @@ unsafe fn piece_at(
             }
         }
     });
+    if let (Some(hook), true) = (LANDED_HOOK.get(), new_pages > 0) {
+        if beside.is_none() {
+            let first = differing.iter().position(|&d| d).unwrap_or(0);
+            let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+            let (from, to) = (((base + first) * PAGE).max(title & !(PAGE - 1)), (base + last + 1) * PAGE);
+            hook(from, to - from);
+        } else if let Some((from, to)) = span {
+            hook(from & !(PAGE - 1), to.div_ceil(PAGE) * PAGE - (from & !(PAGE - 1)));
+        }
+    }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the

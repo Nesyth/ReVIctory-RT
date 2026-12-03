@@ -34,6 +34,7 @@ use crate::{HleModule, hle_export};
 
 mod legacy;
 mod soft;
+mod wcreads;
 
 const MIB: usize = 1 << 20;
 
@@ -209,6 +210,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // it, `victory_gpu::title_memory_write_combined`).
     if !at.is_null() && asked & WRITE_COMBINED != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+        if !placeholder {
+            wcreads::asked(at as usize, size);
+        }
     }
     note_protection(asked, kind, flags, at as usize, size);
     at

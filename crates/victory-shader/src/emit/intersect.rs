@@ -502,6 +502,7 @@ impl<'a> Lower<'a> {
         }
         // No mirror of that top level: the program's own walk.
         let none = self.s.m.i32(0xffff_ffff);
+        self.count_fallback(none_block);
         self.s.m.terminate(none_block, Term::Br(join));
         incoming_status.push((none, none_block));
         incoming_t.push((zero, none_block));
@@ -511,6 +512,16 @@ impl<'a> Lower<'a> {
         let t = self.s.m.phi(join, i32t);
         self.s.m.set_phi(t, incoming_t);
         [status, t, zero, zero]
+    }
+
+    /// In block `b` (a lane with no mirror of its top level, which goes on
+    /// to the program's own walk): one more in [`crate::emit::FALLBACK_BYTE`] of
+    /// `SLOT_RT_COUNTS` (the old path still running; ideally none).
+    fn count_fallback(&mut self, b: usize) {
+        let h = self.s.root_uav_handle(crate::emit::SLOT_RT_COUNTS);
+        let i32t = self.s.t.i32;
+        let (iu, zero, one, at) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(crate::emit::FALLBACK_BYTE));
+        self.s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, one]);
     }
 
     /// The closest-hit query object: opaque triangles committed by the
@@ -552,6 +563,7 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(trace, Term::Br(join));
             incoming.push((zero, trace));
         }
+        self.count_fallback(none_block);
         self.s.m.terminate(none_block, Term::Br(join));
         incoming.push((none, none_block));
         self.cur = join;
@@ -783,10 +795,10 @@ impl<'a> Lower<'a> {
         // hit, the reverse; both a hit and other: instance, leaf, kind,
         // distance; both a hit and something other (8); the first of
         // those: the walk's and the host's distance, instance, leaf, kind
-        // (9-14). 64 walks (8 for each of up to 8 known programs); the
-        // spill of what is not the first at byte 4352 (the buffer: 8 KiB).
-        let (mask63, sixty_four, first_dword) = (self.s.m.i32(63), self.s.m.i32(64), self.s.m.i32(160));
-        let id = self.s.m.bin(c, Bin::And, x[8], mask63);
+        // (9-14). 128 walks (8 for each of up to 16 known programs); the
+        // spill of what is not the first at byte 8448 (the buffer: 16 KiB).
+        let (mask127, sixty_four, first_dword) = (self.s.m.i32(127), self.s.m.i32(64), self.s.m.i32(160));
+        let id = self.s.m.bin(c, Bin::And, x[8], mask127);
         let base = self.s.m.bin(c, Bin::Mul, id, sixty_four);
         let base = self.s.m.bin(c, Bin::Add, base, first_dword);
         let mut b_wrong = b_inst;
@@ -800,6 +812,38 @@ impl<'a> Lower<'a> {
             let at = self.s.m.bin(c, Bin::Add, base, offset);
             b_seen = self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, add]);
         }
+        // The host a hit where the walk had none, by where on the ray
+        // (from byte 9216, eight dwords a walk): within 0.05, 1 and 64 of
+        // the walk's extent, and within 64 of its start; aborted walks, of
+        // them the host a hit; the host a non-opaque hit where the walk had
+        // none.
+        let stride = self.s.m.i32(32);
+        let g_base = self.s.m.bin(c, Bin::Mul, id, stride);
+        let g_first = self.s.m.i32(9216);
+        let g_base = self.s.m.bin(c, Bin::Add, g_base, g_first);
+        let gap = self.s.m.bin(c, Bin::Sub, ct, t);
+        let near = |limit: u32, value: V, this: &mut Self| {
+            let l = this.s.m.f32(limit);
+            let under = this.s.m.cmp(c, pred::OLT, value, l);
+            this.s.m.bin(c, Bin::And, hit_miss, under)
+        };
+        let aborted_miss = self.s.m.bin(c, Bin::And, aborted, hit_miss);
+        let non_opaque_miss = self.s.m.bin(c, Bin::And, ours_non_opaque, c_miss);
+        let gaps = [
+            near(0x3D4C_CCCD, gap, self),
+            near(0x3F80_0000, gap, self),
+            near(0x4280_0000, gap, self),
+            near(0x4280_0000, t, self),
+            aborted,
+            aborted_miss,
+            non_opaque_miss,
+        ];
+        for (k, cond) in gaps.into_iter().enumerate() {
+            let add = self.s.m.select(c, cond, one, zero);
+            let offset = self.s.m.i32(4 * k as u32);
+            let at = self.s.m.bin(c, Bin::Add, g_base, offset);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, add]);
+        }
         let b_first = self.s.m.cmp(c, pred::EQ, b_seen, zero);
         let b_first = self.s.m.bin(c, Bin::And, b_first, b_wrong);
         let eight = self.s.m.i32(8);
@@ -809,7 +853,7 @@ impl<'a> Lower<'a> {
         for (k, &value) in [x[0], t_bits, x[5], instance, x[4], leaf, kinds].iter().enumerate() {
             let offset = self.s.m.i32(4 * (9 + k as u32));
             let real = self.s.m.bin(c, Bin::Add, base, offset);
-            let junk = self.s.m.i32(4352 + 64 + 4 * k as u32);
+            let junk = self.s.m.i32(8448 + 64 + 4 * k as u32);
             let at = self.s.m.select(c, b_first, real, junk);
             self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
         }
@@ -821,7 +865,7 @@ impl<'a> Lower<'a> {
         let eight = self.s.m.i32(8);
         for (k, &value) in sample.iter().enumerate() {
             let real = self.s.m.i32(4 * (21 + k as u32));
-            let junk = self.s.m.i32(4352 + 4 * k as u32);
+            let junk = self.s.m.i32(8448 + 4 * k as u32);
             let at = self.s.m.select(c, first, real, junk);
             self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
         }
@@ -860,8 +904,8 @@ impl<'a> Lower<'a> {
         let wrong = self.s.m.bin(c, Bin::Or, miss_hit, hit_miss);
         let at = self.s.m.i32(4);
         self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, one]);
-        let (mask63, sixty_four, first_dword) = (self.s.m.i32(63), self.s.m.i32(64), self.s.m.i32(160));
-        let id = self.s.m.bin(c, Bin::And, x[2], mask63);
+        let (mask127, sixty_four, first_dword) = (self.s.m.i32(127), self.s.m.i32(64), self.s.m.i32(160));
+        let id = self.s.m.bin(c, Bin::And, x[2], mask127);
         let base = self.s.m.bin(c, Bin::Mul, id, sixty_four);
         let base = self.s.m.bin(c, Bin::Add, base, first_dword);
         for (k, cond) in [yes_b, wrong, miss_hit, hit_miss].into_iter().enumerate() {

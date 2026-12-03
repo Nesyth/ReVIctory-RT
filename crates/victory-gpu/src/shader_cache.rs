@@ -183,6 +183,23 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// What tells one translation of a program the native walks patch from
+/// another (version, check, walks said), for `hash` (the 16 hex digits logs
+/// name programs by); `None` for the rest. In the pipelines' key too: a
+/// driver compiler crash on the checking translation must not list the
+/// plain one as bad.
+pub(crate) fn rt_native_tag(hash: &str) -> Option<String> {
+    if !victory_shader::emit::rt_native() || !victory_shader::rtpatch::known_hashes().any(|k| hash.starts_with(k)) {
+        return None;
+    }
+    Some(format!(
+        "native v{} verify {} walks {}",
+        victory_shader::emit::RT_NATIVE_VERSION,
+        victory_shader::emit::rt_native_verify(),
+        victory_shader::rtpatch::walks_said().unwrap_or_default()
+    ))
+}
+
 /// [`build`] for `container`: with the native walks (`VICTORY_RT_NATIVE=1`)
 /// and their version for the programs they patch
 /// (`victory_shader::rtpatch`), so a new version translates those again and
@@ -202,6 +219,10 @@ fn keyed(container: &[u8]) -> [u8; 32] {
     h.update(&victory_shader::emit::RT_NATIVE_VERSION.to_le_bytes());
     if victory_shader::emit::rt_native_verify() {
         h.update(b"VERIFY=1");
+    }
+    if let Some(walks) = victory_shader::rtpatch::walks_said() {
+        h.update(b"WALKS=");
+        h.update(walks.as_bytes());
     }
     *h.finalize().as_bytes()
 }

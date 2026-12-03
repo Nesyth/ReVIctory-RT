@@ -57,6 +57,9 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            if let Some(tag) = crate::shader_cache::rt_native_tag(&s.hash) {
+                key.update(tag.as_bytes());
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         Pending {

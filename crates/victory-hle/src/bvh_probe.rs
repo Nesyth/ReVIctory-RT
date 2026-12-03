@@ -331,21 +331,57 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
     let original = ORIGINAL[0].load(Ordering::Relaxed);
     // SAFETY: the DLL's export of this signature, bound before the title ran.
     let f: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
-    f(this, list, count, descs);
+    #[cfg(windows)]
+    let live = victory_gpu::rt_top_live() && !descs.is_null() && count < 1 << 20;
+    #[cfg(not(windows))]
+    let live = false;
+    // (Decided once: the builder and the host must agree on each.)
+    let mut alone = Vec::new();
+    if live {
+        // The top levels the host builds alone are not the builder's.
+        // SAFETY: as above.
+        let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+        alone = all.iter().map(host_alone).collect();
+        let kept: Vec<BatchedDesc2> = all.iter().zip(&alone).filter(|(_, a)| !**a).map(|(d, _)| *d).collect();
+        if !kept.is_empty() {
+            f(this, list, kept.len() as u32, kept.as_ptr());
+        }
+    } else {
+        f(this, list, count, descs);
+    }
     #[cfg(windows)]
     if victory_gpu::rt_mirror_on() && !descs.is_null() && count < 1 << 20 {
         // SAFETY: as above.
         let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
-        victory_gpu::rt_mirror_build(list, &mirror_builds(all));
+        victory_gpu::rt_mirror_build(list, &mirror_builds(all, &alone));
     }
+}
+
+/// A top level the host builds alone (`VICTORY_RT_TOP_LIVE`): fresh or
+/// refitted, of at least `RT_LIVE_LEAST` instances, its sizes not asked, its
+/// host copy one the native walks trace now.
+#[cfg(windows)]
+fn host_alone(d: &BatchedDesc2) -> bool {
+    let i = &d.desc.inputs;
+    i.kind == TOP
+        && d.desc.dest != 0
+        && d.postbuild_count == 0
+        && i.count >= victory_gpu::RT_LIVE_LEAST
+        && i.count < 1 << 22
+        && victory_gpu::rt_top_ready(d.desc.dest)
+}
+
+#[cfg(not(windows))]
+fn host_alone(_: &BatchedDesc2) -> bool {
+    false
 }
 
 /// The builds of a batch as the host mirrors take them (`VICTORY_RT_MIRROR`);
 /// bottom levels with boxes instead of triangles are left out.
 #[cfg(windows)]
-fn mirror_builds(all: &[BatchedDesc2]) -> Vec<victory_gpu::RtBuild> {
+fn mirror_builds(all: &[BatchedDesc2], alone: &[bool]) -> Vec<victory_gpu::RtBuild> {
     let mut out = Vec::with_capacity(all.len());
-    for d in all {
+    for (k, d) in all.iter().enumerate() {
         let i = &d.desc.inputs;
         // SAFETY: the title's descriptions, valid for the call.
         let g = unsafe { geometries(i) };
@@ -374,6 +410,7 @@ fn mirror_builds(all: &[BatchedDesc2]) -> Vec<victory_gpu::RtBuild> {
                     vertex_stride: g.vertex_stride,
                 })
                 .collect(),
+            live: alone.get(k).copied().unwrap_or(false),
         });
     }
     out

@@ -69,6 +69,8 @@ pub struct RtBuild {
     pub count: u32,
     pub layout: u32,
     pub geometries: Vec<RtGeometry>,
+    /// A top level the console's builder was not given ([`top_live`]).
+    pub live: bool,
 }
 
 /// Whether host copies are made (`VICTORY_RT_MIRROR=1`), and not turned off.
@@ -176,10 +178,228 @@ void leaves(uint i : SV_DispatchThreadID) {
     }
 }
 
+// The check of console instance node `j` (`w`) against the node predicted
+// from the title's instance description `j` (D3D12 layout, at c1.yz): the
+// object-to-world rows, ID and mask, contribution and flags as given; the
+// bottom level's root (its header's dword 12; bit 31 where the transform is
+// a translation only) and address >> 8; the world-to-object translation
+// (added after the 3x3) and 3x3 (the inverse); the description's index
+// (the builder orders nodes its own way: node j is description w[28]),
+// 0, the bottom level header's dword 15, 0. From
+// byte `at` of out1: per dword nodes other than predicted (bits), the same
+// beyond 1e-5 (floats); nodes checked; mismatching nodes; the first of
+// those: j, the dwords other, the description, the node, the bottom level's
+// header (`VICTORY_RT_TOP_COMPARE=1`, A3.1).
+// Whether the object-to-world rows of a title description make an
+// instance: finite, not far out, not singular (the title hides instances by
+// scaling them to nothing; the console's builder stores the inverse, which is
+// then not finite, and its walks never hit them; the host's walk of a
+// singular instance is pathological: ab33, 90+ ms). `dropped`: the count
+// to add to where it is not one for its determinant.
+bool usable(float4 r0, float4 r1, float4 r2, uint dropped) {
+    bool fine = all(abs(r0) < 1e7) && all(abs(r1) < 1e7) && all(abs(r2) < 1e7);
+    float det = dot(r0.xyz, cross(r1.xyz, r2.xyz));
+    bool regular = abs(det) > 1e-30;
+    if (fine && !regular) out1.InterlockedAdd(dropped, 1);
+    return fine && regular;
+}
+
+// A bottom level's scale: its header's dword 15, a biased exponent a byte
+// per axis (x low). The console's builder stores the leaves' corners as the
+// object's coordinates times 2^(byte - 127) (0x7F: 1), and an instance node's
+// world-to-object rows carry the same factor (ab36: 0x808D8B8C, rows x 8192,
+// 4096, 16384). Bytes 0 and 255: 1.
+float3 scale_of(uint e) {
+    uint3 b = uint3(e & 0xffu, (e >> 8) & 0xffu, (e >> 16) & 0xffu);
+    return float3(b.x - 1u < 254u ? asfloat(b.x << 23) : 1.0,
+                  b.y - 1u < 254u ? asfloat(b.y << 23) : 1.0,
+                  b.z - 1u < 254u ? asfloat(b.z << 23) : 1.0);
+}
+
+// A bottom level's offset: with bit 30 of its scale dword, on each axis
+// whose bounds (header dwords 4-9) leave out 0, the leaves' corners are the
+// object's coordinates less the bounds' center (then scaled); 0 on the others
+// (ab39: bounds x -8.497 to -0.0059, the node's offset x -4.251465, the
+// center; ab38: y alone of three axes).
+float3 offset_of(uint h[16]) {
+    float3 o = 0;
+    if ((h[15] & 0x40000000u) == 0) return o;
+    [unroll] for (uint k = 0; k < 3; k++) {
+        float lo = asfloat(h[4 + k]), hi = asfloat(h[7 + k]);
+        if (lo > 0 || hi < 0) o[k] = (lo + hi) * 0.5;
+    }
+    return o;
+}
+
+// The host's rows of an instance of a bottom level from the title's
+// object-to-world rows: the host's bottom level is made from the leaves, so
+// leaf corner c maps to the world as the object point c / scale + offset.
+void to_leaves(inout float4 r0, inout float4 r1, inout float4 r2, uint h[16]) {
+    float3 sc = scale_of(h[15]), o = offset_of(h);
+    r0.w += dot(r0.xyz, o); r1.w += dot(r1.xyz, o); r2.w += dot(r2.xyz, o);
+    r0.xyz /= sc; r1.xyz /= sc; r2.xyz /= sc;
+}
+
+void predict(uint di, out uint d[16], out uint h[16], out uint p[32]) {
+    uint2 ia = add(c1.yz, di * 64);
+    [unroll] for (uint k = 0; k < 16; k++) d[k] = ld(add(ia, k * 4));
+    uint2 blas = uint2(d[14], d[15]);
+    [unroll] for (uint k = 0; k < 16; k++) h[k] = ld(add(blas, k * 4));
+    float3 r0 = asfloat(uint3(d[0], d[1], d[2]));
+    float3 r1 = asfloat(uint3(d[4], d[5], d[6]));
+    float3 r2 = asfloat(uint3(d[8], d[9], d[10]));
+    bool plain = all(r0 == float3(1, 0, 0)) && all(r1 == float3(0, 1, 0)) && all(r2 == float3(0, 0, 1));
+    float3 c0r = cross(r1, r2), c1r = cross(r2, r0), c2r = cross(r0, r1);
+    float det = dot(r0, c0r);
+    float3 i0 = float3(c0r.x, c1r.x, c2r.x) / det;
+    float3 i1 = float3(c0r.y, c1r.y, c2r.y) / det;
+    float3 i2 = float3(c0r.z, c1r.z, c2r.z) / det;
+    // World to object into the leaves' scaled space: row k times scale k (a
+    // scaled one is no translation only: that walk skips the rows).
+    float3 sc = scale_of(h[15]);
+    i0 *= sc.x; i1 *= sc.y; i2 *= sc.z;
+    [unroll] for (uint k = 0; k < 14; k++) p[k] = d[k];
+    p[14] = h[12] | (plain && all(sc == 1.0) ? 0x80000000u : 0u);
+    p[15] = (blas.x >> 8) | (blas.y << 24);
+    float3 tw = asfloat(uint3(d[3], d[7], d[11]));
+    float3 o = offset_of(h);
+    p[16] = asuint(-(dot(i0, tw) + sc.x * o.x));
+    p[17] = asuint(-(dot(i1, tw) + sc.y * o.y));
+    p[18] = asuint(-(dot(i2, tw) + sc.z * o.z));
+    p[19] = asuint(i0.x); p[20] = asuint(i0.y); p[21] = asuint(i0.z);
+    p[22] = asuint(i1.x); p[23] = asuint(i1.y); p[24] = asuint(i1.z);
+    p[25] = asuint(i2.x); p[26] = asuint(i2.y); p[27] = asuint(i2.z);
+    p[28] = di; p[29] = 0; p[30] = h[15]; p[31] = 0;
+    if ((blas.x | blas.y) == 0) { p[14] = 0x3fffffffu; p[15] = 0; }
+}
+
+void compare(uint j, uint w[32], uint at) {
+    uint di = w[28] < c0.z ? w[28] : j;
+    uint d[16], h[16], p[32];
+    predict(di, d, h, p);
+    uint other = 0;
+    p[29] = w[29];
+    [unroll] for (uint k = 0; k < 32; k++) {
+        bool fl = k < 12 || (k >= 16 && k < 28);
+        float a = asfloat(p[k]), b = asfloat(w[k]);
+        bool exact = p[k] != w[k];
+        bool far = fl ? !(abs(a - b) <= 1e-5 * max(abs(a), abs(b)) + 1e-6) : exact;
+        if (exact) out1.InterlockedAdd(at + k * 4, 1);
+        if (far) { out1.InterlockedAdd(at + 128 + k * 4, 1); other |= 1u << k; }
+    }
+    out1.InterlockedAdd(at + 256, 1);
+    [unroll] for (uint m = 0; m < 2; m++) {
+        uint bit = m == 0 ? 14u : 31u;
+        uint seen_at = m == 0 ? at + 260 : at + 856;
+        uint to = m == 0 ? at + 264 : at + 592;
+        if ((other >> bit) & 1u) {
+            uint seen;
+            out1.InterlockedAdd(seen_at, 1, seen);
+            if (seen == 0) {
+                out1.Store(to, di);
+                out1.Store(to + 4, other);
+                [unroll] for (uint k = 0; k < 16; k++) out1.Store(to + 8 + k * 4, d[k]);
+                [unroll] for (uint k = 0; k < 32; k++) out1.Store(to + 72 + k * 4, w[k]);
+                [unroll] for (uint k = 0; k < 16; k++) out1.Store(to + 200 + k * 4, h[k]);
+            }
+        }
+    }
+}
+
+// The table's row of bottom level `blas` (console address), or ~0.
+uint row_of(uint2 blas) {
+    uint lo = 0, hi = c0.w;
+    [loop] while (lo < hi) {
+        uint mid = (lo + hi) / 2;
+        uint2 a = out1.Load2(mid * 32);
+        if (a.y == blas.y && a.x == blas.x) return mid;
+        if (a.y < blas.y || (a.y == blas.y && a.x < blas.x)) lo = mid + 1; else hi = mid;
+    }
+    return 0xffffffffu;
+}
+
+// Live top levels ([`top_live`] on the host, A3.1): the console's builder
+// does not build them; this writes what the title's programs read of one into
+// title memory, from the title's instance descriptions (c1.yz), and the host
+// instance descriptions (out0) with the title's transforms as given. The
+// header as the console's builder writes one (12-03 dump: 6, 4, 0, the
+// instance count, the bounds, 0x100, 0, the root, the nodes' offset, 0x40,
+// 0x7F7F7F) with unbounded bounds, the root an empty box node at byte 128
+// (a walk that is not a host query finds nothing) and the nodes from 256:
+// node j at 256 + 128 j as [`predict`] makes it from description j (the
+// host's contribution names it), its parent the empty box. The parent table
+// offset (dword 14) is 248, not the console's 0x40: the programs' own walks
+// find a node's parent at offset + 4 ((pointer >> 3) - (nodes' offset >> 6)),
+// so the root's is the dword at byte 240, -1 (a walk ends there; with 0x40
+// it read the header's dword 14 as a parent and wandered). c0, c1.x as for
+// [`instances`].
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void top_live(uint j : SV_DispatchThreadID) {
+    uint2 tlas = c0.xy;
+    if (j == 0) {
+        uint n, at = place(tlas, n);
+        if (n == 0) out1.InterlockedAdd(c1.x + 8, 1);
+        if (n != 0) {
+            copies[NonUniformResourceIndex(n)].Store4(at, uint4(6, 4, 0, c0.z));
+            copies[NonUniformResourceIndex(n)].Store4(at + 16, uint4(0xff7fffffu, 0xff7fffffu, 0xff7fffffu, 0x7f7fffffu));
+            copies[NonUniformResourceIndex(n)].Store4(at + 32, uint4(0x7f7fffffu, 0x7f7fffffu, 0x100, 0));
+            copies[NonUniformResourceIndex(n)].Store4(at + 48, uint4((128u >> 3) | 5u, 256u, 248u, 0x7f7f7fu));
+            copies[NonUniformResourceIndex(n)].Store4(at + 128, uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu));
+            copies[NonUniformResourceIndex(n)].Store4(at + 240, uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu));
+            [unroll] for (uint k = 0; k < 4; k++) {
+                copies[NonUniformResourceIndex(n)].Store3(at + 144 + k * 24, uint3(0x7f800000u, 0x7f800000u, 0x7f800000u));
+                copies[NonUniformResourceIndex(n)].Store3(at + 156 + k * 24, uint3(0xff800000u, 0xff800000u, 0xff800000u));
+            }
+        }
+    }
+    if (j >= c0.z) return;
+    uint d[16], h[16], p[32];
+    predict(j, d, h, p);
+    p[29] = (128u >> 3) | 5u;
+    uint n, at = place(add(tlas, 256 + j * 128), n);
+    if (n == 0) out1.InterlockedAdd(c1.x + 12, 1);
+    if (n != 0) {
+        [unroll] for (uint k = 0; k < 8; k++)
+            copies[NonUniformResourceIndex(n)].Store4(at + k * 16, uint4(p[k * 4], p[k * 4 + 1], p[k * 4 + 2], p[k * 4 + 3]));
+    }
+    float4 r0 = asfloat(uint4(d[0], d[1], d[2], d[3]));
+    float4 r1 = asfloat(uint4(d[4], d[5], d[6], d[7]));
+    float4 r2 = asfloat(uint4(d[8], d[9], d[10], d[11]));
+    uint row = (d[14] | d[15]) != 0 ? row_of(uint2(d[14], d[15])) : 0xffffffffu;
+    bool fine = usable(r0, r1, r2, c1.x + 24);
+    to_leaves(r0, r1, r2, h);
+    uint idMask = 0, contribFlags = j;
+    uint2 pc = 0;
+    if (row != 0xffffffffu && fine) {
+        idMask = ((out1.Load(row * 32 + 16) >> 3) & 0xffffffu) | (d[12] & 0xff000000u);
+        contribFlags = ((((256 + j * 128) >> 3) | 6u) & 0xffffffu) | (((d[13] >> 24) & 0xfu) << 24);
+        pc = out1.Load2(row * 32 + 8);
+        out1.InterlockedAdd(c1.x, 1);
+    } else {
+        r0 = 0; r1 = 0; r2 = 0;
+        if ((d[14] | d[15]) != 0) out1.InterlockedAdd(c1.x + 4, 1);
+    }
+    uint o = j * 64;
+    out0.Store4(o, asuint(r0));
+    out0.Store4(o + 16, asuint(r1));
+    out0.Store4(o + 32, asuint(r2));
+    out0.Store4(o + 48, uint4(idMask, contribFlags, pc.x, pc.y));
+}
+
 // c0.xy: the top level; c0.z: its instances as the title gave them; c0.w:
 // rows of the table (out1: 32 bytes a row, console address, host address,
 // sorted). out0: host instance descriptions, 64 bytes each. c1.x: the byte
-// of the counts in out1 (instances with a host copy, without).
+// of the counts in out1 (instances with a host copy, without); c1.yz: the
+// title's instance descriptions; c1.w: bit 0 to check the nodes
+// ([`compare`]); bit 1 the description check (`VICTORY_RT_TOP_DESCS=1`,
+// A3.1): each host description made as [`top_live`] makes it, from the
+// title's description the node names, counted where it differs from the
+// node's (from c1.x: 16 another bottom level, 20 left out, 24 left out for a
+// singular transform, 28 a node with no bottom level whose description names
+// one the host has, 32 rows apart beyond 1e-3 (the first: description, node,
+// bottom level header from 1160), 36 kept by the description alone, 40 by
+// the node alone).
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void instances(uint j : SV_DispatchThreadID) {
@@ -198,6 +418,10 @@ void instances(uint j : SV_DispatchThreadID) {
         [unroll] for (uint k = 0; k < 8; k++) {
             uint4 q = n != 0 ? copies[NonUniformResourceIndex(n)].Load4(at + k * 16) : uint4(0, 0, 0, 0);
             w[k * 4] = q.x; w[k * 4 + 1] = q.y; w[k * 4 + 2] = q.z; w[k * 4 + 3] = q.w;
+        }
+        if ((c1.w & 1u) != 0 && n != 0) compare(j, w, c1.x + 64);
+        if ((c1.w & 1u) != 0 && j == 0) {
+            [unroll] for (uint k = 0; k < 16; k++) out1.Store(c1.x + 64 + 528 + k * 4, ld(add(tlas, k * 4)));
         }
         bool live = (w[14] & 0x3fffffffu) != 0x3fffffffu && w[15] != 0;
         uint2 blas = uint2(w[15] << 8, w[15] >> 24);
@@ -243,6 +467,53 @@ void instances(uint j : SV_DispatchThreadID) {
         } else if (live) {
             out1.InterlockedAdd(c1.x + 4, 1);
         }
+        if ((c1.w & 2u) != 0 && w[28] < c0.z) {
+            float4 n0 = r0, n1 = r1, n2 = r2;
+            bool nodeKept = row != 0xffffffffu;
+            uint d[16], h[16], p[32];
+            predict(w[28], d, h, p);
+            r0 = asfloat(uint4(d[0], d[1], d[2], d[3]));
+            r1 = asfloat(uint4(d[4], d[5], d[6], d[7]));
+            r2 = asfloat(uint4(d[8], d[9], d[10], d[11]));
+            uint drow = (d[14] | d[15]) != 0 ? row_of(uint2(d[14], d[15])) : 0xffffffffu;
+            bool fine = usable(r0, r1, r2, c1.x + 24);
+            to_leaves(r0, r1, r2, h);
+            bool descKept = drow != 0xffffffffu && fine;
+            if (!live && drow != 0xffffffffu) out1.InterlockedAdd(c1.x + 28, 1);
+            if (descKept && nodeKept) {
+                bool far = false;
+                [unroll] for (uint k = 0; k < 4; k++) {
+                    far = far || abs(r0[k] - n0[k]) > 1e-3 * max(abs(r0[k]), abs(n0[k])) + 1e-4;
+                    far = far || abs(r1[k] - n1[k]) > 1e-3 * max(abs(r1[k]), abs(n1[k])) + 1e-4;
+                    far = far || abs(r2[k] - n2[k]) > 1e-3 * max(abs(r2[k]), abs(n2[k])) + 1e-4;
+                }
+                if (far) {
+                    out1.InterlockedAdd(c1.x + 32, 1);
+                    uint seen;
+                    out1.InterlockedAdd(c1.x + 1160, 1, seen);
+                    if (seen == 0) {
+                        uint at = c1.x + 1164;
+                        out1.Store(at, w[28]);
+                        [unroll] for (uint k = 0; k < 16; k++) out1.Store(at + 4 + k * 4, d[k]);
+                        [unroll] for (uint k = 0; k < 32; k++) out1.Store(at + 68 + k * 4, w[k]);
+                        [unroll] for (uint k = 0; k < 16; k++) out1.Store(at + 196 + k * 4, h[k]);
+                    }
+                }
+            }
+            if (descKept && !nodeKept) out1.InterlockedAdd(c1.x + 36, 1);
+            if (!descKept && nodeKept) out1.InterlockedAdd(c1.x + 40, 1);
+            if (descKept) {
+                idMask = ((out1.Load(drow * 32 + 16) >> 3) & 0xffffffu) | (d[12] & 0xff000000u);
+                contribFlags = ((((toElements + j * 128) >> 3) | 6u) & 0xffffffu) | (((d[13] >> 24) & 0xfu) << 24);
+                pc = out1.Load2(drow * 32 + 8);
+                if (drow != row) out1.InterlockedAdd(c1.x + 16, 1);
+            } else {
+                r0 = 0; r1 = 0; r2 = 0;
+                idMask = 0;
+                pc = 0;
+                out1.InterlockedAdd(c1.x + 20, 1);
+            }
+        }
     }
     uint at = j * 64;
     out0.Store4(at, asuint(r0));
@@ -257,6 +528,7 @@ struct Pass {
     header: ID3D12PipelineState,
     leaves: ID3D12PipelineState,
     instances: ID3D12PipelineState,
+    top_live: ID3D12PipelineState,
 }
 
 fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
@@ -277,7 +549,8 @@ fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
         unsafe { device.CreateComputePipelineState(&desc) }
     };
     let (header, leaves, instances) = (pipeline(s!("header"))?, pipeline(s!("leaves"))?, pipeline(s!("instances"))?);
-    Ok(Pass { header, leaves, instances, root: root.ok_or_else(windows::core::Error::empty)? })
+    let top_live = pipeline(s!("top_live"))?;
+    Ok(Pass { header, leaves, instances, top_live, root: root.ok_or_else(windows::core::Error::empty)? })
 }
 
 /// Header slots in the ring the processor reads (80 bytes each: 64 of
@@ -309,9 +582,9 @@ const COMPACT_AFTER: u64 = 3;
 /// The system commit headroom under which the copies stop for the run.
 const COMMIT_FLOOR: u64 = 6 << 30;
 /// The counts buffer: the passes' counts, then (64 bytes in) the native
-/// walks' (`SLOT_RT_COUNTS`): 64 walks of 64 bytes from byte 160, the
-/// first mismatches' spill at byte 4352.
-const COUNTS_BYTES: u64 = 8192;
+/// walks' (`SLOT_RT_COUNTS`): 128 walks of 64 bytes from byte 160, the
+/// first mismatches' spill at byte 8448.
+const COUNTS_BYTES: u64 = 16384;
 
 struct Blas {
     buffer: ID3D12Resource,
@@ -401,7 +674,7 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Counts since the start.
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const FETCHED: usize = 0;
 const BUILT: usize = 1;
 const LEAVES: usize = 2;
@@ -418,6 +691,7 @@ const REFITTED: usize = 12;
 const NO_LIST: usize = 13;
 const COMPACTED: usize = 14;
 const SAVED: usize = 15;
+const LIVE_TOPS: usize = 16;
 
 fn new_state(device: &ID3D12Device) -> Option<State> {
     let host = crate::host::host()?;
@@ -624,7 +898,7 @@ pub fn build(list: usize, builds: &[RtBuild]) {
             continue;
         }
         if b.top {
-            tops.push((b.dest, b.count));
+            tops.push((b.dest, b.count, b.instances, b.live));
         } else {
             COUNTS[if b.flags & 0x20 != 0 { UPDATES } else { FRESH }].fetch_add(1, Relaxed);
             bottoms.push((b.dest, b.flags));
@@ -669,7 +943,7 @@ pub fn copy(list: usize, dest: u64, source: u64) {
 /// Records into the host list at the title list's current place, when the
 /// list's calls before it have been made on the host list (the title's
 /// thread does not wait for that).
-fn record_at(list: usize, bottoms: &[(u64, u32)], tops: &[(u64, u32)]) {
+fn record_at(list: usize, bottoms: &[(u64, u32)], tops: &[(u64, u32, u64, bool)]) {
     if !headroom_ok() || !pace_ok(!tops.is_empty()) {
         return;
     }
@@ -683,7 +957,7 @@ fn record_at(list: usize, bottoms: &[(u64, u32)], tops: &[(u64, u32)]) {
     );
 }
 
-fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32)]) {
+fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, u64, bool)]) {
     let Some(hl) = crate::list::host_list(list) else {
         COUNTS[NO_LIST].fetch_add(1, Relaxed);
         return;
@@ -693,7 +967,8 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32)]
     let Ok(rec) = (&*hl.list).cast::<ID3D12GraphicsCommandList4>() else { return };
     // Title memory as this list's shaders find it.
     let mut title = None;
-    crate::list::with_state(list, |hl, state| title = state.title_memory(hl));
+    let written: Vec<u64> = tops.iter().filter(|t| t.3).map(|t| t.0).collect();
+    crate::list::with_state(list, |hl, state| title = state.title_memory(hl, &written));
     let Some((memory, heap, table)) = title else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::warn!("host ray-tracing copies (VICTORY_RT_MIRROR): a builder list without a view heap"));
@@ -757,8 +1032,8 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32)]
     build_ready(state, &device, &rec, frame, hl);
     compact(state, &device, &rec, frame, hl);
     blank(state, &device, &rec, frame);
-    for &(dest, n) in tops {
-        build_top(state, &device, &rec, dest, n, frame, hl);
+    for &(dest, n, descs, live) in tops {
+        build_top(state, &device, &rec, dest, n, descs, live, frame, hl);
     }
     uav_barrier(&rec);
     drop(guard);
@@ -1150,6 +1425,8 @@ fn build_top(
     rec: &ID3D12GraphicsCommandList4,
     dest: u64,
     n: u32,
+    title_descs: u64,
+    live: bool,
     frame: u64,
     hl: &crate::host::HostList,
 ) {
@@ -1193,10 +1470,39 @@ fn build_top(
     let Some(t) = state.tlas.get_mut(&dest) else { return };
     t.last = frame;
     t.count = n;
-    let words = [dest as u32, (dest >> 32) as u32, n, rows, (u64::from(TABLE_ROWS) * 32 * u64::from(TABLE_VERSIONS) - table_at) as u32, 0, 0, 0];
+    let words = [
+        dest as u32,
+        (dest >> 32) as u32,
+        n,
+        rows,
+        (u64::from(TABLE_ROWS) * 32 * u64::from(TABLE_VERSIONS) - table_at) as u32,
+        title_descs as u32,
+        (title_descs >> 32) as u32,
+        u32::from(top_compare() && title_descs != 0 && !live)
+            | (if !live && title_descs != 0 && split("VICTORY_RT_TOP_DESCS") { 2 } else { 0 }),
+    ];
+    if live {
+        COUNTS[LIVE_TOPS].fetch_add(1, Relaxed);
+    }
+    // The title's instance descriptions, read by the pass: brought up to
+    // date with this list (the title writes them from the processor; the
+    // builder's own dispatch brought them up before, ab28 read zeros live).
+    if title_descs != 0 && (live || top_compare() || words[7] & 2 != 0) {
+        crate::memory::ready_range(hl, title_descs, u64::from(n) * 64);
+        let (mut a, end) = (title_descs, title_descs + u64::from(n) * 64);
+        while a < end {
+            let Some(shadow) = crate::shadow::find(a, 1) else { break };
+            let len = shadow.left(a).min(end - a);
+            if len == 0 {
+                break;
+            }
+            shadow.refresh(hl, a, len);
+            a += len;
+        }
+    }
     // SAFETY: an open list; the pass and buffers outlive it.
     unsafe {
-        rec.SetPipelineState(&state.pass.instances);
+        rec.SetPipelineState(if live { &state.pass.top_live } else { &state.pass.instances });
         rec.SetComputeRootUnorderedAccessView(2, t.descs_gpu);
         rec.SetComputeRootUnorderedAccessView(3, table_gpu);
         rec.SetComputeRoot32BitConstants(0, 8, words.as_ptr().cast(), 0);
@@ -1218,6 +1524,59 @@ fn build_top(
     uav_barrier(rec);
     COUNTS[TOPS].fetch_add(1, Relaxed);
     COUNTS[INSTANCES].fetch_add(u64::from(n), Relaxed);
+}
+
+/// Whether the host alone builds top levels (A3.1; on with the native walks,
+/// `VICTORY_RT_TOP_LIVE=0` off):
+/// the title's builder is not given those of at least [`LIVE_LEAST`]
+/// instances (nor ones whose sizes the title asks for); [`top_live`] (the
+/// pass) writes what the title's programs read of them into title memory.
+/// With the native walks on and not checked (their check walks the
+/// console's structures); off with the host copies (the bail-outs). With the
+/// diagnostics build, `VICTORY_AB=<s>,VICTORY_RT_TOP_LIVE` turns it off and on
+/// in phases (the title refits no top levels: each build stands alone).
+pub fn top_live() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_RT_TOP_LIVE") == Some(false) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var_os("VICTORY_RT_TOP_LIVE"), Some(v) if v == "0")
+            && victory_shader::emit::rt_native()
+            && !victory_shader::emit::rt_native_verify()
+    }) && on()
+}
+
+/// Whether top level `dest` may be built live: a native walk traces its host
+/// copy now (one of [`scenes`]: settled, of the most instances). Others the
+/// title's builder builds, so no walk falls back to the console's walk of a
+/// live one.
+pub fn top_ready(dest: u64) -> bool {
+    scenes().iter().flatten().any(|s| s.0 == dest)
+}
+
+/// Top levels of fewer instances stay the title's builder's: its layout of a
+/// small one may leave no room for the live one's (header, a box, the nodes).
+pub const LIVE_LEAST: u32 = 16;
+
+/// A switch of the description check (`VICTORY_RT_TOP_DESCS=1`, with the
+/// title's builder on: host descriptions made as the live pass makes them,
+/// counted where they differ from the nodes'); with the diagnostics build
+/// also `VICTORY_AB=<s>,<switch>`.
+fn split(switch: &str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(switch) {
+        return on;
+    }
+    std::env::var_os(switch).is_some_and(|v| v == "1")
+}
+
+/// Whether the instance pass checks the console's nodes against the ones
+/// predicted from the title's descriptions (`VICTORY_RT_TOP_COMPARE=1`).
+fn top_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TOP_COMPARE").is_some_and(|v| v == "1"))
 }
 
 /// The empty top level's GPU address, once built and run.
@@ -1273,11 +1632,28 @@ fn say() {
                 let (cards, inst) = unsafe {
                     let p = s.counts.1.cast::<u32>();
                     let q = s.table.1.add((u64::from(TABLE_ROWS) * 32 * u64::from(TABLE_VERSIONS)) as usize).cast::<u32>();
-                    ([p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()], [q.read_volatile(), q.add(1).read_volatile()])
+                    let f = p.add(16 + (victory_shader::emit::FALLBACK_BYTE / 4) as usize).read_volatile();
+                    (
+                        [p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()],
+                        [
+                            q.read_volatile(),
+                            q.add(1).read_volatile(),
+                            q.add(2).read_volatile(),
+                            q.add(3).read_volatile(),
+                            f,
+                            q.add(4).read_volatile(),
+                            q.add(5).read_volatile(),
+                            q.add(6).read_volatile(),
+                            q.add(7).read_volatile(),
+                            q.add(8).read_volatile(),
+                            q.add(9).read_volatile(),
+                            q.add(10).read_volatile(),
+                        ],
+                    )
                 };
                 (s.blas.len(), s.live_bytes >> 20, s.ready.len(), s.pending.len(), s.tlas.len(), cards, inst)
             }
-            None => (0, 0, 0, 0, 0, [0; 3], [0; 2]),
+            None => (0, 0, 0, 0, 0, [0; 3], [0; 12]),
         }
     };
     tracing::info!(
@@ -1285,7 +1661,11 @@ fn say() {
          {} headers fetched, {} bottom levels built ({} leaves), {} not a structure, {} deferred, {} refused, {} out of memory, \
          {} copies named, {} without a host list; {} compacted ({} MB saved); {} top levels ({} instances); now {structures} bottom levels ({mb} MB of {} MB), \
          {tops} top levels, {ready} waiting, {pending} on their way; leaves skipped {}, opaque triangles {}, other {}; \
-         instances with a host copy {}, without {}",
+         instances with a host copy {}, without {}; top levels built live (VICTORY_RT_TOP_LIVE) {} (headers with no page of title memory \
+         on the card {}, nodes {}); lanes of native walks that ran the program's own walk (no host copy of their top level) {}; \
+         descriptions left out for a singular transform {}; description check (VICTORY_RT_TOP_DESCS): instances whose \
+         description names another bottom level than the node {}, left out {}; nodes with no bottom level whose description \
+         names one the host has {}; both kept, rows apart beyond 1e-3 {}; kept by the description alone {}, by the node alone {}",
         c[FRESH],
         c[UPDATES],
         c[REFITTED],
@@ -1308,7 +1688,78 @@ fn say() {
         on_card[2],
         inst[0],
         inst[1],
+        c[LIVE_TOPS],
+        inst[2],
+        inst[3],
+        inst[4],
+        inst[7],
+        inst[5],
+        inst[6],
+        inst[8],
+        inst[9],
+        inst[10],
+        inst[11],
     );
+    // The first instance whose rows are apart: description, node, header.
+    if inst[9] != 0 {
+        let n: [u32; 66] = {
+            let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                // SAFETY: inside the mapping; the card writes it.
+                Some(s) => unsafe {
+                    let q = s.table.1.add((u64::from(TABLE_ROWS) * 32 * u64::from(TABLE_VERSIONS)) as usize + 1160).cast::<u32>();
+                    std::array::from_fn(|k| q.add(k).read_volatile())
+                },
+                None => [0; 66],
+            }
+        };
+        let hex = |w: &[u32]| w.iter().map(|v| format!("{v:08x}")).collect::<Vec<_>>().join(" ");
+        tracing::info!(
+            "description check, rows apart: description {}: [{}]; node [{}]; bottom level header [{}]",
+            n[1],
+            hex(&n[2..18]),
+            hex(&n[18..50]),
+            hex(&n[50..66])
+        );
+    }
+    // The node check (`VICTORY_RT_TOP_COMPARE`): from byte 64 after the
+    // instance counts in the table buffer.
+    if top_compare() {
+        let n: [u32; 215] = {
+            let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                // SAFETY: inside the mapping; the card adds to it.
+                Some(s) => unsafe {
+                    let q = s.table.1.add((u64::from(TABLE_ROWS) * 32 * u64::from(TABLE_VERSIONS)) as usize + 64).cast::<u32>();
+                    std::array::from_fn(|k| q.add(k).read_volatile())
+                },
+                None => [0; 215],
+            }
+        };
+        let hex = |w: &[u32]| w.iter().map(|v| format!("{v:08x}")).collect::<Vec<_>>().join(" ");
+        tracing::info!(
+            "top-level node check (VICTORY_RT_TOP_COMPARE), since the start: {} nodes; per dword bits other: [{}]; beyond 1e-5: [{}]; \
+             dword 14 other in {}, the first: description {} dwords {:#010x}; description [{}]; node [{}]; bottom level header [{}]; \
+             a top level's header lately [{}]; dword 31 other in {}, the first: description {} dwords {:#010x}; description [{}]; \
+             node [{}]; bottom level header [{}]",
+            n[64],
+            n[..32].iter().map(u32::to_string).collect::<Vec<_>>().join(" "),
+            n[32..64].iter().map(u32::to_string).collect::<Vec<_>>().join(" "),
+            n[65],
+            n[66],
+            n[67],
+            hex(&n[68..84]),
+            hex(&n[84..116]),
+            hex(&n[116..132]),
+            hex(&n[132..148]),
+            n[214],
+            n[148],
+            n[149],
+            hex(&n[150..166]),
+            hex(&n[166..198]),
+            hex(&n[198..214]),
+        );
+    }
     // The native walks' check (`VICTORY_RT_NATIVE_VERIFY`): the counts its
     // marker keeps from byte 64 of the counts buffer (`victory-shader`
     // `intersect.rs` `bvh_verify`).
@@ -1358,13 +1809,28 @@ fn say() {
             v[33],
         );
         // Per walk (`rtpatch` numbers them 8 a known program): from dword 40,
-        // sixteen a walk, 64 walks (`intersect.rs` `bvh_verify` says them).
-        let walks: [u32; 1024] = {
+        // sixteen a walk, 128 walks (`intersect.rs` `bvh_verify` says them).
+        let walks: [u32; 2048] = {
             let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
                 // SAFETY: inside the mapping; the card adds to it.
                 Some(s) => unsafe {
                     let p = s.counts.1.cast::<u32>().add(16 + 40);
+                    std::array::from_fn(|k| p.add(k).read_volatile())
+                },
+                None => [0; 2048],
+            }
+        };
+        // Walk none by where the host's hit lies (byte 9216 of the check's
+        // counts, eight a walk: within 0.05, 1, 64 of the walk's extent,
+        // within 64 of its start; aborted walks, of them the host a hit; the
+        // host a non-opaque hit).
+        let gaps: [u32; 1024] = {
+            let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                // SAFETY: inside the mapping; the card adds to it.
+                Some(s) => unsafe {
+                    let p = s.counts.1.cast::<u32>().add(16 + 2304);
                     std::array::from_fn(|k| p.add(k).read_volatile())
                 },
                 None => [0; 1024],
@@ -1377,7 +1843,9 @@ fn say() {
             .filter(|(_, w)| w[0] != 0)
             .map(|(id, w)| {
                 format!(
-                    "{}.{}: {} rays, {} wrong, {} host none, {} walk none; both a hit {} (instance {}, leaf {}, kind {}, \
+                    "{}.{}: {} rays, {} wrong, {} host none, {} walk none (host hit within 0.05 of the end {}, 1 {}, 64 {}, \
+                     64 of the start {}; non-opaque {}); walks out of steps {} ({} of them the host a hit); both a hit {} \
+                     (instance {}, leaf {}, kind {}, \
                      distance {}), the first: t {} host {}, instance {:#x} host {:#x}, leaf {:#x} host {:#x}, kind {:#x} host {:#x}",
                     id / 8,
                     id % 8,
@@ -1385,6 +1853,13 @@ fn say() {
                     w[1],
                     w[2],
                     w[3],
+                    gaps[8 * id],
+                    gaps[8 * id + 1],
+                    gaps[8 * id + 2],
+                    gaps[8 * id + 3],
+                    gaps[8 * id + 6],
+                    gaps[8 * id + 4],
+                    gaps[8 * id + 5],
                     w[8],
                     w[4],
                     w[5],
@@ -1402,5 +1877,21 @@ fn say() {
             })
             .collect();
         tracing::info!("native walk check per walk (program.walk): {}", per.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::core::s;
+
+    /// The passes compile (fxc, `cs_5_1`): a run compiles them only when the
+    /// host copies start.
+    #[test]
+    fn passes_compile() {
+        for entry in [s!("header"), s!("leaves"), s!("instances"), s!("top_live")] {
+            if let Err(e) = crate::host::compile(super::SOURCE, entry, s!("cs_5_1")) {
+                panic!("{e}");
+            }
+        }
     }
 }

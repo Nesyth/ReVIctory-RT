@@ -173,7 +173,10 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
-pub use rtmirror::{RtBuild, RtGeometry, build as rt_mirror_build, copy as rt_mirror_copy, on as rt_mirror_on, rehydrate as rt_mirror_rehydrate};
+pub use rtmirror::{
+    LIVE_LEAST as RT_LIVE_LEAST, RtBuild, RtGeometry, build as rt_mirror_build, copy as rt_mirror_copy, on as rt_mirror_on,
+    rehydrate as rt_mirror_rehydrate, top_live as rt_top_live, top_ready as rt_top_ready,
+};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

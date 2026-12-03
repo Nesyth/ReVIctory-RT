@@ -1565,6 +1565,30 @@ pub(crate) fn ready(
     })
 }
 
+/// Before a pass of ours reads `[at, at + len)` of title memory by address
+/// (`rtmirror.rs`: the instance descriptions a top level is made from, which
+/// the title's processor writes): its pages are made ready and what the
+/// title wrote there goes up with `list`. (A builder dispatch names 256 KiB
+/// of each root view: a top level of 5,800 instances, 370 KB of
+/// descriptions, was made from stale ones past that, ab32.)
+pub(crate) fn ready_range(list: &HostList, at: u64, len: u64) {
+    if len == 0 || !(1 << 32..1 << 40).contains(&at) {
+        return;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    let len = len.min(BUILT);
+    // Looked at again even if already this frame: the title writes them
+    // just before it asks for the build.
+    for page in at / PAGE..=(at + len - 1) / PAGE {
+        if let Some(held) = m.pages.get_mut(&page) {
+            held.looked = u64::MAX;
+        }
+    }
+    m.ready(at, len);
+    m.bring_up(list, false);
+}
+
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
 /// one thread that stores a structure's compacted size) and when title memory
 /// has them, and the copies to a place of that size.

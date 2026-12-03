@@ -2141,12 +2141,20 @@ impl State {
     /// Title memory by address as this list's shaders find it: the memory's
     /// ready state, the view heap the copies' views are in, and the GPU
     /// handle of the first of them (`rtmirror`'s passes read title memory so).
-    pub(crate) fn title_memory(&self, list: &HostList) -> Option<(crate::memory::Ready, ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+    /// `written`: structures the passes write (live top levels), made ready
+    /// as a builder's dispatch that writes them makes them (their pages on
+    /// the card).
+    pub(crate) fn title_memory(
+        &self,
+        list: &HostList,
+        written: &[u64],
+    ) -> Option<(crate::memory::Ready, ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE)> {
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let ready = crate::memory::ready(list, heap, &[], &[], &[], crate::memory::Use::Reads, None)?;
+        let use_ = if written.is_empty() { crate::memory::Use::Reads } else { crate::memory::Use::Builds { back: false } };
+        let ready = crate::memory::ready(list, heap, written, written, &[], use_, None)?;
         let table = heap.gpu_handle(ready.base);
         Some((ready, heap.heap.clone(), table))
     }

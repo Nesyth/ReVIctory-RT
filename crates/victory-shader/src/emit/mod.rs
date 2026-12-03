@@ -271,7 +271,12 @@ pub fn rt_native() -> bool {
 
 /// The native walks' code version (bump on any change of `rtpatch.rs` or of
 /// what `intersect.rs` emits for its marker).
-pub const RT_NATIVE_VERSION: u32 = 20;
+pub const RT_NATIVE_VERSION: u32 = 26;
+
+/// The byte of `SLOT_RT_COUNTS` (64 bytes into the mirror's counts buffer)
+/// counting lanes whose native walk found no mirror of its top level and ran
+/// the program's own walk (`victory-gpu` `rtmirror.rs` logs it).
+pub const FALLBACK_BYTE: u32 = 14336;
 
 /// `VICTORY_RT_NATIVE_VERIFY=1` (with [`rt_native`]): closest-hit walks run
 /// both the host ray query and the program's own walk, keep the walk's

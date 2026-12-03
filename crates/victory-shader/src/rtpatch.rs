@@ -82,9 +82,9 @@ struct Packet {
     /// SGPRs the candidate code reads as EXEC saved before it.
     exec_saves: &'static [u8],
     /// Where the program reads the hit's leaf and instance after the walk
-    /// (0 where none).
+    /// (0 where none; some walks keep no instance).
     leaf_out: u8,
-    instance_out: u8,
+    instance_out: Option<u8>,
     /// The ray flags (0x4: the first hit taken ends the query).
     flags: u32,
     /// What the program's walk starts from that the query and the candidate
@@ -1278,6 +1278,14 @@ const DISTANT: Known = Known {
         (0x1050, 0xF198_9F07),
         (0x1544, 0x7E36_032D),
         (0x1720, 0x7E2E_0280),
+        (0x1968, 0xBF85_038F),
+        (0x199C, 0xBF80_0000),
+        (0x1A04, 0xF198_9F07),
+        (0x1A24, 0x9002_835D),
+        (0x1A28, 0xBE83_0380),
+        (0x1A30, 0x8FA8_8602),
+        (0x25D8, 0x7E32_032A),
+        (0x27A8, 0x361C_3284),
     ],
     walks: &[Walk {
         enter_at: 0x904,
@@ -1299,10 +1307,39 @@ const DISTANT: Known = Known {
             any_hit: (0x1318, 0x1550),
             exec_saves: &[1],
             leaf_out: 24,
-            instance_out: 25,
+            instance_out: Some(25),
             flags: 0x14,
             restore: &[24, 25, 27],
             restore_s: &[24, 92],
+        }),
+    },
+    // Walk B (0x19A0 .. 0x2748): the far top level (s76 s77, in s36 s37),
+    // the same ray from v20 to v21, lanes in s91, the instance in s93; only
+    // the hit's leaf is read after it (v25).
+    Walk {
+        enter_at: 0x199C,
+        walk: 0x19A0,
+        exit: 0x27A8,
+        tlas: (36, 37),
+        tmin: 20,
+        tmax: 21,
+        origin: [12, 17, 18],
+        direction: [14, 15, 16],
+        scratch: 200,
+        mask: Mask::Literal(0xA0),
+        hand: Hand::Packet(Packet {
+            lanes: 91,
+            t: 44,
+            leaf: 28,
+            instance: 93,
+            derive: &[0x1A24, 0x1A28, 0x1A30],
+            any_hit: (0x23B0, 0x25DC),
+            exec_saves: &[1],
+            leaf_out: 25,
+            instance_out: None,
+            flags: 0x14,
+            restore: &[21, 25],
+            restore_s: &[24, 93],
         }),
     }],
 };
@@ -1809,8 +1846,11 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
                     stub.push(s_mov(EXEC_LO, WALKING));
                     stub.push(v_mov(WALK_ID, 0x80 + (8 * program + n) as u32));
                     stub.push(v_mov(X, ZERO));
-                    // No I, J or hit kind from the walk: the host's own there.
-                    let walk_results = [w.tmax, P + 2, P + 3, K, p.leaf_out, p.instance_out, X, KEEP, WALK_ID, KEEP, KEEP, KEEP];
+                    // No I, J or hit kind from the walk: the host's own
+                    // there; without an instance its leaf where the check
+                    // looks for a hit.
+                    let hit = p.instance_out.unwrap_or(p.leaf_out);
+                    let walk_results = [w.tmax, P + 2, P + 3, K, p.leaf_out, hit, X, KEEP, WALK_ID, KEEP, KEEP, KEEP];
                     stub.extend(marker(CHECK, CHECKED, walk_results));
                     stub.push(s_mov(WALKING, ZERO));
                     stub.push(s_mov(EXEC_LO, LOOPING));
@@ -1819,8 +1859,11 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
                     stub.extend(marker(COMMITTED_HIT, P, ray));
                     stub.extend(marker(COMMITTED, K, ray));
                     stub.push(v_cmp(V_CMP_NE_U32, ZERO, P));
-                    for (dst, src) in [(w.tmax, P + 1), (p.leaf_out, K + 1), (p.instance_out, K + 2)] {
+                    for (dst, src) in [(w.tmax, P + 1), (p.leaf_out, K + 1)] {
                         stub.push(vop2(V_CNDMASK_B32, dst, vgpr(dst), src));
+                    }
+                    if let Some(i) = p.instance_out {
+                        stub.push(vop2(V_CNDMASK_B32, i, vgpr(i), K + 2));
                     }
                     stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
                     stub.push(branch(S_BRANCH, at(&stub), w.exit / 4));

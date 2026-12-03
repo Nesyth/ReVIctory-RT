@@ -271,7 +271,7 @@ pub fn rt_native() -> bool {
 
 /// The native walks' code version (bump on any change of `rtpatch.rs` or of
 /// what `intersect.rs` emits for its marker).
-pub const RT_NATIVE_VERSION: u32 = 19;
+pub const RT_NATIVE_VERSION: u32 = 20;
 
 /// `VICTORY_RT_NATIVE_VERIFY=1` (with [`rt_native`]): closest-hit walks run
 /// both the host ray query and the program's own walk, keep the walk's

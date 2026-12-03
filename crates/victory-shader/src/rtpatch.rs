@@ -6,7 +6,7 @@
 //! For each walk of a program this knows, the branch that enters the walk is
 //! sent to a stub appended to the code. The stub puts the top level's
 //! address (the walk's own register pair, bits 8 to 39), the ray flags and
-//! the instance mask in s48..s51 and runs markers: `image_bvh64_intersect_ray`
+//! the instance mask in s100..s103 and runs markers: `image_bvh64_intersect_ray`
 //! with `glc` set, addresses `[tmin, -, tmax, origin x3, direction x3, -, -,
 //! -]`, which the emitter makes DXR ray-query calls (`emit/intersect.rs`
 //! `bvh_query`; the marker's `dim` field says which). With no mirror of that
@@ -25,6 +25,8 @@
 //!   the candidate's), the query commits it too. When the traversal is done,
 //!   the committed hit's console values go into the registers the walk
 //!   commits to, and the stub branches to the walk's exit.
+//! - **Faces** (inside-geometry tests): the same loop with every triangle a
+//!   candidate; back faces committed, front faces' nearest distance kept.
 //!
 //! With `VICTORY_RT_NATIVE_VERIFY=1` closest-hit walks keep the program's
 //! result: the stub runs the query as above, puts back the registers the
@@ -44,7 +46,29 @@ enum Hand {
     First { result: u8 },
     /// Closest hit: the committed hit's console values.
     Closest(Closest),
+    /// Faces: every triangle a candidate (the walk forces them all
+    /// non-opaque and culls nothing); a back face is taken (the extent shrinks
+    /// to it), a front face only lowers [`Faces::front`] to its distance.
+    Faces(Faces),
 }
+
+/// A faces walk (ScreenProbes walks 4-5, VBuffer walk 7: whether a probe or a
+/// point lies inside geometry, from the nearest back face and the nearest
+/// front face before it). The extent ([`Walk::tmax`]) ends as the nearest
+/// back face's distance.
+struct Faces {
+    /// The nearest front face's distance (the extent at the start where none).
+    front: u8,
+    /// The nearest back face's leaf pointer (0 where none).
+    leaf: u8,
+    /// 0 unless the walk ran out of steps, then -1.
+    abort: u8,
+}
+
+/// The ray flags of a faces walk: RAY_FLAG_FORCE_NON_OPAQUE.
+const FORCE_NON_OPAQUE: u32 = 0x2;
+/// `v_min_f32` (VOP2).
+const V_MIN_F32: u32 = 0x0F;
 
 /// A closest-hit walk: the registers it commits to (its commit block), its
 /// code for one non-opaque candidate and what that code reads. The
@@ -218,6 +242,9 @@ const VBUFFER: Known = Known {
         (0x6298, 0xBF82_05CF),
         (0x7FF4, 0x7DAA_8681),
         (0x8838, 0xBEFE_0338),
+        (0xA32C, 0xBF82_0002),
+        (0xA5A4, 0xF19C_9F07),
+        (0xAAB8, 0xBEFE_0309),
     ],
     walks: &[Walk {
         enter_at: 0x8F4,
@@ -371,12 +398,28 @@ const VBUFFER: Known = Known {
             exec_saves: &[56, 57],
             restore: &[28, 29, 30, 31, 32, 33, 34, 35, 37, 38, 40, 41, 62, 63, 64],
         }),
+    },
+    // Walk 7: faces (the top level of the table's +0xE0 descriptor, s6/s3; s48-s51 live through it). The ray is
+    // the world one the walk copies (origin v8 v10 v11, direction v0 v7 v9); extent v12 and front v13 10000 at the
+    // start, leaf v20 and v16 0.
+    Walk {
+        enter_at: 0xA32C,
+        walk: 0xA338,
+        exit: 0xAAB8,
+        tlas: (6, 3),
+        tmin: 16,
+        tmax: 12,
+        origin: [8, 10, 11],
+        direction: [0, 7, 9],
+        scratch: 200,
+        mask: Mask::Literal(0xFF),
+        hand: Hand::Faces(Faces { front: 13, leaf: 20, abort: 52 }),
     }],
 };
 
 /// CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar: its first three walks (0x8A8, 0x1730,
 /// 0x22E0), the VBuffer walks' template with other registers (rt-native/walkspec.py), instance mask 0xDA; the
-/// all cull back faces. Walks 4 and 5 (0x2FE8, 0x39F0) are another kind (they keep back-face hits) and stay the
+/// all cull back faces. Walks 4 and 5 (0x2FE8, 0x39F0) are faces walks (see [`Faces`]); the
 /// program's own.
 const PROBES: Known = Known {
     hash: "f22a76fcb967ee59",
@@ -397,6 +440,12 @@ const PROBES: Known = Known {
         (0x290C, 0x7DAA_7C81),
         (0x2B08, 0xBEFE_0314),
         (0x2C40, 0xBEFE_031B),
+        (0x2FE4, 0xBF82_0002),
+        (0x329C, 0xF19C_9F07),
+        (0x3818, 0xBEFE_0317),
+        (0x39EC, 0xBF82_0002),
+        (0x3CA4, 0xF19C_9F07),
+        (0x4220, 0xBEFE_0311),
     ],
     walks: &[
         Walk {
@@ -474,6 +523,34 @@ const PROBES: Known = Known {
                 restore: &[23, 24, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 57, 58, 59],
             }),
         },
+        // Walks 4 and 5: faces, one top level (s6/s7, from s20/s21), the world ray (origin v10 v12 v13, direction
+        // v7 v8 v9); extent and front 10000 at the start, the leaf 0.
+        Walk {
+            enter_at: 0x2FE4,
+            walk: 0x2FF0,
+            exit: 0x3818,
+            tlas: (6, 7),
+            tmin: 31,
+            tmax: 16,
+            origin: [10, 12, 13],
+            direction: [7, 8, 9],
+            scratch: 200,
+            mask: Mask::Literal(0xFF),
+            hand: Hand::Faces(Faces { front: 28, leaf: 31, abort: 49 }),
+        },
+        Walk {
+            enter_at: 0x39EC,
+            walk: 0x39F8,
+            exit: 0x4220,
+            tlas: (6, 7),
+            tmin: 33,
+            tmax: 28,
+            origin: [10, 12, 13],
+            direction: [7, 8, 9],
+            scratch: 200,
+            mask: Mask::Literal(0xFF),
+            hand: Hand::Faces(Faces { front: 30, leaf: 33, abort: 51 }),
+        },
     ],
 };
 
@@ -525,12 +602,13 @@ fn v_mov(dst: u8, src: u32) -> u32 {
 }
 
 /// The marker: `image_bvh64_intersect_ray glc v[data:+3], [12 addresses],
-/// s[48:51]` with `dim` = `mode`.
+/// s[100:103]` with `dim` = `mode` (s100-s103: no known program uses them; s48-s51,
+/// first, are live through VBuffer walk 7).
 fn marker(mode: u32, data: u8, addresses: [u8; 12]) -> [u32; 5] {
     let packed = |k: usize| addresses[k..(k + 4).min(12)].iter().enumerate().fold(0u32, |a, (i, &r)| a | u32::from(r) << (8 * i));
     [
         0xF19C_BF07 | mode << 3,
-        12 << 16 | u32::from(data) << 8 | u32::from(addresses[0]),
+        (RSRC / 4) << 16 | u32::from(data) << 8 | u32::from(addresses[0]),
         packed(1),
         packed(5),
         packed(9),
@@ -557,6 +635,8 @@ const WALK_ID: u8 = 209;
 const SAVED: u8 = 210;
 const KEEP: u8 = 240;
 const CHECKED: u8 = 244;
+/// The markers' resource SGPRs (top level low and high, ray flags, mask).
+const RSRC: u32 = 100;
 const LOOPING: u32 = 96;
 const ENTRY_EXEC: u32 = 97;
 /// The query loop's turns so far (the wave's), and the most it takes: past
@@ -632,16 +712,17 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
         let flags = match &w.hand {
             Hand::Closest(c) => c.flags,
             Hand::First { .. } => 0,
+            Hand::Faces(_) => FORCE_NON_OPAQUE,
         };
-        let mut stub = vec![s_mov(48, u32::from(w.tlas.0)), s_mov(49, u32::from(w.tlas.1))];
+        let mut stub = vec![s_mov(RSRC, u32::from(w.tlas.0)), s_mov(RSRC + 1, u32::from(w.tlas.1))];
         if flags <= 64 {
-            stub.push(s_mov(50, 0x80 + flags));
+            stub.push(s_mov(RSRC + 2, 0x80 + flags));
         } else {
-            stub.extend([s_mov(50, 0xFF), flags]);
+            stub.extend([s_mov(RSRC + 2, 0xFF), flags]);
         }
         match w.mask {
-            Mask::Literal(m) => stub.extend([s_mov(51, 0xFF), m]),
-            Mask::Sgpr(s) => stub.push(s_mov(51, u32::from(s))),
+            Mask::Literal(m) => stub.extend([s_mov(RSRC + 3, 0xFF), m]),
+            Mask::Sgpr(s) => stub.push(s_mov(RSRC + 3, u32::from(s))),
         }
         let ray = [
             w.tmin,
@@ -756,6 +837,75 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
                     stub.push(branch(S_BRANCH, at(&stub), w.exit / 4));
                 }
             }
+            Hand::Faces(f) => {
+                stub.push(s_mov(ENTRY_EXEC, EXEC_LO));
+                stub.extend(marker(START, P, ray));
+                if verify {
+                    stub.push(v_mov(KEEP, vgpr(P)));
+                }
+                stub.push(v_cmp(V_CMP_EQ_U32, MINUS_ONE, P));
+                stub.push(branch(S_CBRANCH_VCCNZ, at(&stub), w.walk / 4));
+                if verify {
+                    stub.push(v_mov(SAVED, vgpr(f.front)));
+                }
+                stub.push(s_mov(LOOPING, EXEC_LO));
+                stub.push(s_mov(TURNS, ZERO));
+                // The loop: the traversal to its next candidate (every
+                // triangle is one).
+                let looping = at(&stub);
+                stub.push(s_add(TURNS, 0x81));
+                stub.push(s_cmp_gt_u32(TURNS, 0x80 + MOST_TURNS));
+                let to_capped = stub.len();
+                stub.push(NOP);
+                stub.push(s_mov(EXEC_LO, LOOPING));
+                stub.extend(marker(PROCEED, P, ray));
+                stub.extend(marker(CANDIDATE, K, [P; 12]));
+                stub.push(v_cmp(V_CMP_EQ_U32, 0x81, P));
+                stub.push(s_mov(LOOPING, VCC_LO));
+                let to_done = stub.len();
+                stub.push(NOP);
+                stub.push(s_mov(EXEC_LO, VCC_LO));
+                // A front face (hit kind 0xFE): `front` lowered to its
+                // distance, not taken; a back face taken.
+                stub.push(v_cmp(V_CMP_EQ_U32, 0xFF, K));
+                stub.push(0xFE);
+                stub.push(vop2(V_MIN_F32, K + 3, vgpr(f.front), P + 1));
+                stub.push(vop2(V_CNDMASK_B32, f.front, vgpr(f.front), K + 3));
+                stub.push(v_mov(X, ZERO));
+                stub.push(vop2(V_CNDMASK_B32, X, 0x81, X));
+                stub.extend(marker(TAKE, K, [X; 12]));
+                stub.push(branch(S_BRANCH, at(&stub), looping));
+                let done = at(&stub);
+                stub[to_done] = branch(S_CBRANCH_VCCZ, stub_at + to_done, done);
+                stub[to_capped] = branch(S_CBRANCH_SCC1, stub_at + to_capped, done);
+                stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
+                stub.extend(marker(COMMITTED_HIT, P, ray));
+                stub.extend(marker(COMMITTED, K, ray));
+                if verify {
+                    stub.push(v_mov(f.front, vgpr(SAVED)));
+                    stub.push(branch(S_BRANCH, at(&stub), w.walk / 4));
+                    let check_at = at(&stub);
+                    let exit_word = words[w.exit / 4];
+                    words[w.exit / 4] = branch(S_BRANCH, w.exit / 4, check_at);
+                    stub.push(exit_word);
+                    stub.push(v_mov(WALK_ID, 0x80 + (8 * program + n) as u32));
+                    // The walk keeps no I, J, hit kind or instance: the
+                    // host's own there; its leaf also where the check looks
+                    // for a hit (the instance's place).
+                    let walk_results = [w.tmax, P + 2, P + 3, K, f.leaf, f.leaf, f.abort, KEEP, WALK_ID, KEEP, KEEP, KEEP];
+                    stub.extend(marker(CHECK, CHECKED, walk_results));
+                    stub.push(branch(S_BRANCH, at(&stub), w.exit / 4 + 1));
+                } else {
+                    stub.push(v_cmp(V_CMP_NE_U32, ZERO, P));
+                    stub.push(vop2(V_CNDMASK_B32, w.tmax, vgpr(w.tmax), P + 1));
+                    stub.push(vop2(V_CNDMASK_B32, f.leaf, vgpr(f.leaf), K + 1));
+                    stub.push(v_mov(f.abort, ZERO));
+                    stub.push(s_mov(EXEC_LO, LOOPING));
+                    stub.push(v_mov(f.abort, MINUS_ONE));
+                    stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
+                    stub.push(branch(S_BRANCH, at(&stub), w.exit / 4));
+                }
+            }
         }
         words[w.enter_at / 4] = branch(S_BRANCH, w.enter_at / 4, stub_at);
         words.extend(stub);
@@ -811,14 +961,26 @@ mod tests {
             .collect()
     }
 
+    /// The markers of a known program's stubs, in order.
+    fn expected(k: &Known, verify: bool) -> Vec<u32> {
+        k.walks
+            .iter()
+            .flat_map(|w| match (&w.hand, verify) {
+                (Hand::First { .. }, _) => vec![FIRST_HIT],
+                (Hand::Closest(_), false) | (Hand::Faces(_), false) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED],
+                (Hand::Closest(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, CHECK],
+                (Hand::Faces(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED, CHECK],
+            })
+            .collect()
+    }
+
     #[test]
     fn vbuffer_stub_decodes() {
         let code = program(&VBUFFER);
         let patched = patch_with(&code, false).expect("known");
         let n = names(&patched, code.len());
         assert_eq!(n[..6], ["s_mov_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32", "image_bvh64_intersect_ray"]);
-        let one = [START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED];
-        assert_eq!(modes(&patched, code.len()), one.repeat(VBUFFER.walks.len()));
+        assert_eq!(modes(&patched, code.len()), expected(&VBUFFER, false));
         // The candidate code's copy is in the stub, whole.
         let Hand::Closest(c) = &VBUFFER.walks[0].hand else { unreachable!() };
         let region = (c.any_hit.1 - c.any_hit.0) / 4;
@@ -830,7 +992,7 @@ mod tests {
         let add = insts.iter().find(|i| i.offset >= code.len() && i.name() == Some("s_add_u32")).unwrap();
         assert_eq!(add.words[0], 0x8000_0000 | TURNS << 16 | 0x81 << 8 | TURNS);
         let verify = patch_with(&code, true).expect("known");
-        assert_eq!(modes(&verify, code.len()), [START, PROCEED, CANDIDATE, TAKE, CHECK].repeat(VBUFFER.walks.len()));
+        assert_eq!(modes(&verify, code.len()), expected(&VBUFFER, true));
         // The walk's exit goes through the check.
         let exit = u32::from_le_bytes(verify[0x1C00..0x1C04].try_into().unwrap());
         assert_eq!(exit >> 16, 0xBF82);
@@ -847,8 +1009,7 @@ mod tests {
             for verify in [false, true] {
                 let patched = patch_with(&code, verify).unwrap_or_else(|| panic!("{} patches", k.hash));
                 let m = modes(&patched, code.len());
-                let walks = m.iter().filter(|&&x| x == START || x == FIRST_HIT).count();
-                assert_eq!(walks, k.walks.len(), "{}: {m:?}", k.hash);
+                assert_eq!(m, expected(k, verify), "{}", k.hash);
                 for w in k.walks {
                     let at = u32::from_le_bytes(patched[w.enter_at..w.enter_at + 4].try_into().unwrap());
                     assert_eq!(at >> 16, 0xBF82, "{} {:#x}", k.hash, w.enter_at);

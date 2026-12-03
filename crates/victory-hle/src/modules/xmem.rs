@@ -143,6 +143,23 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // Committed write-combined memory as the card's own at the address the
+    // title would get (`victory_gpu::title_memory_on_card`, VICTORY_WC_CARD=1):
+    // that address is found by a reservation made and let go at once, and
+    // the card's memory is mapped into the hole; if it cannot be, the call
+    // below allocates as before.
+    if constrained
+        && !placeholder
+        && kind & MEM_COMMIT != 0
+        && asked & WRITE_COMBINED != 0
+        && victory_gpu::wc_card_on()
+        && let Some(at) = card_memory(size, &mut parameter)
+    {
+        victory_gpu::title_memory_allocated(at, size);
+        victory_gpu::title_memory_write_combined(at, size);
+        note_protection(asked, kind, flags, at, size);
+        return at as *mut c_void;
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -216,6 +233,21 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// [`XMemVirtualAlloc`] of committed write-combined memory with the card's
+/// memory there: the address a reservation with the title's requirements
+/// gets, let go again so the card's mapping lands in the hole.
+fn card_memory(size: usize, parameter: &mut MEM_EXTENDED_PARAMETER) -> Option<usize> {
+    // SAFETY: a reservation of `size` bytes with the title's address
+    // requirements (`parameter`), released at once.
+    let hole = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS, parameter, 1) };
+    if hole.is_null() {
+        return None;
+    }
+    // SAFETY: the reservation just made.
+    unsafe { VirtualFree(hole, 0, MEM_RELEASE) };
+    victory_gpu::title_memory_on_card(hole as usize, size).then_some(hole as usize)
 }
 
 /// What the title asks for its render-target aliasing pool

@@ -229,6 +229,9 @@ struct Memory {
     free: Vec<FreePage>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
+    /// Numbers of shadows over whole heaps of title memory that is the
+    /// card's own (`crate::cardwc`), and each heap's first address.
+    card_numbers: Vec<(usize, u64)>,
     /// Pages taken from faults.
     faulted: usize,
     /// Per host view heap (by address): the first slot of its run, and how
@@ -351,6 +354,7 @@ impl Memory {
             packed_sweep: 0,
             free: Vec::new(),
             open: Default::default(),
+            card_numbers: Vec::new(),
             faulted: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -412,6 +416,11 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        // Title memory that is the card's own: always there, never asked
+        // about (the card's mapping is not write-watched).
+        if crate::cardwc::contains(at, at + PAGE as usize) {
+            return true;
+        }
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
@@ -455,6 +464,26 @@ impl Memory {
             return false;
         }
         let start = page * PAGE;
+        // Title memory that is the card's own (`crate::cardwc`): the page is
+        // the heap's, one number for all of it. Pages of title buffers take
+        // stores by address only once the builder names the buffer
+        // ([`Memory::opens`]), as copies of title buffers do; other pages
+        // take them, as arena pages did (they land in title memory itself).
+        if let Some((shadow, base)) = crate::shadow::card_heap_shadow(start) {
+            let Some(n) = self.number(shadow) else {
+                return false;
+            };
+            if !self.card_numbers.iter().any(|c| c.0 == n) {
+                self.card_numbers.push((n, base));
+            }
+            if crate::shadow::in_buffer(start, PAGE).is_some() {
+                close(self.entry(page), n, start - base);
+            } else {
+                fill(self.entry(page), n, start - base);
+            }
+            self.mark_directory_dirty();
+            return true;
+        }
         if crate::shadow::in_buffer(start, PAGE).is_some() {
             let Some(shadow) = crate::shadow::find(start, PAGE) else {
                 return false;
@@ -735,6 +764,33 @@ impl Memory {
         let Some(n) = self.map(address / PAGE).then(|| self.copy_of(address / PAGE)).flatten() else {
             return;
         };
+        // In a heap that is the card's own: the pages of the title buffer
+        // holding `address`, not the whole heap.
+        if let Some(&(_, base)) = self.card_numbers.iter().find(|c| c.0 == n) {
+            let Some((first, len)) = crate::shadow::in_buffer(address, 1) else {
+                return;
+            };
+            if !self.open.insert(first as usize | 1 << 63) {
+                return;
+            }
+            tracing::info!(
+                start = format_args!("{first:#x}"),
+                len,
+                "title memory by address: the structure builder may store in a title buffer (on the card, VICTORY_WC_CARD)"
+            );
+            let mut wrote = false;
+            for page in first.div_ceil(PAGE)..(first + len) / PAGE {
+                if !self.map(page) || self.copy_of(page) != Some(n) {
+                    continue;
+                }
+                fill(self.entry(page), n, page * PAGE - base);
+                wrote = true;
+            }
+            if wrote {
+                self.mark_directory_dirty();
+            }
+            return;
+        }
         if self.pages.contains_key(&(address / PAGE)) || !self.open.insert(n) {
             return;
         }

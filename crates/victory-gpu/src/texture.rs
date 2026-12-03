@@ -1553,7 +1553,12 @@ impl Staging {
             // (`crate::soft::guard_for_upload`).
             crate::soft::guard_for_upload(start, start + size);
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+        // Title memory that is the card's own (`crate::cardwc`): nothing
+        // tells of the title's writes there, so the texture is looked at as
+        // one in view memory whose guard saw nothing (below): hashed by
+        // turns, and whenever shaders' writes into it were noted.
+        let card = crate::cardwc::contains(start, start + size);
+        if !alone && !card && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
@@ -1678,8 +1683,14 @@ impl Staging {
             return size;
         }
         // (Pages the runtime shows through its table, `crate::soft`, are not
-        // mapped: read through it, never in place, which would map them.)
-        if through_copy() || crate::soft::any(start, start + size) {
+        // mapped: read through it, never in place, which would map them.
+        // Title memory that is the card's own: read by streaming loads into
+        // memory of ours, hashed and detiled there; in place it reads at
+        // 24 MB/s.)
+        if card {
+            crate::cardwc::counted(crate::cardwc::TEXTURE, start, size);
+        }
+        if through_copy() || card || crate::soft::any(start, start + size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -2181,6 +2192,10 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // Title memory that is the card's own (`crate::cardwc`): always there.
+    if crate::cardwc::contains(at as usize, (at as usize).saturating_add(len)) {
+        return true;
+    }
     // (What the title has unmapped and the system still shows is not there.)
     if crate::soft::leaving(at as usize, (at as usize).saturating_add(len)) {
         return false;
@@ -2223,6 +2238,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
+    // Title memory that is the card's own (`crate::cardwc`): all there.
+    if crate::cardwc::contains(at, at.saturating_add(len)) {
+        return (of, of);
+    }
     let mut there = 0;
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
@@ -2284,6 +2303,10 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         return 0;
     }
     let start = at as usize;
+    // Title memory that is the card's own (`crate::cardwc`): all there.
+    if crate::cardwc::contains(start, start + len) {
+        return len as u64;
+    }
     // Streamed textures lie in views of physical pages, of which the runtime
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).

@@ -8943,6 +8943,7 @@ impl HostList {
                     }
                     batch.title_written();
                     crate::port::copied(dst, src, len);
+                    crate::cardwc::counted(crate::cardwc::COPY, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
@@ -8974,6 +8975,7 @@ impl HostList {
                         prep::stat_add(prep::S_FILLS_SKIPPED, 1);
                         continue;
                     }
+                    crate::cardwc::counted(crate::cardwc::FILL, src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -10770,6 +10772,12 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Title memory that is the card's own (`crate::cardwc`): always mapped,
+    // read by streaming loads (a plain copy reads it at 24 MB/s).
+    if crate::cardwc::contains(src as usize, (src as usize).saturating_add(len)) {
+        crate::cardwc::read(src, dst, len);
+        return true;
+    }
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.

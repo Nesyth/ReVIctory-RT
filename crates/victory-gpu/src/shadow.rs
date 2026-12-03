@@ -116,6 +116,9 @@ pub(crate) struct Shadow {
     /// ([`in_place_written`]). Not for renderer port 1's region, which
     /// tells nothing by design (`crate::port`).
     place_tells: bool,
+    /// In place in title memory that is the card's own (`crate::cardwc`):
+    /// not counted with what `crate::inplace` placed.
+    card_wc: bool,
     /// Of title memory only the GPU uses (`crate::watch::gpu_only`, whole):
     /// the host copy is all there is of it. Nothing is brought up from the
     /// title, and what shaders write is not snapshotted, compared, fetched
@@ -3163,7 +3166,9 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            if !self.card_wc {
+                crate::inplace::gone(self.window, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3986,6 +3991,7 @@ impl Shadow {
             mapped: false,
             place: None,
             place_tells: false,
+            card_wc: false,
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
             early_state: std::sync::atomic::AtomicI32::new(0),
         }
@@ -6764,7 +6770,12 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let big = cards() && (size >= card_limits().0 || card_all());
     // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
     // title's 32-bit graphics heap in place, big or not.
-    let made: Arc<Shadow> = if let Some(placed) = crate::port::place_for(key.0, buf_len, false) {
+    // Title memory that is the card's own (`crate::cardwc`), big or not.
+    let made: Arc<Shadow> = if let Some(placed) = crate::cardwc::place_for(key.0, buf_len) {
+        let mut shadow = Shadow::placed(placed, key.0, buf_len, false, crate::inplace::tells());
+        shadow.card_wc = true;
+        Arc::new(shadow)
+    } else if let Some(placed) = crate::port::place_for(key.0, buf_len, false) {
         Arc::new(Shadow::placed(placed, key.0, buf_len, false, false))
     } else if !big && let Some(placed) = crate::inplace::place_for(key.0, buf_len, false) {
         Arc::new(Shadow::placed(placed, key.0, buf_len, false, crate::inplace::tells()))
@@ -6966,6 +6977,26 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
     windows
         .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len)
         .min()
+}
+
+/// A copy-shaped shadow over the whole heap of title memory that is the
+/// card's own (`crate::cardwc`) holding `address`, and the heap's first
+/// address: for `crate::memory`'s directory, one number for all of it.
+/// Made once per heap and kept.
+pub(crate) fn card_heap_shadow(address: u64) -> Option<(Arc<Shadow>, u64)> {
+    static MADE: Mutex<Vec<(u64, Arc<Shadow>)>> = Mutex::new(Vec::new());
+    let (base, len) = crate::cardwc::heap_of(address as usize, address as usize + 1)?;
+    let (base, len) = (base as u64, len as u64);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = made.iter().find(|(b, _)| *b == base) {
+        return Some((s.clone(), base));
+    }
+    let placed = crate::cardwc::place_for(base, len)?;
+    let mut shadow = Shadow::placed(placed, base, len, true, crate::inplace::tells());
+    shadow.card_wc = true;
+    let shadow = Arc::new(shadow);
+    made.push((base, shadow.clone()));
+    Some((shadow, base))
 }
 
 /// Whether `[address, address + len)` lies in one title buffer.
@@ -7330,12 +7361,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         && RULED.lock().unwrap_or_else(|e| e.into_inner()).made((start, len), crate::host::now_ms());
     let began = again.then(std::time::Instant::now);
     let made = {
-        let placed = match crate::port::place_for(start, len, true) {
-            Some(placed) => Some((placed, false)),
-            None => crate::inplace::place_for(start, len, true).map(|placed| (placed, crate::inplace::tells())),
+        let card = crate::cardwc::place_for(start, len);
+        let card_wc = card.is_some();
+        let placed = match card {
+            Some(placed) => Some((placed, crate::inplace::tells())),
+            None => match crate::port::place_for(start, len, true) {
+                Some(placed) => Some((placed, false)),
+                None => crate::inplace::place_for(start, len, true).map(|placed| (placed, crate::inplace::tells())),
+            },
         };
         if let Some((placed, tells)) = placed {
-            Arc::new(Shadow::placed(placed, start, len, true, tells))
+            let mut shadow = Shadow::placed(placed, start, len, true, tells);
+            shadow.card_wc = card_wc;
+            Arc::new(shadow)
         } else {
             let _made = crate::list::thin::timed(crate::list::thin::Cost::Buffer);
             // One buffer in the card's memory, filled by the CPU through the bus.

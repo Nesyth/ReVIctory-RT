@@ -46,9 +46,111 @@ fn main() {
         got
     }
 
+    // `guards`: what the system says of the mapping, whether a guard and the
+    // write watch work there, and the CPU's read speed by other ways (a
+    // copy, streaming loads).
+    unsafe fn more(mapped: usize, size: usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::Foundation::{EXCEPTION_GUARD_PAGE, GetLastError};
+        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, PAGE_GUARD, PAGE_PROTECTION_FLAGS, VirtualProtect};
+        static FAULTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn on(e: *mut EXCEPTION_POINTERS) -> i32 {
+            if unsafe { (*(*e).ExceptionRecord).ExceptionCode } == EXCEPTION_GUARD_PAGE {
+                FAULTS.fetch_add(1, Ordering::SeqCst);
+                return -1; // EXCEPTION_CONTINUE_EXECUTION
+            }
+            0
+        }
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        unsafe { VirtualQuery(mapped as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        println!(
+            "  mapping: type {:#x} state {:#x} protect {:#x} allocation protect {:#x} region {} MB",
+            m.Type,
+            m.State,
+            m.Protect,
+            m.AllocationProtect,
+            m.RegionSize >> 20
+        );
+        let mut addresses = vec![std::ptr::null_mut::<c_void>(); 64];
+        let (mut count, mut granularity) = (64usize, 0u32);
+        let watch = unsafe { GetWriteWatch(0, mapped as *const c_void, 1 << 20, addresses.as_mut_ptr(), &mut count, &mut granularity) };
+        println!("  write watch: {} (error {})", if watch == 0 { "answers" } else { "refused" }, unsafe { GetLastError() });
+        unsafe { AddVectoredExceptionHandler(1, Some(on)) };
+        let mut old: PAGE_PROTECTION_FLAGS = 0;
+        let page = mapped + (1 << 20);
+        let ok = unsafe { VirtualProtect(page as *const c_void, 4096, m.Protect | PAGE_GUARD, &mut old) };
+        let error = unsafe { GetLastError() };
+        if ok != 0 {
+            unsafe { (page as *mut u64).write_volatile(7) };
+            let after_write = FAULTS.load(Ordering::SeqCst);
+            unsafe { (page as *mut u64).write_volatile(8) };
+            let again = FAULTS.load(Ordering::SeqCst);
+            println!("  guard: set (old {old:#x}); a write faulted {after_write}, the next one {}", again - after_write);
+        } else {
+            println!("  guard: refused (error {error})");
+        }
+        let mut old2: PAGE_PROTECTION_FLAGS = 0;
+        let ro = unsafe { VirtualProtect(page as *const c_void, 4096, 0x02, &mut old2) };
+        println!("  read-only: {} (error {})", if ro != 0 { "set" } else { "refused" }, unsafe { GetLastError() });
+        if ro != 0 {
+            unsafe { VirtualProtect(page as *const c_void, 4096, old2, &mut old2) };
+        }
+        // Reads: a plain copy, and 16- and 32-byte streaming loads, of 16 MB.
+        let n = size.min(16 << 20);
+        let mut to = vec![0u8; n];
+        let t = std::time::Instant::now();
+        unsafe { std::ptr::copy_nonoverlapping(mapped as *const u8, to.as_mut_ptr(), n) };
+        let copy = t.elapsed().as_secs_f64();
+        #[target_feature(enable = "sse4.1")]
+        unsafe fn stream16(from: *const u8, to: *mut u8, n: usize) {
+            use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+            for i in (0..n).step_by(64) {
+                unsafe {
+                    let a = _mm_stream_load_si128(from.add(i).cast::<__m128i>());
+                    let b = _mm_stream_load_si128(from.add(i + 16).cast::<__m128i>());
+                    let c = _mm_stream_load_si128(from.add(i + 32).cast::<__m128i>());
+                    let d = _mm_stream_load_si128(from.add(i + 48).cast::<__m128i>());
+                    _mm_storeu_si128(to.add(i).cast(), a);
+                    _mm_storeu_si128(to.add(i + 16).cast(), b);
+                    _mm_storeu_si128(to.add(i + 32).cast(), c);
+                    _mm_storeu_si128(to.add(i + 48).cast(), d);
+                }
+            }
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn stream32(from: *const u8, to: *mut u8, n: usize) {
+            use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+            for i in (0..n).step_by(64) {
+                unsafe {
+                    let a = _mm256_stream_load_si256(from.add(i).cast::<__m256i>());
+                    let b = _mm256_stream_load_si256(from.add(i + 32).cast::<__m256i>());
+                    _mm256_storeu_si256(to.add(i).cast(), a);
+                    _mm256_storeu_si256(to.add(i + 32).cast(), b);
+                }
+            }
+        }
+        let t = std::time::Instant::now();
+        unsafe { stream16(mapped as *const u8, to.as_mut_ptr(), n) };
+        let s16 = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        unsafe { stream32(mapped as *const u8, to.as_mut_ptr(), n) };
+        let s32 = t.elapsed().as_secs_f64();
+        let right = (0..n / 8).step_by(4096).all(|i| u64::from_le_bytes(to[i * 8..i * 8 + 8].try_into().unwrap()) == i as u64 || i == (1 << 17));
+        println!(
+            "  CPU read of {} MB: copy {:.3} GB/s, 16-byte streaming loads {:.3} GB/s, 32-byte {:.3} GB/s, contents {}",
+            n >> 20,
+            n as f64 / copy / 1e9,
+            n as f64 / s16 / 1e9,
+            n as f64 / s32 / 1e9,
+            if right { "right" } else { "WRONG" }
+        );
+    }
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let low = args.iter().any(|a| a == "low");
-    args.retain(|a| a != "low");
+    let guards = args.iter().any(|a| a == "guards");
+    args.retain(|a| a != "low" && a != "guards");
     let sizes: Vec<usize> =
         if args.is_empty() { vec![64, 256, 1024] } else { args.iter().filter_map(|a| a.parse().ok()).collect() };
 
@@ -168,6 +270,9 @@ fn main() {
                     (n * 8) as f64 / r / 1e9,
                     if good { "right" } else { "WRONG" }
                 );
+                if guards {
+                    unsafe { more(mapped, size) };
+                }
                 unsafe { buf.as_ref().unwrap().Unmap(0, None) };
             }
             drop(buf);

@@ -2003,6 +2003,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if gpu_only(start, end) {
         return Some((next_asking(), Vec::new()));
     }
+    // Title memory that is the card's own (`crate::cardwc`): the kernel and
+    // the guards refuse it (no write watch, no protection change: the
+    // `bar_at` probe, error 87; asking anyway cost 440 ms a frame in run
+    // b65), so what is known of it is what the journal was told (shader
+    // writes noted at landing, our own copies). The title's CPU writes
+    // there are not seen: textures in it are hashed by turns
+    // (`crate::texture`).
+    if crate::cardwc::contains(start, end) {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let j = journal();
+        let held = j.notes.hold(shards_of(first, last), false);
+        return Some((next_asking(), held.range(first, last)));
+    }
     // Shown by the runtime's table (`crate::soft`) in part or whole: no view
     // to ask about there; its changes are the runtime's notices, put into
     // what the guards say of the rest.

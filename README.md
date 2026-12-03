@@ -22,9 +22,10 @@ shown.
 
 The standing figure is with `-More @{VICTORY_WC_CARD='1'; VICTORY_CARD_STEPS_IN_PLACE='1';
 VICTORY_LATE_WAIT_LISTS='512'}` and `-Cbv` (constants read in place; needs `-Shaders`
-and `-Warm` once), about 1.5-3 ms faster than without them. `VICTORY_WC_CARD` is new:
-one 8-minute session with it ended in a graphics driver reset, so it is not on by
-default. The card is the limit (~85 % busy): the title's own compute and draws take
+and `-Warm` once), about 1.5-3 ms faster than without them. `VICTORY_WC_CARD` and
+`VICTORY_CARD_STEPS_IN_PLACE` are new: two sessions with them (8 and 11 minutes in the
+world) ended in a graphics driver reset (a GPU page fault), so they are not on by default
+and not recommended yet. The card is the limit (~85 % busy): the title's own compute and draws take
 ~30 ms of each frame.
 
 Upstream ReVIctory targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady

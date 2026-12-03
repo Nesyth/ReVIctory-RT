@@ -203,6 +203,12 @@ if ($RayTracing) {
     # answers copied once their list has run, a barrier between the builder's stages (15 -> 22 fps at the parking
     # spot, 2026-12-02).
     $settings.VICTORY_BVH_GEOMETRY = '1'; $settings.VICTORY_SLOT_COPY_LATE = '1'; $settings.VICTORY_BVH_BARRIER = '1'
+    # Native RT: the host's own structures and the trace programs' walks on DXR ray queries.
+    $settings.VICTORY_RT_MIRROR = '1'; $settings.VICTORY_RT_NATIVE = '1'
+    # The fastest measured set (2026-12-03): legacy products in data mode, the write-combined heap as card
+    # memory, card steps in place, 512 lists in the air. VICTORY_WC_CARD ended two sessions in a driver reset.
+    $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_WC_CARD = '1'
+    $settings.VICTORY_CARD_STEPS_IN_PLACE = '1'; $settings.VICTORY_LATE_WAIT_LISTS = '512'
 }
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }

@@ -31,6 +31,12 @@ const RAY_TRACING: Set = &[
     ("VICTORY_BVH_GEOMETRY", "1"),
     ("VICTORY_SLOT_COPY_LATE", "1"),
     ("VICTORY_BVH_BARRIER", "1"),
+    ("VICTORY_RT_MIRROR", "1"),
+    ("VICTORY_RT_NATIVE", "1"),
+    ("VICTORY_LEGACY_MUL", "data"),
+    ("VICTORY_WC_CARD", "1"),
+    ("VICTORY_CARD_STEPS_IN_PLACE", "1"),
+    ("VICTORY_LATE_WAIT_LISTS", "512"),
 ];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
@@ -418,7 +424,6 @@ mod tests {
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
         assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
         assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
-        assert!(!s.contains_key("VICTORY_LEGACY_MUL"));
         assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
         assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
         assert!(!s.contains_key("VICTORY_JOIN_CLAMP_BARRIERS"));

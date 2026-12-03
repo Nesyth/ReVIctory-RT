@@ -662,6 +662,19 @@ impl HostPipeline {
                 return None;
             }
         };
+        // `VICTORY_SHADER_SAVE=<dir>`: the pipeline's root signature next to its shaders
+        // (`<first stage's hash>.<stage>.rs`, and `.pipe` naming every stage of a graphics
+        // pipeline), so a translation can be compiled for the card offline (RGA).
+        if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+            let dir = std::path::PathBuf::from(dir);
+            let names: Vec<String> = bound.iter().map(|s| format!("{}.{}", s.shader.hash, s.shader.stage)).collect();
+            if let Some(first) = names.first() {
+                let _ = std::fs::write(dir.join(format!("{first}.rs")), &root_blob);
+                if names.len() > 1 {
+                    let _ = std::fs::write(dir.join(format!("{first}.pipe")), names.join("\n"));
+                }
+            }
+        }
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

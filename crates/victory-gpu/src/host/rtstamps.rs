@@ -8,6 +8,13 @@
 //! has run), summed, and written every five seconds per frame, with the
 //! costliest programs.
 //!
+//! `VICTORY_RT_STAMPS=2` times every compute dispatch the same way (the
+//! others under their program's name, `1x1x1` added for a dispatch of one
+//! group, `indirect` for an indirect one): it names the card's time outside
+//! ray tracing; its timestamps stand between every two dispatches, so the
+//! frame is slower with it. `VICTORY_RT_STAMPS=3` times every draw too (by
+//! its programs' names, with how it was drawn).
+//!
 //! A dispatch's time is from the end of what ran before it to its own end
 //! (timestamps are written when the work before them is done), as the
 //! timing run's commands are: with the builder's waits between its stages
@@ -22,12 +29,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{HostList, host};
 
 /// Pairs of timestamps per list; dispatches past them are not timed.
-const PAIRS: u32 = 1024;
+const PAIRS: u32 = 4096;
 
 /// Whether the stamps are asked for (`VICTORY_RT_STAMPS=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_RT_STAMPS"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RT_STAMPS")) || all()
+}
+
+/// Whether every compute dispatch is timed (`VICTORY_RT_STAMPS=2`, or 3).
+pub(crate) fn all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "2" || v == "3")) || draws()
+}
+
+/// Whether every draw is timed as well (`VICTORY_RT_STAMPS=3`).
+pub(crate) fn draws() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "3"))
 }
 
 /// What a timed dispatch runs.
@@ -37,6 +56,21 @@ pub(crate) enum Kind {
     Builder,
     /// A program that reads title memory by address (walks structures).
     Traces,
+    /// Any other compute dispatch (`VICTORY_RT_STAMPS=2`).
+    Other,
+    /// A draw (`VICTORY_RT_STAMPS=3`).
+    Draw,
+}
+
+impl Kind {
+    fn index(self) -> usize {
+        match self {
+            Kind::Builder => 0,
+            Kind::Traces => 1,
+            Kind::Other => 2,
+            Kind::Draw => 3,
+        }
+    }
 }
 
 /// A list's timestamps, made when it first times a dispatch.
@@ -82,7 +116,7 @@ impl Noted {
 #[derive(Default)]
 struct Sums {
     /// Per kind: dispatches and ticks.
-    kinds: [(u64, u64); 2],
+    kinds: [(u64, u64); 4],
     /// Per program: its kind, dispatches and ticks.
     programs: HashMap<Arc<str>, (Kind, u64, u64)>,
     /// Lists whose stamps were read; pairs not written (a list reset
@@ -233,7 +267,7 @@ fn sum(s: &mut Sums, marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
             continue;
         }
         let ticks = end - start;
-        let k = &mut s.kinds[usize::from(*kind == Kind::Traces)];
+        let k = &mut s.kinds[kind.index()];
         k.0 += 1;
         k.1 += ticks;
         let p = s.programs.entry(name.clone()).or_insert((*kind, 0, 0));
@@ -250,20 +284,29 @@ fn line(s: &Sums, frames: f64, ticks_per_ms: f64) -> String {
     programs.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| a.0.cmp(b.0)));
     let top: Vec<String> = programs
         .iter()
-        .take(12)
+        .take(if draws() { 40 } else if all() { 24 } else { 12 })
         .map(|(name, (kind, n, ticks))| {
-            let k = if *kind == Kind::Builder { "builder" } else { "reads" };
+            let k = match kind {
+                Kind::Builder => "builder",
+                Kind::Traces => "reads",
+                Kind::Other => "other",
+                Kind::Draw => "draw",
+            };
             format!("{name} ({k}) {:.2} ms in {:.1}", ms(*ticks), per(*n))
         })
         .collect();
     format!(
         "ray tracing on the card per frame (VICTORY_RT_STAMPS): the structure builder {:.2} ms in {:.1} dispatches, \
-         programs reading structures by address {:.2} ms in {:.1}; costliest: {}; ({:.1} lists read, {:.1} pairs not written, \
-         {:.1} dispatches past {PAIRS} in a list not timed)",
+         programs reading structures by address {:.2} ms in {:.1}, other dispatches (VICTORY_RT_STAMPS=2) {:.2} ms in {:.1}, \
+         draws (VICTORY_RT_STAMPS=3) {:.2} ms in {:.1}; costliest: {}; ({:.1} lists read, {:.1} pairs not written, {:.1} dispatches past {PAIRS} in a list not timed)",
         ms(s.kinds[0].1),
         per(s.kinds[0].0),
         ms(s.kinds[1].1),
         per(s.kinds[1].0),
+        ms(s.kinds[2].1),
+        per(s.kinds[2].0),
+        ms(s.kinds[3].1),
+        per(s.kinds[3].0),
         if top.is_empty() { "none".to_owned() } else { top.join(", ") },
         per(s.lists),
         per(s.unwritten),
@@ -289,7 +332,7 @@ mod tests {
         // 100 ticks, 300, 50, and one never written.
         let stamps = [1000, 1100, 1200, 1500, 1500, 1550, 0, 0];
         sum(&mut l, &marks, &stamps);
-        assert_eq!(l.kinds, [(2, 150), (1, 300)]);
+        assert_eq!(l.kinds, [(2, 150), (1, 300), (0, 0), (0, 0)]);
         assert_eq!(l.unwritten, 1);
         // 100 ticks a millisecond, over one frame.
         let text = line(&l, 1.0, 100.0);

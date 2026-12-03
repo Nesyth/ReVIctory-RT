@@ -337,12 +337,20 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
     let live = false;
     // (Decided once: the builder and the host must agree on each.)
     let mut alone = Vec::new();
-    if live {
-        // The top levels the host builds alone are not the builder's.
+    let mut skipped = Vec::new();
+    if !descs.is_null() && count < 1 << 20 {
         // SAFETY: as above.
         let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
-        alone = all.iter().map(host_alone).collect();
-        let kept: Vec<BatchedDesc2> = all.iter().zip(&alone).filter(|(_, a)| !**a).map(|(d, _)| *d).collect();
+        skipped = all.iter().map(skip_refit).collect();
+    }
+    if live || skipped.iter().any(|s| *s) {
+        // The top levels the host builds alone are not the builder's, nor
+        // the refits the ceiling test leaves out.
+        // SAFETY: as above.
+        let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+        alone = all.iter().map(|d| live && host_alone(d)).collect();
+        let kept: Vec<BatchedDesc2> =
+            all.iter().zip(alone.iter().zip(&skipped)).filter(|(_, (a, s))| !**a && !**s).map(|(d, _)| *d).collect();
         if !kept.is_empty() {
             f(this, list, kept.len() as u32, kept.as_ptr());
         }
@@ -353,8 +361,20 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
     if victory_gpu::rt_mirror_on() && !descs.is_null() && count < 1 << 20 {
         // SAFETY: as above.
         let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
-        victory_gpu::rt_mirror_build(list, &mirror_builds(all, &alone));
+        victory_gpu::rt_mirror_build(list, &mirror_builds(all, &alone, &skipped));
     }
+}
+
+/// A bottom level's refit the ceiling test of A3.2 leaves out
+/// (`VICTORY_AB=<s>,VICTORY_RT_SKIP_REFITS`, diagnostics).
+#[cfg(windows)]
+fn skip_refit(d: &BatchedDesc2) -> bool {
+    d.desc.inputs.kind != TOP && victory_gpu::rt_skip_refit(d.desc.dest, d.desc.inputs.flags)
+}
+
+#[cfg(not(windows))]
+fn skip_refit(_: &BatchedDesc2) -> bool {
+    false
 }
 
 /// A top level the host builds alone (`VICTORY_RT_TOP_LIVE`): fresh or
@@ -379,9 +399,12 @@ fn host_alone(_: &BatchedDesc2) -> bool {
 /// The builds of a batch as the host mirrors take them (`VICTORY_RT_MIRROR`);
 /// bottom levels with boxes instead of triangles are left out.
 #[cfg(windows)]
-fn mirror_builds(all: &[BatchedDesc2], alone: &[bool]) -> Vec<victory_gpu::RtBuild> {
+fn mirror_builds(all: &[BatchedDesc2], alone: &[bool], skipped: &[bool]) -> Vec<victory_gpu::RtBuild> {
     let mut out = Vec::with_capacity(all.len());
     for (k, d) in all.iter().enumerate() {
+        if skipped.get(k).copied().unwrap_or(false) {
+            continue;
+        }
         let i = &d.desc.inputs;
         // SAFETY: the title's descriptions, valid for the call.
         let g = unsafe { geometries(i) };

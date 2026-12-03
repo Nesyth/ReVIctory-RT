@@ -901,10 +901,71 @@ pub fn build(list: usize, builds: &[RtBuild]) {
             tops.push((b.dest, b.count, b.instances, b.live));
         } else {
             COUNTS[if b.flags & 0x20 != 0 { UPDATES } else { FRESH }].fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if b.flags & 0x20 == 0 {
+                b.geometries.iter().for_each(sample_indices);
+            }
             bottoms.push((b.dest, b.flags));
         }
     }
     record_at(list, &bottoms, &tops);
+}
+
+/// Diagnostics (A3.2): what a fresh bottom level's index buffer holds, read
+/// from title memory as 16-bit indices (32-bit for R32_UINT), the first few
+/// geometries of each index format: the largest index against the vertex
+/// count, indices past it, degenerate triangles, the first values and the
+/// first vertices' bytes. Says whether the console's R16_TYPELESS (0x35) is a
+/// plain index list or a packed stream.
+#[cfg(feature = "diagnostics")]
+fn sample_indices(g: &RtGeometry) {
+    static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let kind = match g.index_format {
+        53 => 0,
+        57 => 1,
+        42 => 2,
+        _ => 3,
+    };
+    if g.index_buffer == 0 || g.index_count == 0 || g.index_count > 1 << 22 || !(1u64 << 32..1 << 40).contains(&g.index_buffer) {
+        return;
+    }
+    let most = if kind == 0 { 10 } else { 3 };
+    if SAID[kind].fetch_add(1, Relaxed) >= most {
+        return;
+    }
+    let size = if g.index_format == 42 { 4 } else { 2 };
+    let mut bytes = vec![0u8; g.index_count as usize * size];
+    crate::host::copy_mapped(bytes.as_mut_ptr(), g.index_buffer as *const u8, bytes.len(), false);
+    let idx: Vec<u32> = if size == 4 {
+        bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    } else {
+        bytes.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).collect()
+    };
+    let largest = idx.iter().copied().max().unwrap_or(0);
+    let past = idx.iter().filter(|&&i| i >= g.vertex_count).count();
+    let degenerate = idx.chunks_exact(3).filter(|t| t[0] == t[1] || t[1] == t[2] || t[0] == t[2]).count();
+    let first: Vec<String> = idx.iter().take(24).map(|i| format!("{i}")).collect();
+    let mut vb = [0u8; 48];
+    if (1u64 << 32..1 << 40).contains(&g.vertex_start) {
+        crate::host::copy_mapped(vb.as_mut_ptr(), g.vertex_start as *const u8, 48, false);
+    }
+    let floats: Vec<String> = vb.chunks_exact(4).map(|c| format!("{:.4}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+    tracing::info!(
+        "A3.2 index sample: index format {} vertex format {} stride {} flags {:#x}: {} indices, {} vertices; largest {}, past the count {}, \
+         degenerate triangles {} of {}; first [{}]; first 48 bytes of vertices as floats [{}]",
+        g.index_format,
+        g.vertex_format,
+        g.vertex_stride,
+        g.flags,
+        g.index_count,
+        g.vertex_count,
+        largest,
+        past,
+        degenerate,
+        idx.len() / 3,
+        first.join(" "),
+        floats.join(" ")
+    );
 }
 
 /// The title had `list` rehydrate the packed structures `(address, _)`:
@@ -1559,6 +1620,21 @@ pub fn top_ready(dest: u64) -> bool {
 /// Top levels of fewer instances stay the title's builder's: its layout of a
 /// small one may leave no room for the live one's (header, a box, the nodes).
 pub const LIVE_LEAST: u32 = 16;
+
+/// The ceiling of A3.2 (diagnostics, `VICTORY_AB=<s>,VICTORY_RT_SKIP_REFITS`):
+/// a bottom level's refit (`flags` with `PERFORM_UPDATE`) whose structure has
+/// a host copy is given to neither builder, so both keep the old one (moving
+/// things stand still in the rays). Measures what the console's builder and
+/// the host's refits cost a frame; never a mode to play in.
+pub fn skip_refit(dest: u64, flags: u32) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if flags & 0x20 != 0 && dest != 0 && crate::ab::pick("VICTORY_RT_SKIP_REFITS") == Some(true) {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        return guard.as_ref().is_some_and(|s| s.blas.contains_key(&dest));
+    }
+    let _ = (dest, flags);
+    false
+}
 
 /// A switch of the description check (`VICTORY_RT_TOP_DESCS=1`, with the
 /// title's builder on: host descriptions made as the live pass makes them,

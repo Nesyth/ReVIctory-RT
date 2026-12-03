@@ -4267,7 +4267,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        let rt = self.rt_begin(list, p);
+        let rt = self.rt_begin(list, p, Some([x, y, z]));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -4294,24 +4294,66 @@ impl State {
 
     /// With `VICTORY_RT_STAMPS`, a timestamp ahead of a dispatch of `p` if
     /// it is a stage of the structure builder or reads title memory by
-    /// address (`crate::host::rtstamps`); the place for the one behind it.
+    /// address (`crate::host::rtstamps`), any compute dispatch with
+    /// `VICTORY_RT_STAMPS=2` (`groups` for a direct one, `None` indirect);
+    /// the place for the one behind it.
     #[cfg(feature = "diagnostics")]
-    fn rt_begin(&self, list: &HostList, p: &HostPipeline) -> Option<u32> {
-        use crate::host::rtstamps::{Kind, name_of, on};
+    fn rt_begin(&self, list: &HostList, p: &HostPipeline, groups: Option<[u32; 3]>) -> Option<u32> {
+        use crate::host::rtstamps::{Kind, all, name_of, on};
         if !on() || !p.compute {
             return None;
         }
         let stage = p.stages.first()?;
         let builder = crate::pipeline::is_builder(self.pipeline as This);
-        if !builder && !stage.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-            return None;
-        }
-        let kind = if builder { Kind::Builder } else { Kind::Traces };
-        let name = name_of(p.pso.as_raw() as usize, || match stage.shader.program_name() {
-            n if n == "unnamed" => p.name.clone(),
-            n => n,
+        let reads = stage.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY);
+        let kind = match (builder, reads) {
+            (true, _) => Kind::Builder,
+            (false, true) => Kind::Traces,
+            (false, false) if all() => Kind::Other,
+            _ => return None,
+        };
+        let tag = match (kind, groups) {
+            (Kind::Other, Some([1, 1, 1])) => 1,
+            (Kind::Other, None) => 2,
+            _ => 0,
+        };
+        let name = name_of(p.pso.as_raw() as usize + tag, || {
+            let n = match stage.shader.program_name() {
+                n if n == "unnamed" => p.name.clone(),
+                n => n,
+            };
+            match tag {
+                1 => format!("{n} 1x1x1"),
+                2 => format!("{n} indirect"),
+                _ => n,
+            }
         });
         list.rt_begin(kind, name)
+    }
+
+    /// With `VICTORY_RT_STAMPS=3`, a timestamp ahead of a draw of `p`
+    /// (`how` it is drawn: draw, indexed, mesh, indirect, indirect mesh),
+    /// summed under its programs' names; the place for the one behind it.
+    #[cfg(feature = "diagnostics")]
+    fn draw_begin(&self, list: &HostList, p: &HostPipeline, how: &'static str) -> Option<u32> {
+        use crate::host::rtstamps::{Kind, draws, name_of};
+        if !draws() || p.compute {
+            return None;
+        }
+        let tag = match how {
+            "draw" => 3,
+            "indexed" => 4,
+            "mesh" => 5,
+            "indirect" => 6,
+            _ => 7,
+        };
+        let name = name_of(p.pso.as_raw() as usize + tag, || {
+            let names: Vec<String> =
+                p.stages.iter().map(|s| s.shader.program_name()).filter(|n| n != "unnamed").collect();
+            let n = if names.is_empty() { p.name.clone() } else { names.join("+") };
+            format!("{n} {how}")
+        });
+        list.rt_begin(Kind::Draw, name)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4947,8 +4989,12 @@ impl State {
                         if x > 65_535 {
                             once!(x, "a mesh dispatch of more groups than the host takes: cut");
                         }
+                        #[cfg(feature = "diagnostics")]
+                        let stamp = self.draw_begin(list, p, "mesh");
                         // SAFETY: an open list with everything set.
                         unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                        #[cfg(feature = "diagnostics")]
+                        list.rt_end(stamp);
                         self.drew(list, Some(p));
                         self.mesh_scissor(list, false);
                         DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6014,11 +6060,15 @@ impl State {
                     if vertices == 3 && instances == 1 {
                         self.before_ui_composite(list, p);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = self.draw_begin(list, p, "draw");
                     // SAFETY: an open list with everything set.
                     unsafe {
                         list.list
                             .DrawInstanced(count, instances, from, first_instance)
                     };
+                    #[cfg(feature = "diagnostics")]
+                    list.rt_end(stamp);
                     self.drew(list, Some(p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
@@ -6139,11 +6189,15 @@ impl State {
             Some(p) if !lost && self.prepare_with(list, p, true, false) => {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+                #[cfg(feature = "diagnostics")]
+                let stamp = self.draw_begin(list, p, "indexed");
                 // SAFETY: an open list with everything set.
                 unsafe {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
+                #[cfg(feature = "diagnostics")]
+                list.rt_end(stamp);
                 self.drew(list, Some(p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -6481,7 +6535,11 @@ impl State {
             self.mesh_scissor(list, true);
         }
         #[cfg(feature = "diagnostics")]
-        let rt = if kind == DISPATCH { self.rt_begin(list, p) } else { None };
+        let rt = if kind == DISPATCH {
+            self.rt_begin(list, p, None)
+        } else {
+            self.draw_begin(list, p, if kind == MESH { "indirect mesh" } else { "indirect" })
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

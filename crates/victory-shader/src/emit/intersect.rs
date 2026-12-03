@@ -436,6 +436,7 @@ impl<'a> Lower<'a> {
             4 => self.bvh_take(x[0]),
             5 => self.bvh_committed_hit(),
             6 => self.bvh_committed(),
+            _ if dst == crate::rtpatch::FIRST_CHECKED => self.bvh_verify_first(&x),
             _ => self.bvh_verify(&x),
         };
         let zero = self.s.m.i32(0);
@@ -823,6 +824,51 @@ impl<'a> Lower<'a> {
             let junk = self.s.m.i32(4352 + 4 * k as u32);
             let at = self.s.m.select(c, first, real, junk);
             self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
+        }
+        self.s.m.terminate(c, Term::Br(after));
+        self.cur = after;
+        [zero; 4]
+    }
+
+    /// Mode 7 for a first-hit walk (its results in
+    /// [`crate::rtpatch::FIRST_CHECKED`]), after the program's own walk ran
+    /// from the same start: address 0 the program's result (0 nothing), 1
+    /// the host's (mode 0: 0 nothing, 1 a hit, `0xFFFFFFFF` no mirror), 2
+    /// the walk's number. Counts dword 1 (rays) and, per walk (as
+    /// [`Self::bvh_verify`]), rays, mismatches, the host nothing where the
+    /// walk hit, the reverse.
+    fn bvh_verify_first(&mut self, x: &[V]) -> [V; 4] {
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        let minus = self.s.m.i32(0xffff_ffff);
+        let c = self.cur;
+        let traced = self.s.m.cmp(c, pred::NE, x[1], minus);
+        let (yes, after) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(traced, yes, after));
+        self.cur = yes;
+        let c = self.cur;
+        let h = self.s.root_uav_handle(crate::emit::SLOT_RT_COUNTS);
+        let iu = self.s.m.undef(i32t);
+        let one = self.s.m.i32(1);
+        let yes_b = self.s.m.bool(true);
+        let ours_hit = self.s.m.cmp(c, pred::NE, x[1], zero);
+        let c_hit = self.s.m.cmp(c, pred::NE, x[0], zero);
+        let ours_miss = self.s.m.bin(c, Bin::Xor, ours_hit, yes_b);
+        let c_miss = self.s.m.bin(c, Bin::Xor, c_hit, yes_b);
+        let miss_hit = self.s.m.bin(c, Bin::And, ours_miss, c_hit);
+        let hit_miss = self.s.m.bin(c, Bin::And, ours_hit, c_miss);
+        let wrong = self.s.m.bin(c, Bin::Or, miss_hit, hit_miss);
+        let at = self.s.m.i32(4);
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, one]);
+        let (mask63, sixty_four, first_dword) = (self.s.m.i32(63), self.s.m.i32(64), self.s.m.i32(160));
+        let id = self.s.m.bin(c, Bin::And, x[2], mask63);
+        let base = self.s.m.bin(c, Bin::Mul, id, sixty_four);
+        let base = self.s.m.bin(c, Bin::Add, base, first_dword);
+        for (k, cond) in [yes_b, wrong, miss_hit, hit_miss].into_iter().enumerate() {
+            let add = self.s.m.select(c, cond, one, zero);
+            let offset = self.s.m.i32(4 * k as u32);
+            let at = self.s.m.bin(c, Bin::Add, base, offset);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, add]);
         }
         self.s.m.terminate(c, Term::Br(after));
         self.cur = after;

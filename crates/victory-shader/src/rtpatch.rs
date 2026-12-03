@@ -43,7 +43,12 @@ const NOP: u32 = 0xBF80_0000;
 /// What a walk hands back.
 enum Hand {
     /// First hit: the status (0 nothing, 1 a triangle) in this VGPR.
-    First { result: u8 },
+    First {
+        result: u8,
+        /// The ray flags the loop implies (rt-native/cullscan.py): 0x10 (cull
+        /// back faces) where its cull switch is 1, 0x20 (front faces) for -1.
+        flags: u32,
+    },
     /// Closest hit: the committed hit's console values.
     Closest(Closest),
     /// Faces: every triangle a candidate (the walk forces them all
@@ -147,8 +152,11 @@ struct Known {
 }
 
 /// CS_RaytraceShadows_Mixed (`0873f80dd84a3c5c`, wave32): three walks, each a
-/// shadow ray (first hit, opaque, instance mask 0x80); the result register
-/// holds 0 for nothing, a triangle hit is written as 1.
+/// shadow ray (first hit, opaque); instance mask 0x80 for the first (its loop
+/// tests bit 31 of the instance word), 0x40 for the other two (bit 30); the
+/// result register holds 0 for nothing, a triangle hit is written as 1 (the
+/// walk writes the hit node's pointer; bit 2 of it, a non-triangle node, is
+/// all the code after reads besides 0).
 const SHADOWS: Known = Known {
     hash: "0873f80dd84a3c5c",
     len: 7872,
@@ -174,7 +182,7 @@ const SHADOWS: Known = Known {
             direction: [9, 10, 11],
             scratch: 39,
             mask: Mask::Literal(0x80),
-            hand: Hand::First { result: 15 },
+            hand: Hand::First { result: 15, flags: 0x0 },
         },
         Walk {
             enter_at: 0xF24,
@@ -186,8 +194,8 @@ const SHADOWS: Known = Known {
             origin: [4, 5, 6],
             direction: [9, 10, 11],
             scratch: 35,
-            mask: Mask::Literal(0x80),
-            hand: Hand::First { result: 14 },
+            mask: Mask::Literal(0x40),
+            hand: Hand::First { result: 14, flags: 0x10 },
         },
         Walk {
             enter_at: 0xE8C,
@@ -199,8 +207,8 @@ const SHADOWS: Known = Known {
             origin: [4, 5, 6],
             direction: [9, 10, 11],
             scratch: 35,
-            mask: Mask::Literal(0x80),
-            hand: Hand::First { result: 14 },
+            mask: Mask::Literal(0x40),
+            hand: Hand::First { result: 14, flags: 0x10 },
         },
     ],
 };
@@ -600,7 +608,7 @@ const GATHER_ALPHA: Known = Known {
                 leaf: 18,
                 instance: 15,
                 abort: 39,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0xB44, 0xDB8),
                 candidate: Candidate { t: 37, i: 46, j: 47, kind: 48, leaf: &[50, 19], instance: &[49, 21], not_opaque: 51 },
                 exec_saves: &[2, 39],
@@ -625,7 +633,7 @@ const GATHER_ALPHA: Known = Known {
                 leaf: 22,
                 instance: 23,
                 abort: 25,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x1A34, 0x1DB0),
                 candidate: Candidate { t: 45, i: 53, j: 54, kind: 55, leaf: &[57, 10], instance: &[56, 29], not_opaque: 58 },
                 exec_saves: &[2, 40],
@@ -650,7 +658,7 @@ const GATHER_ALPHA: Known = Known {
                 leaf: 22,
                 instance: 23,
                 abort: 25,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x263C, 0x28A8),
                 candidate: Candidate { t: 45, i: 53, j: 54, kind: 55, leaf: &[57, 31], instance: &[56, 32], not_opaque: 58 },
                 exec_saves: &[2, 39],
@@ -753,7 +761,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 22,
                 instance: 21,
                 abort: 44,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x148C, 0x1808),
                 candidate: Candidate { t: 42, i: 51, j: 52, kind: 53, leaf: &[55, 10], instance: &[54, 27], not_opaque: 56 },
                 exec_saves: &[2, 19],
@@ -778,7 +786,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 11,
                 instance: 16,
                 abort: 40,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x2244, 0x24B8),
                 candidate: Candidate { t: 38, i: 47, j: 48, kind: 49, leaf: &[51, 19], instance: &[50, 22], not_opaque: 52 },
                 exec_saves: &[2, 19],
@@ -803,7 +811,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 20,
                 instance: 21,
                 abort: 46,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x3174, 0x33E8),
                 candidate: Candidate { t: 44, i: 53, j: 54, kind: 55, leaf: &[57, 23], instance: &[56, 26], not_opaque: 58 },
                 exec_saves: &[2, 63],
@@ -828,7 +836,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 20,
                 instance: 30,
                 abort: 32,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x406C, 0x43E8),
                 candidate: Candidate { t: 53, i: 61, j: 62, kind: 63, leaf: &[65, 22], instance: &[64, 34], not_opaque: 66 },
                 exec_saves: &[2, 61],
@@ -853,7 +861,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 20,
                 instance: 25,
                 abort: 27,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x4C6C, 0x4FE8),
                 candidate: Candidate { t: 46, i: 54, j: 55, kind: 56, leaf: &[58, 10], instance: &[57, 30], not_opaque: 59 },
                 exec_saves: &[2, 27],
@@ -878,7 +886,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 20,
                 instance: 30,
                 abort: 32,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x5874, 0x5AE0),
                 candidate: Candidate { t: 49, i: 57, j: 58, kind: 59, leaf: &[61, 22], instance: &[60, 35], not_opaque: 62 },
                 exec_saves: &[2, 57],
@@ -916,7 +924,7 @@ const PRIMARY_GATHER: Known = Known {
                 leaf: 20,
                 instance: 25,
                 abort: 27,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x9344, 0x95B0),
                 candidate: Candidate { t: 46, i: 54, j: 55, kind: 56, leaf: &[58, 32], instance: &[57, 33], not_opaque: 59 },
                 exec_saves: &[2, 62],
@@ -990,7 +998,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 23,
                 instance: 22,
                 abort: 45,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x13AC, 0x1728),
                 candidate: Candidate { t: 43, i: 52, j: 53, kind: 54, leaf: &[56, 15], instance: &[55, 28], not_opaque: 57 },
                 exec_saves: &[2, 59],
@@ -1015,7 +1023,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 15,
                 instance: 17,
                 abort: 41,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x2164, 0x23D8),
                 candidate: Candidate { t: 39, i: 48, j: 49, kind: 50, leaf: &[52, 20], instance: &[51, 24], not_opaque: 53 },
                 exec_saves: &[2, 59],
@@ -1040,7 +1048,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 21,
                 instance: 22,
                 abort: 47,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x3094, 0x3308),
                 candidate: Candidate { t: 45, i: 54, j: 55, kind: 56, leaf: &[58, 24], instance: &[57, 27], not_opaque: 59 },
                 exec_saves: &[2, 63],
@@ -1065,7 +1073,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 21,
                 instance: 31,
                 abort: 33,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x3F8C, 0x4308),
                 candidate: Candidate { t: 54, i: 62, j: 63, kind: 64, leaf: &[66, 23], instance: &[65, 38], not_opaque: 67 },
                 exec_saves: &[2, 61],
@@ -1090,7 +1098,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 21,
                 instance: 26,
                 abort: 28,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x4B8C, 0x4F08),
                 candidate: Candidate { t: 47, i: 55, j: 56, kind: 57, leaf: &[59, 11], instance: &[58, 17], not_opaque: 60 },
                 exec_saves: &[2, 60],
@@ -1115,7 +1123,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 21,
                 instance: 31,
                 abort: 33,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x5794, 0x5A00),
                 candidate: Candidate { t: 50, i: 58, j: 59, kind: 60, leaf: &[62, 23], instance: &[61, 36], not_opaque: 63 },
                 exec_saves: &[2, 60],
@@ -1153,7 +1161,7 @@ const IRRADIANCE_GATHER: Known = Known {
                 leaf: 21,
                 instance: 26,
                 abort: 28,
-                flags: 0x10,
+                flags: 0x2,
                 any_hit: (0x8B0C, 0x8D78),
                 candidate: Candidate { t: 47, i: 55, j: 56, kind: 57, leaf: &[59, 33], instance: &[58, 34], not_opaque: 60 },
                 exec_saves: &[2, 62],
@@ -1163,8 +1171,56 @@ const IRRADIANCE_GATHER: Known = Known {
     ],
 };
 
+/// CS_IrradianceCache_ShadowTrace_WithFar (`f607780aa8e502d0`, wave32): two
+/// first-hit shadow rays, the template of CS_RaytraceShadows' walks
+/// (rt-native/transfer.py from SH1). Walk 1 on the near top level (s4 s5,
+/// extent v14), walk 2 on the far one (s20 s21) from where the first ended
+/// (extent v46); tmin v7 (0), which is also the result read after the exit
+/// (0 nothing). Instance mask 0x40: the loop's test is bit 30 of the instance
+/// word (`v_lshrrev_b32 vX, 30, ...` and 1; CS_RaytraceShadows tests bit 31).
+const SHADOW_TRACE: Known = Known {
+    hash: "f607780aa8e502d0",
+    len: 5120,
+    words: &[
+        (0x428, 0xBF82_0003),
+        (0x688, 0xF19C_9F07),
+        (0xB38, 0xBEFE_0307),
+        (0xC24, 0xBF82_0002),
+        (0xE80, 0xF19C_9F07),
+        (0x1340, 0xBEFE_0316),
+    ],
+    walks: &[
+        Walk {
+            enter_at: 0x428,
+            walk: 0x438,
+            exit: 0xB38,
+            tlas: (4, 5),
+            tmin: 7,
+            tmax: 14,
+            origin: [45, 2, 4],
+            direction: [12, 11, 10],
+            scratch: 200,
+            mask: Mask::Literal(0x40),
+            hand: Hand::First { result: 7, flags: 0x0 },
+        },
+        Walk {
+            enter_at: 0xC24,
+            walk: 0xC30,
+            exit: 0x1340,
+            tlas: (20, 21),
+            tmin: 7,
+            tmax: 46,
+            origin: [45, 2, 4],
+            direction: [8, 12, 40],
+            scratch: 200,
+            mask: Mask::Literal(0x40),
+            hand: Hand::First { result: 7, flags: 0x20 },
+        },
+    ],
+};
+
 /// At most 8 (the check counts 64 walks, 8 a program).
-const KNOWN: &[Known] = &[SHADOWS, VBUFFER, PROBES, GATHER_ALPHA, PRIMARY_GATHER, IRRADIANCE_GATHER];
+const KNOWN: &[Known] = &[SHADOWS, VBUFFER, PROBES, GATHER_ALPHA, PRIMARY_GATHER, IRRADIANCE_GATHER, SHADOW_TRACE];
 
 /// The container hashes of the programs this patches (16 hex digits).
 pub fn known_hashes() -> impl Iterator<Item = &'static str> {
@@ -1245,6 +1301,9 @@ const WALK_ID: u8 = 209;
 const SAVED: u8 = 210;
 const KEEP: u8 = 240;
 const CHECKED: u8 = 244;
+/// The first-hit walks' check results: the check (`intersect.rs`) tells a
+/// first-hit walk's check by this register.
+pub(crate) const FIRST_CHECKED: u8 = 248;
 /// The markers' resource SGPRs (top level low and high, ray flags, mask).
 const RSRC: u32 = 100;
 const LOOPING: u32 = 96;
@@ -1321,7 +1380,7 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
         let stub_at = words.len();
         let flags = match &w.hand {
             Hand::Closest(c) => c.flags,
-            Hand::First { .. } => 0,
+            Hand::First { flags, .. } => *flags,
             Hand::Faces(_) => FORCE_NON_OPAQUE,
         };
         let mut stub = vec![s_mov(RSRC, u32::from(w.tlas.0)), s_mov(RSRC + 1, u32::from(w.tlas.1))];
@@ -1350,7 +1409,34 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
         ];
         let at = |stub: &Vec<u32>| stub_at + stub.len();
         match &w.hand {
-            Hand::First { result } => {
+            Hand::First { result, .. } if verify => {
+                // The host's answer kept; the program's walk; where its loop
+                // ends (the loop's branch back, the last word before the
+                // exit: other code may branch to the exit itself, skipping
+                // the walk) the check on the lanes that entered (the exit's
+                // EXEC may be wider: kept and put back).
+                stub.push(s_mov(ENTRY_EXEC, EXEC_LO));
+                stub.extend(marker(FIRST_HIT, w.scratch, ray));
+                stub.push(v_mov(KEEP, vgpr(w.scratch)));
+                stub.push(branch(S_BRANCH, at(&stub), w.walk / 4));
+                let back = w.exit / 4 - 1;
+                let back_word = words[back];
+                if back_word >> 23 != 0x17F {
+                    return None;
+                }
+                let back_to = (back as i64 + 1 + i64::from(back_word as u16 as i16)) as usize;
+                let check_at = at(&stub);
+                words[back] = branch(S_BRANCH, back, check_at);
+                stub.push(branch(back_word >> 16 & 0x7F, at(&stub), back_to));
+                stub.push(words[w.exit / 4]);
+                stub.push(s_mov(LOOPING, EXEC_LO));
+                stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
+                stub.push(v_mov(WALK_ID, 0x80 + (8 * program + n) as u32));
+                stub.extend(marker(CHECK, FIRST_CHECKED, [*result, KEEP, WALK_ID, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP, KEEP]));
+                stub.push(s_mov(EXEC_LO, LOOPING));
+                stub.push(branch(S_BRANCH, at(&stub), w.exit / 4 + 1));
+            }
+            Hand::First { result, .. } => {
                 stub.extend(marker(FIRST_HIT, w.scratch, ray));
                 // No mirror of that top level: the program's own walk.
                 stub.push(v_cmp(V_CMP_EQ_U32, MINUS_ONE, w.scratch));
@@ -1576,7 +1662,8 @@ mod tests {
         k.walks
             .iter()
             .flat_map(|w| match (&w.hand, verify) {
-                (Hand::First { .. }, _) => vec![FIRST_HIT],
+                (Hand::First { .. }, false) => vec![FIRST_HIT],
+                (Hand::First { .. }, true) => vec![FIRST_HIT, CHECK],
                 (Hand::Closest(_), false) | (Hand::Faces(_), false) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED],
                 (Hand::Closest(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, CHECK],
                 (Hand::Faces(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED, CHECK],

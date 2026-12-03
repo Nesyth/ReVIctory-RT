@@ -226,7 +226,7 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
-    $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
+    $settings.VICTORY_THIN_THREADS = '6'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'

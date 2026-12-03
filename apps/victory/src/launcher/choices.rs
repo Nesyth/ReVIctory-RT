@@ -50,7 +50,7 @@ const FAST: Set = &[
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
-    ("VICTORY_THIN_THREADS", "12"),
+    ("VICTORY_THIN_THREADS", "6"),
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),

@@ -2138,6 +2138,19 @@ impl State {
     /// with the pages made ready of the root views the list has set and of
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
+    /// Title memory by address as this list's shaders find it: the memory's
+    /// ready state, the view heap the copies' views are in, and the GPU
+    /// handle of the first of them (`rtmirror`'s passes read title memory so).
+    pub(crate) fn title_memory(&self, list: &HostList) -> Option<(crate::memory::Ready, ID3D12DescriptorHeap, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }?;
+        let ready = crate::memory::ready(list, heap, &[], &[], &[], crate::memory::Use::Reads, None)?;
+        let table = heap.gpu_handle(ready.base);
+        Some((ready, heap.heap.clone(), table))
+    }
+
     fn memory_ready(
         &self,
         list: &HostList,
@@ -2596,7 +2609,7 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // The mirrored top level it may trace, once for the dispatch.
             self.rt_scene = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_SCENE) {
-                crate::rtmirror::bound(crate::rtmirror::scene())
+                crate::rtmirror::scenes()[0]
             } else {
                 None
             };
@@ -2681,7 +2694,7 @@ impl State {
                         // top level (user data 0) and never traces: an empty
                         // one (or any live buffer) is bound.
                         let scene = if k == 0 { self.rt_scene.or(self.rt_scenes[0]) } else { self.rt_scenes[k] };
-                        match (scene, crate::rtmirror::blank(), &memory) {
+                        match (scene, crate::rtmirror::blank_gpu(), &memory) {
                             (Some((_, gpu)), _, _) | (None, Some(gpu), _) => {
                                 self.set_root_view(list, compute, param, RootKind::Srv, gpu)
                             }

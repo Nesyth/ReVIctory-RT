@@ -880,6 +880,27 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const HOST_CALL: u64 = after(17);
+
+/// Work of the host's own for a title list (`f`, given the list the calls
+/// are made on), at the list's current place: with written-down lists it is
+/// written down too and runs where the translating thread comes to it, so the
+/// title's thread does not wait (as [`for_external`] makes it); without them
+/// it runs now. Dropped, not run, when the recording is not run any further.
+pub(crate) fn host_call(this: This, f: Box<dyn FnOnce(This) + Send>) {
+    if this.is_null() {
+        return;
+    }
+    if super::host_list(this).is_some() {
+        f(this);
+        return;
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
+    front.put(HOST_CALL, &[Box::into_raw(Box::new(f)) as u64]);
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1110,6 +1131,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
+        }
+        if op == HOST_CALL {
+            // SAFETY: made by `host_call`, named once.
+            let f = *unsafe { Box::from_raw(w[0] as *mut Box<dyn FnOnce(This) + Send>) };
+            if !skip {
+                f(list);
+            }
+            continue;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.

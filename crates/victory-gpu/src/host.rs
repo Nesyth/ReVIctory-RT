@@ -7196,6 +7196,12 @@ impl Host {
     /// below it; for each list that did not finish, the command it stopped
     /// at and what the draws and dispatches in flight there run (or, in
     /// lists that never started, the pipelines they bind).
+    /// The device-removed data with no list of the caller's (the awake
+    /// thread's report).
+    pub(crate) fn removal_report(&self) -> String {
+        self.removal_data(&[])
+    }
+
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             return String::new();

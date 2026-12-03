@@ -111,6 +111,11 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
         .spawn(move || {
             if let Err(e) = run(&device, &wanted, &ended) {
                 tracing::warn!(error = %e, "the card is not kept awake");
+                // The device went: what the device-removed data says, here
+                // too (the submitting thread may never get to say it).
+                if let Some(host) = crate::host::host() {
+                    tracing::error!("device removed, seen by the awake thread{}", host.removal_report());
+                }
             }
         })
         .ok()?;

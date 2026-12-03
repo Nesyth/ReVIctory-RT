@@ -25,7 +25,13 @@ const BASE: Set = &[
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
-const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
+/// Always on in this fork (no mode without ray tracing).
+const RAY_TRACING: Set = &[
+    ("VICTORY_BVH_BUILDER", "1"),
+    ("VICTORY_BVH_GEOMETRY", "1"),
+    ("VICTORY_SLOT_COPY_LATE", "1"),
+    ("VICTORY_BVH_BARRIER", "1"),
+];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
@@ -159,7 +165,7 @@ impl Default for Choices {
             cap: CAPS[0].0.into(),
             series_s: false,
             borderless: false,
-            ray_tracing: false,
+            ray_tracing: true,
             fast: true,
             stream: true,
             soft: true,
@@ -203,7 +209,7 @@ impl Choices {
         c.framegen_3 = on("framegen_3", c.framegen_3);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
-        c.ray_tracing = on("ray_tracing", c.ray_tracing);
+        c.ray_tracing = true;
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
@@ -270,9 +276,7 @@ impl Choices {
         put(BASE);
         // (The safe mode of play.ps1 is all three of these off.)
         put(if self.safe() { SAFE } else { NOT_SAFE });
-        if self.ray_tracing {
-            put(RAY_TRACING);
-        }
+        put(RAY_TRACING);
         if self.borderless {
             put(BORDERLESS);
         }

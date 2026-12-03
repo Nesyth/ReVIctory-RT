@@ -128,7 +128,6 @@ enum What {
     Cap,
     Console,
     Borderless,
-    RayTracing,
     // Performance tab
     Fast,
     Stream,
@@ -186,7 +185,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 33] = [
+const WIDGETS: [Widget; 32] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -204,7 +203,6 @@ const WIDGETS: [Widget; 33] = [
     row(What::Cap, Tab::Graphics, Kind::Step, "Frame cap", 320, "The game's frame rate. Can be changed in game (F1), and is kept."),
     row(What::Console, Tab::Graphics, Kind::Step, "Console", 362, "The console the game believes it runs on: it picks its resolution and memory by it."),
     row(What::Borderless, Tab::Graphics, Kind::Switch, "Borderless full screen", 404, "The picture over the whole screen, without a window frame."),
-    row(What::RayTracing, Tab::Graphics, Kind::Switch, "Ray-traced lighting", 446, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
     // --- Performance tab ---
     perf_row(What::Fast, Kind::Switch, "Fast renderer", 90, "The renderer settings measured to save time. Recommended."),
     perf_row(What::Stream, Kind::Switch, "Larger streaming limits", 128, "The game's streaming limits raised from the console's. Recommended."),
@@ -363,7 +361,6 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
     Some(match what {
         What::Framegen => &mut c.framegen,
         What::Borderless => &mut c.borderless,
-        What::RayTracing => &mut c.ray_tracing,
         What::Fast => &mut c.fast,
         What::Stream => &mut c.stream,
         What::Soft => &mut c.soft,

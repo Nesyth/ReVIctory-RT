@@ -1042,9 +1042,19 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
     }
     let Some(state) = guard.as_mut() else { return };
     let frame = crate::frame::current();
-    // Let go of what no list in flight names any more.
-    state.retired.retain(|(f, _)| frame < f + KEEP_FRAMES);
-    state.retired_tops.retain(|(f, _)| frame < f + KEEP_FRAMES);
+    // Let go of what no list in flight names any more: past [`KEEP_FRAMES`]
+    // (lists the title records later may still name it), and then only once
+    // every submission running or queued now has finished
+    // ([`crate::host::retire`]). Dropped at the frame count alone, a structure
+    // the card was still tracing when it ran behind went under it: a GPU page
+    // fault and a device reset in a play session driving through the city
+    // (play-20261203-214833, 8 minutes, 27 submissions sent ahead).
+    for (_, old) in state.retired.extract_if(.., |(f, _)| frame >= *f + KEEP_FRAMES) {
+        crate::host::retire(old);
+    }
+    for (_, old) in state.retired_tops.extract_if(.., |(f, _)| frame >= *f + KEEP_FRAMES) {
+        crate::host::retire(old);
+    }
     settle(state, frame);
     take_headers(state);
     // The bytes the host bottom levels hold, each buffer once (copies of the

@@ -40,9 +40,13 @@ set "VICTORY_FSR_VERSION="
 set "VICTORY_FSR_4K="
 set "VICTORY_FSR_FRAMEGEN="
 set "SOFT_PAGES=1"
+rem Ray tracing is always on in this fork.
+set VICTORY_BVH_BUILDER=1
+set VICTORY_BVH_GEOMETRY=1
+set VICTORY_SLOT_COPY_LATE=1
+set VICTORY_BVH_BARRIER=1
 :words
 if "%~1"=="" goto words_done
-if /i "%~1"=="raytracing" set VICTORY_BVH_BUILDER=1
 if /i "%~1"=="borderless" set VICTORY_BORDERLESS=1
 if /i "%~1"=="softpages" set "SOFT_PAGES=1"
 if /i "%~1"=="nosoftpages" set "SOFT_PAGES="

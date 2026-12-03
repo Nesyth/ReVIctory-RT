@@ -1,9 +1,34 @@
-# ReVIctory
+# ReVIctory-RT
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
-runs an Xbox Series title natively on Windows from files you supply yourself. This
-fork targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady 30 fps** first,
-then for higher frame rates and a correct picture.
+**ReVIctory with ray tracing always on.** A fork of
+[ReVIctory](https://github.com/ReTerryDavis/ReVIctory), itself a fork of
+[VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox
+Series title natively on Windows from files you supply yourself. This fork plays the
+title only with its own ray-traced lighting: there is no mode without ray tracing
+(`-RayTracing` is still accepted and changes nothing).
+
+### Ray tracing frame rate
+
+*Measured 2026-12-03 on one PC: Ryzen 7 7800X3D, Radeon RX 7900 XTX (24 GB), release
+build, FSR 3.1 Quality (2560x1440 rendered, 3840x2160 output), ray tracing on.* Real
+frames, without frame generation; with frame generation on, about twice as many are
+shown.
+
+| Where | Frame rate | Frame time |
+|---|---|---|
+| Standing in the city (a fixed spot, ~9,000 draws a frame), frame cap off | **25-27 fps** | 37-39 ms |
+| Driving through the city (cap 30) | **15-20 fps**, 30 in light areas | 50-65 ms |
+| Menus | uncapped, 100+ fps | |
+
+The standing figure is with `-More @{VICTORY_WC_CARD='1'; VICTORY_CARD_STEPS_IN_PLACE='1';
+VICTORY_LATE_WAIT_LISTS='512'}` and `-Cbv` (constants read in place; needs `-Shaders`
+and `-Warm` once), about 1.5-3 ms faster than without them. `VICTORY_WC_CARD` is new:
+one 8-minute session with it ended in a graphics driver reset, so it is not on by
+default. The card is the limit (~85 % busy): the title's own compute and draws take
+~30 ms of each frame.
+
+Upstream ReVIctory targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady
+30 fps** first, then for higher frame rates and a correct picture.
 
 > **This repository contains no game files, code or assets.** You need your own copy
 > of the game. The project is not affiliated with or endorsed by the game's developer
@@ -39,7 +64,7 @@ output), diag build, default settings.
 | Frame time | The thread that prepares the title's work for the card (~25–35 ms) and the card itself (~85–95% busy) are now about equally the limit |
 | Streaming | No freezes; textures and models keep up at normal speeds and catch up quickly at high speed |
 | Graphics memory | ~80–90% of the budget Windows gives, with headroom kept on purpose |
-| Ray tracing (`-RayTracing`) | Works, ~15 fps; being optimised |
+| Ray tracing | Always on in this fork; 25-27 fps standing on an RX 7900 XTX (see the top) |
 | FSR | FSR 4 or 3.1 upscaling, and frame generation with the HUD kept out of it |
 | Shaders | Every shader the title uses translates |
 | Audio | Music, effects, TV and phone-call speakers, reverb |
@@ -350,11 +375,17 @@ them gives the game more room.
 
 ## Ray tracing
 
-`-RayTracing` turns on the title's own ray-traced lighting, reflections and global
-illumination. The console's acceleration structures are rebuilt and traversed in the
-layer ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
-[docs/ray-tracing-cost.md](docs/ray-tracing-cost.md)). It currently halves the frame
-rate.
+The title's own ray-traced lighting, reflections and global illumination are always on
+in this fork (`-RayTracing` and the launcher's switch are gone; the portable script's
+`raytracing` word is no longer needed). The console's acceleration structures are
+rebuilt and traversed in the layer ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
+[docs/ray-tracing-cost.md](docs/ray-tracing-cost.md)).
+
+- The console builder's structure fixes from Whiplash-AMD are on with it
+  (`VICTORY_BVH_GEOMETRY`, `VICTORY_SLOT_COPY_LATE`, `VICTORY_BVH_BARRIER`).
+- `VICTORY_RT_MIRROR=1` with `VICTORY_RT_NATIVE=1` (experimental) builds the host's own
+  DXR structures from the console's and runs the trace programs' walks on hardware ray
+  queries. Its translations differ, so the first run with it translates again.
 
 Without it, a stand-in fills in the indirect light and reflections the title would
 trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):

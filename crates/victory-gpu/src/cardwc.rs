@@ -6,7 +6,7 @@
 //! Buffers and windows over it are placed in that heap ([`place_for`]):
 //! nothing is copied up, asked about, protected or landed for it.
 //!
-//! What measured it (cool-fox NOTES, 2026-12-03): the `bar_at` probe (the
+//! What measured it (2026-12-03): the `bar_at` probe (the
 //! mapping lands in a hole left for it once every other free stretch of 1 GiB
 //! or more is reserved for the moment, xcl's grooming; 2,200 MB in one heap;
 //! the CPU writes it at ~20 GB/s and reads it at 6 MB/s), and the census of

@@ -4,7 +4,7 @@
 # -Fast, -Stream and -SoftPages (below) are on by default; -NoFast, -NoStream and -NoSoftPages leave one
 # out (-NoSoftPages: the streaming path of 2026-11-27 11:55), and -Safe leaves out all three unless named.
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
-# -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -RayTracing   (always on in this fork: the title's own ray-traced lighting; kept so old command lines work)
 # -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (quality 2560x1440,
 #               balanced 2258x1270 or performance 1920x1080 in, 3840x2160 out, the title's own output size):
 #               the newest FSR 3.1.x amd_fidelityfx_upscaler_dx12.dll offers, even on a card with FSR 4. Upscaling
@@ -195,6 +195,8 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
+# Ray tracing is always on in this fork (no mode without it).
+$RayTracing = $true
 if ($RayTracing) {
     $settings.VICTORY_BVH_BUILDER = '1'
     # The structure builder's fixes from the Whiplash-AMD fork: the leaf stage's geometry made ready, structure-size

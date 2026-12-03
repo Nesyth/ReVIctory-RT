@@ -34,7 +34,7 @@
 //! through a check (marker `dim` 7) that counts where the two differ.
 //!
 //! The walks were worked out from the programs' listings
-//! (`cool-fox/rt-native/NOTES.md` in the drafts repo, `loops.py`): which
+//! (the programs' disassembly and a loop finder): which
 //! registers hold the ray, the top level and the results, what the code
 //! after a walk reads, and what the code for a candidate reads.
 
@@ -1263,7 +1263,7 @@ const SHADOW_TRACE: Known = Known {
 };
 
 /// CS_RTDistantShadowTrace32_Tiled (`a1b20bc47e3c9597`, wave32): packet
-/// walks of the sun's shadow rays (rt-native/NOTES.md). Walk A (0x908 ..
+/// walks of the sun's shadow rays. Walk A (0x908 ..
 /// 0x1714): the ray from 4096 units toward the sun (origin v12 v17 v18,
 /// direction v14 v15 v16 = s18 s22 s62, from v22 to v27), lanes in s90, the
 /// top level at s36 s37 (unmasked: the stub masks it), instance mask 0xA0
@@ -1518,7 +1518,7 @@ const DISTANT_UPSAMPLE: Known = Known {
 /// first hit; tmin 0.0 (v27 holds it at the entry), the extent v15 (the
 /// hit's distance after it), the hit's leaf pointer in v17 (0: none; bit 2
 /// read as the kind), instance mask 0xC0 (the walk takes instances whose
-/// word 12 is above 0x3FFFFFFF). rt-native/NOTES.md.
+/// word 12 is above 0x3FFFFFFF).
 const CHECKER: Known = Known {
     hash: "559d9f0184e15fe3",
     len: 11648,

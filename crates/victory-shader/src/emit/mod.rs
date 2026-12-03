@@ -271,7 +271,16 @@ pub fn rt_native() -> bool {
 
 /// The native walks' code version (bump on any change of `rtpatch.rs` or of
 /// what `intersect.rs` emits for its marker).
-pub const RT_NATIVE_VERSION: u32 = 1;
+pub const RT_NATIVE_VERSION: u32 = 4;
+
+/// `VICTORY_RT_NATIVE_VERIFY=1` (with [`rt_native`]): closest-hit walks run
+/// both the host ray query and the program's own walk, keep the walk's
+/// result, and count where the two differ (`crate::rtpatch`,
+/// [`SLOT_RT_COUNTS`]). Part of the translation.
+pub fn rt_native_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_VERIFY").is_some_and(|v| v == "1"))
+}
 
 /// The shortcut's code version, in the shader cache's key with it (bump on
 /// any change of what `intersect.rs` emits for it: the translator's own

@@ -332,8 +332,9 @@ pub(crate) struct Shader {
     pub root_uavs: Vec<(u8, V)>,
     /// Of `root_srvs`, those that are ray-tracing acceleration structures.
     pub root_scenes: Vec<u8>,
-    /// The ray query of the shader, made in the entry block.
-    ray_query: Option<V>,
+    /// The ray queries of the shader by their fixed ray flags, made in the
+    /// entry block.
+    ray_queries: Vec<(u32, V)>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -394,7 +395,7 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_scenes: Vec::new(),
-            ray_query: None,
+            ray_queries: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             zero_tests: 0,
@@ -536,13 +537,19 @@ impl Shader {
     /// fixed flags force every triangle opaque, end at the first hit and skip
     /// procedural primitives (0x205).
     pub fn ray_query(&mut self) -> V {
-        if let Some(q) = self.ray_query {
+        self.ray_query_with(0x205)
+    }
+
+    /// The shader's ray query with fixed ray flags `fixed` (one object per
+    /// set of flags: a later marker reads the state an earlier one left).
+    pub fn ray_query_with(&mut self, fixed: u32) -> V {
+        if let Some(&(_, q)) = self.ray_queries.iter().find(|r| r.0 == fixed) {
             return q;
         }
-        let fixed = self.m.i32(0x205);
+        let flags = self.m.i32(fixed);
         let block = self.entry;
-        let q = self.op(block, "allocateRayQuery", Attr::NoUnwind, self.t.i32, 178, &[fixed]);
-        self.ray_query = Some(q);
+        let q = self.op(block, "allocateRayQuery", Attr::NoUnwind, self.t.i32, 178, &[flags]);
+        self.ray_queries.push((fixed, q));
         q
     }
 

@@ -19,8 +19,10 @@
 //!   instance nodes (128 bytes) into host instance descriptions: the
 //!   transform the inverse of the node's world-to-object one, the bottom
 //!   level's host copy looked up by its console address in a table, instance
-//!   `j` = node `j` (`InstanceContributionToHitGroupIndex`), `InstanceID` the
-//!   bottom level's table row.
+//!   `j` = node `j`. A host hit names the console's: `InstanceID` is where
+//!   the bottom level's leaves start (in 8-byte units, so leaf `i` triangle
+//!   `k` is pointer `InstanceID + 8 i | k`), `InstanceContributionToHitGroupIndex`
+//!   the instance node's pointer (`(offsetToElements + 128 j) >> 3 | 6`).
 //!
 //! Fresh bottom levels are compacted: their compacted size is written where
 //! the processor reads it, and a few frames later they are copied into a
@@ -161,6 +163,9 @@ void leaves(uint i : SV_DispatchThreadID) {
         float3 p1 = asfloat(uint3(w[i1 * 3], w[i1 * 3 + 1], w[i1 * 3 + 2]));
         float3 p2 = asfloat(uint3(w[i2 * 3], w[i2 * 3 + 1], w[i2 * 3 + 2]));
         float3 off = float3(nan, nan, nan);
+        // Corners that are not finite or far out (a leaf read while it was
+        // rewritten): the triangle off; such input hangs AMD's builder.
+        on = on && all(abs(p0) < 1e7) && all(abs(p1) < 1e7) && all(abs(p2) < 1e7);
         uint at = (2 * i + k) * 36;
         float3 a0 = on && opaque ? p0 : off, a1 = on && opaque ? p1 : off, a2 = on && opaque ? p2 : off;
         float3 b0 = on && !opaque ? p0 : off, b1 = on && !opaque ? p1 : off, b2 = on && !opaque ? p2 : off;
@@ -203,20 +208,36 @@ void instances(uint j : SV_DispatchThreadID) {
             if (a.y == blas.y && a.x == blas.x) { row = mid; break; }
             if (a.y < blas.y || (a.y == blas.y && a.x < blas.x)) lo = mid + 1; else hi = mid;
         }
-        // World to object, as the node stores it (translation first).
-        float3 m0 = asfloat(uint3(w[19], w[20], w[21])), m1 = asfloat(uint3(w[22], w[23], w[24])), m2 = asfloat(uint3(w[25], w[26], w[27]));
+        // World to object, as the node stores it (translation first); bit 31
+        // of dword 14: translation only (the console's walk skips the matrix).
+        bool moved = (w[14] & 0x80000000u) != 0;
+        float3 m0 = moved ? float3(1, 0, 0) : asfloat(uint3(w[19], w[20], w[21]));
+        float3 m1 = moved ? float3(0, 1, 0) : asfloat(uint3(w[22], w[23], w[24]));
+        float3 m2 = moved ? float3(0, 0, 1) : asfloat(uint3(w[25], w[26], w[27]));
         float3 t = asfloat(uint3(w[16], w[17], w[18]));
         float3 c0r = cross(m1, m2), c1r = cross(m2, m0), c2r = cross(m0, m1);
         float det = dot(m0, c0r);
-        if (row != 0xffffffffu && abs(det) > 1e-30) {
+        if (!(abs(det) > 1e-30)) row = 0xffffffffu;
+        if (row != 0xffffffffu) {
             float3 i0 = float3(c0r.x, c1r.x, c2r.x) / det;
             float3 i1 = float3(c0r.y, c1r.y, c2r.y) / det;
             float3 i2 = float3(c0r.z, c1r.z, c2r.z) / det;
             r0 = float4(i0, -dot(i0, t));
             r1 = float4(i1, -dot(i1, t));
             r2 = float4(i2, -dot(i2, t));
-            idMask = (row & 0xffffffu) | (w[12] & 0xff000000u);
-            contribFlags = (j & 0xffffffu) | (((w[13] >> 24) & 0xfu) << 24);
+            // A transform not finite or far out: no instance (it would give
+            // the top level's build unbounded boxes).
+            if (!(all(abs(r0) < 1e7) && all(abs(r1) < 1e7) && all(abs(r2) < 1e7))) {
+                r0 = 0; r1 = 0; r2 = 0;
+                row = 0xffffffffu;
+            }
+        }
+        if (row != 0xffffffffu) {
+            // InstanceID: the bottom level's leaves in 8-byte units (a hit's
+            // leaf pointer from it); the contribution: this node's pointer as
+            // the console's walk commits it (8-byte units, kind 6).
+            idMask = ((out1.Load(row * 32 + 16) >> 3) & 0xffffffu) | (w[12] & 0xff000000u);
+            contribFlags = ((((toElements + j * 128) >> 3) | 6u) & 0xffffffu) | (((w[13] >> 24) & 0xfu) << 24);
             pc = out1.Load2(row * 32 + 8);
             out1.InterlockedAdd(c1.x, 1);
         } else if (live) {
@@ -275,8 +296,10 @@ const SCRATCH: u64 = 512 << 20;
 const BUDGET: u64 = 3 << 30;
 /// Leaves of one bottom level, at most (the input ring's third).
 const MOST_LEAVES: u32 = (INPUT / 3 / 144) as u32;
-/// Frames a replaced structure is kept for lists still naming it.
-const KEEP_FRAMES: u64 = 8;
+/// Frames a replaced structure is kept for lists still naming it: top levels
+/// are traced up to 8 frames after their last build ([`scenes`]), and the
+/// card runs a few frames behind.
+const KEEP_FRAMES: u64 = 16;
 /// Frames after a structure's first build before ray queries may name it.
 const SETTLE_FRAMES: u64 = 3;
 /// Compacted-size slots (8 bytes each) in memory the processor reads.
@@ -341,6 +364,10 @@ struct State {
     /// Headers back, waiting for a list to build in: structure, words, flags.
     ready: Vec<(u64, [u32; 16], u32)>,
     blas: BTreeMap<u64, Arc<Blas>>,
+    /// Built or compacted copies whose list may not have run yet: frame,
+    /// structure, copy. In the table only [`SETTLE_FRAMES`] later (a top level
+    /// built over a bottom level whose build has not run hangs the card).
+    fresh: Vec<(u64, u64, Arc<Blas>)>,
     retired: Vec<(u64, Arc<Blas>)>,
     retired_tops: Vec<(u64, Tlas)>,
     live_bytes: u64,
@@ -420,6 +447,7 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
         pending: Vec::new(),
         ready: Vec::new(),
         blas: BTreeMap::new(),
+        fresh: Vec::new(),
         retired: Vec::new(),
         retired_tops: Vec::new(),
         live_bytes: 0,
@@ -543,6 +571,43 @@ fn headroom_ok() -> bool {
     true
 }
 
+/// The other bail-out: the frame rate while top levels are built (the
+/// world with ray tracing). Under [`SLOW_FPS`] for [`SLOW_SECONDS`] seconds
+/// in a row: off for the rest of the run, the host copies and with them the
+/// native walks (no scene: the programs' own walks).
+fn pace_ok(tops: bool) -> bool {
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let at = AT.load(Relaxed);
+    if !tops || now < at + 1000 || AT.compare_exchange(at, now, Relaxed, Relaxed).is_err() {
+        return !OFF.load(Relaxed);
+    }
+    let frames = crate::frames_begun();
+    let before = FRAMES.swap(frames, Relaxed);
+    if at == 0 || now > at + 5000 {
+        // The first second, or a gap of no top levels (a load): start again.
+        SLOW.store(0, Relaxed);
+        return !OFF.load(Relaxed);
+    }
+    let fps = frames.saturating_sub(before) * 1000 / (now - at);
+    let slow = if fps < SLOW_FPS {
+        SLOW.fetch_add(1, Relaxed) + 1
+    } else {
+        SLOW.store(0, Relaxed);
+        0
+    };
+    if slow >= SLOW_SECONDS && !OFF.swap(true, Relaxed) {
+        tracing::warn!(
+            "host ray-tracing copies (VICTORY_RT_MIRROR): turned off for the run: under {SLOW_FPS} frames a second for {slow} seconds"
+        );
+    }
+    !OFF.load(Relaxed)
+}
+const SLOW_FPS: u64 = 5;
+const SLOW_SECONDS: u64 = 15;
+
 /// The title had `list` build `builds`.
 pub fn build(list: usize, builds: &[RtBuild]) {
     if !on() {
@@ -586,7 +651,10 @@ pub fn copy(list: usize, dest: u64, source: u64) {
         if let Some(state) = guard.as_mut()
             && let Some(b) = state.blas.get(&source).cloned()
         {
-            state.blas.insert(dest, b);
+            // What stood for `dest` stays alive for top levels built over it.
+            if let Some(old) = state.blas.insert(dest, b) {
+                state.retired.push((crate::frame::current(), old));
+            }
             state.table_dirty = true;
             COUNTS[ALIASED].fetch_add(1, Relaxed);
         }
@@ -598,7 +666,7 @@ pub fn copy(list: usize, dest: u64, source: u64) {
 /// list's calls before it have been made on the host list (the title's
 /// thread does not wait for that).
 fn record_at(list: usize, bottoms: &[(u64, u32)], tops: &[(u64, u32)]) {
-    if !headroom_ok() {
+    if !headroom_ok() || !pace_ok(!tops.is_empty()) {
         return;
     }
     let (bottoms, tops) = (bottoms.to_vec(), tops.to_vec());
@@ -637,6 +705,7 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32)]
     // Let go of what no list in flight names any more.
     state.retired.retain(|(f, _)| frame < f + KEEP_FRAMES);
     state.retired_tops.retain(|(f, _)| frame < f + KEEP_FRAMES);
+    settle(state, frame);
     take_headers(state);
     // The bytes the host bottom levels hold, each buffer once (copies of the
     // title's structures share their source's until built on their own),
@@ -692,13 +761,36 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32)]
     crate::list::with_state(list, |_, s| s.external_compute());
 }
 
+/// Fresh copies whose list has surely run: into the table, what they replace
+/// retired.
+fn settle(state: &mut State, frame: u64) {
+    let mut i = 0;
+    while i < state.fresh.len() {
+        if frame < state.fresh[i].0 + SETTLE_FRAMES {
+            i += 1;
+            continue;
+        }
+        let (_, dest, blas) = state.fresh.remove(i);
+        if let Some(old) = state.blas.insert(dest, blas) {
+            state.retired.push((frame, old));
+        }
+        state.table_dirty = true;
+    }
+}
+
+/// The newest copy of `dest`, settled or not.
+fn latest(state: &State, dest: u64) -> Option<Arc<Blas>> {
+    state.fresh.iter().rev().find(|f| f.1 == dest).map(|f| f.2.clone()).or_else(|| state.blas.get(&dest).cloned())
+}
+
 /// The bytes of the host bottom levels in the table and held for lists in
 /// flight, each buffer once.
 fn live_bytes(state: &State) -> u64 {
-    let mut seen = std::collections::HashSet::with_capacity(state.blas.len() + state.retired.len());
+    let mut seen = std::collections::HashSet::with_capacity(state.blas.len() + state.retired.len() + state.fresh.len());
     state
         .blas
         .values()
+        .chain(state.fresh.iter().map(|f| &f.2))
         .chain(state.retired.iter().map(|r| &r.1))
         .filter(|b| seen.insert(Arc::as_ptr(b) as usize))
         .map(|b| b.bytes)
@@ -786,7 +878,7 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
         // Only what the title never updates is compacted (a refit in place of
         // a compacted copy lost the device, 12-03).
         let updatable = build_flags & 1 != 0;
-        let existing = state.blas.get(&dest).cloned();
+        let existing = latest(state, dest);
         let refit = build_flags & 0x20 != 0
             && existing.as_ref().is_some_and(|b| b.updatable && b.leaves == leaves && b.to_elements == to_elements);
         let mut flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -926,12 +1018,9 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
             unsafe { rec.EmitRaytracingAccelerationStructurePostbuildInfo(&post, &[job.gpu]) };
             state.compacting.push((slot, job.dest, blas.clone(), frame));
         }
-        if let Some(old) = state.blas.insert(job.dest, blas) {
-            hl.keep(&old.buffer);
-            state.retired.push((frame, old));
-        }
+        // Named by top levels once its build has surely run (`settle`).
+        state.fresh.push((frame, job.dest, blas));
         state.live_bytes += job.bytes;
-        state.table_dirty = true;
         COUNTS[BUILT].fetch_add(1, Relaxed);
     }
     // SAFETY: as above.
@@ -952,7 +1041,7 @@ fn compact(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsComman
         let built = built.clone();
         state.compacting.swap_remove(i);
         // Rebuilt or let go meanwhile: nothing to do.
-        if !state.blas.get(&dest).is_some_and(|b| Arc::ptr_eq(b, &built)) {
+        if !latest(state, dest).is_some_and(|b| Arc::ptr_eq(&b, &built)) {
             continue;
         }
         // SAFETY: inside the mapping; written by the card by now.
@@ -971,12 +1060,9 @@ fn compact(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsComman
         hl.keep(&buffer);
         hl.keep(&built.buffer);
         let small = Arc::new(Blas { buffer, gpu, bytes: size, to_elements: built.to_elements, leaves: built.leaves, updatable: built.updatable });
-        if let Some(old) = state.blas.insert(dest, small) {
-            hl.keep(&old.buffer);
-            state.retired.push((frame, old));
-        }
+        // Named once its copy has surely run; the built one stands meanwhile.
+        state.fresh.push((frame, dest, small));
         state.live_bytes = state.live_bytes.saturating_sub(built.bytes) + size;
-        state.table_dirty = true;
         COUNTS[COMPACTED].fetch_add(1, Relaxed);
         COUNTS[SAVED].fetch_add(built.bytes - size, Relaxed);
         done += 1;
@@ -1143,6 +1229,9 @@ pub(crate) fn blank_gpu() -> Option<u64> {
 /// last frames, their first build surely run), most instances first: the
 /// title's address and the host copy's.
 pub(crate) fn scenes() -> [Option<(u64, u64)>; 4] {
+    if OFF.load(Relaxed) {
+        return [None; 4];
+    }
     let frame = crate::frame::current();
     let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = guard.as_ref() else { return [None; 4] };
@@ -1216,4 +1305,53 @@ fn say() {
         inst[0],
         inst[1],
     );
+    // The native walks' check (`VICTORY_RT_NATIVE_VERIFY`): the counts its
+    // marker keeps from byte 64 of the counts buffer (`victory-shader`
+    // `intersect.rs` `bvh_verify`).
+    let v: [u32; 34] = {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            // SAFETY: inside the mapping; the card adds to it.
+            Some(s) => unsafe {
+                let p = s.counts.1.cast::<u32>().add(16);
+                std::array::from_fn(|k| p.add(k).read_volatile())
+            },
+            None => [0; 34],
+        }
+    };
+    if v[1] != 0 {
+        let f = f32::from_bits;
+        tracing::info!(
+            "native walk check (VICTORY_RT_NATIVE_VERIFY), since the start: {} rays; the host hit {} ({} of them non-opaque), the walk {};              the host nothing but the walk a hit {}, the reverse {}; both a hit: other instance {}, leaf {}, hit kind {}, distance {},              barycentrics {} ({} of them swapped, {} leaves only the triangle bit other, {} other leaves on a non-opaque host hit);              aborted walks {}; mismatches {}, the first: leaf {:#x} host {:#x}, instance {:#x} host {:#x}, kind {:#x} host {:#x},              t {} host {}, I {} host {}, J {} host {}, host geometry {}",
+            v[1],
+            v[2],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            v[7],
+            v[8],
+            v[9],
+            v[10],
+            v[11],
+            v[12],
+            v[13],
+            v[15],
+            v[14],
+            v[20],
+            v[21],
+            v[22],
+            v[23],
+            v[24],
+            v[25],
+            v[26],
+            f(v[27]),
+            f(v[28]),
+            f(v[29]),
+            f(v[30]),
+            f(v[31]),
+            f(v[32]),
+            v[33],
+        );
+    }
 }

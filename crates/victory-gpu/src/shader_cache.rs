@@ -165,11 +165,8 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"COUNT=1");
             }
         }
-        // Native walks (`VICTORY_RT_NATIVE=1`), with their own version.
-        if victory_shader::emit::rt_native() {
-            bytes.extend_from_slice(b"VICTORY_RT_NATIVE=1 v");
-            bytes.extend_from_slice(&victory_shader::emit::RT_NATIVE_VERSION.to_le_bytes());
-        }
+        // Native walks (`VICTORY_RT_NATIVE=1`): not here but in the key of
+        // the programs they patch only ([`keyed`]).
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.
         if let Some(form) = victory_shader::emit::legacy_mul_key() {
@@ -184,6 +181,29 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// [`build`] for `container`: with the native walks (`VICTORY_RT_NATIVE=1`)
+/// and their version for the programs they patch
+/// (`victory_shader::rtpatch`), so a new version translates those again and
+/// not every program.
+fn keyed(container: &[u8]) -> [u8; 32] {
+    let build = build();
+    if !victory_shader::emit::rt_native() {
+        return build;
+    }
+    let hash = blake3::hash(container).to_hex();
+    if !victory_shader::rtpatch::known_hashes().any(|k| hash.starts_with(k)) {
+        return build;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&build);
+    h.update(b"VICTORY_RT_NATIVE=1 v");
+    h.update(&victory_shader::emit::RT_NATIVE_VERSION.to_le_bytes());
+    if victory_shader::emit::rt_native_verify() {
+        h.update(b"VERIFY=1");
+    }
+    *h.finalize().as_bytes()
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -207,7 +227,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &keyed(container), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -230,7 +250,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
     }
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &keyed(container), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

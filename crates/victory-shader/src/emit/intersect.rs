@@ -369,16 +369,24 @@ impl<'a> Lower<'a> {
 
     /// The host ray query's marker (`crate::rtpatch`, `VICTORY_RT_NATIVE`):
     /// `image_bvh64_intersect_ray` with `glc`, addresses `[tmin, -, tmax,
-    /// origin x3, direction x3, -, -, -]`, resource words (the top level's
-    /// address as the program holds it: low dword, high byte; ray flags;
-    /// instance mask). One DXR ray query on the host's mirror of that top
-    /// level (the scene slot whose title address it is: user data
-    /// `USER_RT_TLAS + 2 k`), first hit, every triangle opaque. Result dword
-    /// 0: 0 nothing, 1 a triangle, `0xFFFFFFFF` no mirror of that top level;
-    /// dword 1: the hit distance.
+    /// origin x3, direction x3, -, -, -]` (other markers: what they read),
+    /// resource words (the top level's address as the program holds it: low
+    /// dword, high byte; ray flags; instance mask). Its `dim` field, which the
+    /// node test does not use, says what it does:
+    ///
+    /// - 0: one DXR ray query on the host's mirror of that top level (the
+    ///   scene slot whose title address it is: user data `USER_RT_TLAS +
+    ///   2 k`), first hit, every triangle opaque. Result dword 0: 0 nothing,
+    ///   1 a triangle, `0xFFFFFFFF` no mirror of that top level; dword 1: the
+    ///   hit distance.
+    /// - 1 to 6: a closest-hit walk driven by the program
+    ///   ([`Self::bvh_start`] and on): the query's traversal, its non-opaque
+    ///   candidates handed to the program's own code for them, those it
+    ///   takes committed.
+    /// - 7: the check against the program's own walk ([`Self::bvh_verify`]).
     fn bvh_query(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         use crate::emit::{SLOT_RT_SCENES, USER_RT_TLAS};
-        let Fields::Image { data, addr, rsrc, .. } = &inst.fields else { unreachable!() };
+        let Fields::Image { data, addr, rsrc, dim, .. } = &inst.fields else { unreachable!() };
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
@@ -405,16 +413,46 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::S(code + k)).ok_or("an unread operand")?;
             w.push(self.i32_of(v)?);
         }
+        let mode = *dim;
         // The scenes' title addresses, in the entry's user data.
-        let scenes: Vec<(V, V)> = (0..SLOT_RT_SCENES.len() as u32)
-            .map(|k| {
-                (
-                    self.host_word(crate::RootType::Other(USER_RT_TLAS + 2 * k), 0, 0),
-                    self.host_word(crate::RootType::Other(USER_RT_TLAS + 2 * k + 1), 0, 0),
-                )
-            })
-            .collect();
+        let scenes: Vec<(V, V)> = if mode <= 1 {
+            (0..SLOT_RT_SCENES.len() as u32)
+                .map(|k| {
+                    (
+                        self.host_word(crate::RootType::Other(USER_RT_TLAS + 2 * k), 0, 0),
+                        self.host_word(crate::RootType::Other(USER_RT_TLAS + 2 * k + 1), 0, 0),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let gate = self.begin_guarded(guard);
+        let results = match mode {
+            0 => self.bvh_first(&x, &w, &scenes),
+            1 => self.bvh_start(&x, &w, &scenes),
+            2 => self.bvh_proceed(),
+            3 => self.bvh_candidate(x[0]),
+            4 => self.bvh_take(x[0]),
+            5 => self.bvh_committed_hit(),
+            6 => self.bvh_committed(),
+            _ => self.bvh_verify(&x),
+        };
+        let zero = self.s.m.i32(0);
+        let pairs: Vec<(V, V)> = results.iter().map(|&r| (r, zero)).collect();
+        let results = self.end_guarded(gate, &pairs);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
+    }
+
+    /// The scene tests of a marker: for the scene slot whose title address
+    /// the resource words name, a block (left open) that started `q` on it
+    /// with the marker's ray and ray flags; the block (left open) for no
+    /// such slot.
+    fn bvh_trace(&mut self, q: V, x: &[V], w: &[V], scenes: &[(V, V)]) -> (Vec<usize>, usize) {
+        use crate::emit::SLOT_RT_SCENES;
         let tmin = self.as_float(x[0]);
         let tmax = self.as_float(x[2]);
         let origin: Vec<V> = x[3..6].iter().map(|&v| self.as_float(v)).collect();
@@ -422,10 +460,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (zero, mask8) = (self.s.m.i32(0), self.s.m.i32(0xff));
         let mask = self.s.m.bin(c, Bin::And, w[3], mask8);
-        let join = self.s.m.new_block();
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
-        let mut incoming_status = Vec::new();
-        let mut incoming_t = Vec::new();
+        let void = self.s.t.void;
+        let mut traced = Vec::new();
         for (k, &(lo, hi)) in scenes.iter().enumerate() {
             let c = self.cur;
             let same_lo = self.s.m.cmp(c, pred::EQ, w[0], lo);
@@ -436,10 +472,25 @@ impl<'a> Lower<'a> {
             let this = self.s.m.bin(c, Bin::And, a, set);
             let (trace, next) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(c, Term::CondBr(this, trace, next));
-            let q = self.s.ray_query();
             let scene = self.s.root_scene_handle(SLOT_RT_SCENES[k]);
-            let args = [q, scene, zero, mask, origin[0], origin[1], origin[2], tmin, direction[0], direction[1], direction[2], tmax];
+            let args = [q, scene, w[2], mask, origin[0], origin[1], origin[2], tmin, direction[0], direction[1], direction[2], tmax];
             self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+            traced.push(trace);
+            self.cur = next;
+        }
+        (traced, self.cur)
+    }
+
+    /// First hit, every triangle opaque (mode 0).
+    fn bvh_first(&mut self, x: &[V], w: &[V], scenes: &[(V, V)]) -> [V; 4] {
+        let q = self.s.ray_query();
+        let (traced, none_block) = self.bvh_trace(q, x, w, scenes);
+        let join = self.s.m.new_block();
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
+        let zero = self.s.m.i32(0);
+        let mut incoming_status = Vec::new();
+        let mut incoming_t = Vec::new();
+        for trace in traced {
             self.s.op(trace, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[q]);
             let status = self.s.op(trace, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[q]);
             let t = self.s.op(trace, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[q]);
@@ -447,24 +498,300 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(trace, Term::Br(join));
             incoming_status.push((status, trace));
             incoming_t.push((t, trace));
-            self.cur = next;
         }
         // No mirror of that top level: the program's own walk.
         let none = self.s.m.i32(0xffff_ffff);
-        let last = self.cur;
-        self.s.m.terminate(last, Term::Br(join));
-        incoming_status.push((none, last));
-        incoming_t.push((zero, last));
+        self.s.m.terminate(none_block, Term::Br(join));
+        incoming_status.push((none, none_block));
+        incoming_t.push((zero, none_block));
         self.cur = join;
         let status = self.s.m.phi(join, i32t);
         self.s.m.set_phi(status, incoming_status);
         let t = self.s.m.phi(join, i32t);
         self.s.m.set_phi(t, incoming_t);
-        let results = self.end_guarded(gate, &[(status, zero), (t, zero), (zero, zero), (zero, zero)]);
-        for (k, &r) in results.iter().enumerate() {
-            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        [status, t, zero, zero]
+    }
+
+    /// The closest-hit query object: opaque triangles committed by the
+    /// traversal, non-opaque ones handed out as candidates, procedural
+    /// primitives skipped.
+    fn closest_query(&mut self) -> V {
+        self.s.ray_query_with(0x200)
+    }
+
+    /// `f`'s dwords where `cond` holds, else zeros (the query's accessors
+    /// read only where they are defined).
+    fn bvh_when(&mut self, cond: V, f: impl FnOnce(&mut Self) -> [V; 4]) -> [V; 4] {
+        let (yes, join) = (self.s.m.new_block(), self.s.m.new_block());
+        let head = self.cur;
+        self.s.m.terminate(head, Term::CondBr(cond, yes, join));
+        self.cur = yes;
+        let values = f(self);
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Br(join));
+        self.cur = join;
+        let (zero, i32t) = (self.s.m.i32(0), self.s.t.i32);
+        values.map(|v| {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(phi, vec![(v, end), (zero, head)]);
+            phi
+        })
+    }
+
+    /// Mode 1: starts the closest-hit query on the mirror of the top level
+    /// (ray flags from resource word 2). Dword 0: 0, or `0xFFFFFFFF` with no
+    /// mirror of that top level.
+    fn bvh_start(&mut self, x: &[V], w: &[V], scenes: &[(V, V)]) -> [V; 4] {
+        let q = self.closest_query();
+        let (traced, none_block) = self.bvh_trace(q, x, w, scenes);
+        let join = self.s.m.new_block();
+        let (zero, none) = (self.s.m.i32(0), self.s.m.i32(0xffff_ffff));
+        let mut incoming = Vec::new();
+        for trace in traced {
+            self.s.m.terminate(trace, Term::Br(join));
+            incoming.push((zero, trace));
         }
-        Ok(())
+        self.s.m.terminate(none_block, Term::Br(join));
+        incoming.push((none, none_block));
+        self.cur = join;
+        let status = self.s.m.phi(join, self.s.t.i32);
+        self.s.m.set_phi(status, incoming);
+        [status, zero, zero, zero]
+    }
+
+    /// Mode 2: the traversal on to its next non-opaque candidate. Dword 0: 1
+    /// a candidate (then its distance and barycentrics, the weights of the
+    /// leaf's second and third corners: the console's I and J), 0 done.
+    fn bvh_proceed(&mut self) -> [V; 4] {
+        let q = self.closest_query();
+        let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let c = self.cur;
+        let more = self.s.op(c, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[q]);
+        self.bvh_when(more, |this| {
+            let f32t = this.s.t.f32;
+            let c = this.cur;
+            let t = this.s.op(c, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 199, &[q]);
+            let (c0, c1) = (this.s.m.i8(0), this.s.m.i8(1));
+            let u = this.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, 193, &[q, c0]);
+            let v = this.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, 193, &[q, c1]);
+            let one = this.s.m.i32(1);
+            let bits = |f: V, this: &mut Self| this.s.m.cast(c, super::Cast::Bitcast, f, i32t);
+            [one, bits(t, this), bits(u, this), bits(v, this)]
+        })
+    }
+
+    /// The console values of a hit from the query's accessors: hit kind
+    /// (0xFE front, 0xFF back), leaf pointer (the bottom level's leaves at
+    /// `InstanceID << 3` bytes, two triangles a leaf: host primitive `p` is
+    /// leaf `p >> 1`, triangle `p & 1`, a pointer in 8-byte units), the
+    /// instance node's pointer (the host instance's
+    /// `InstanceContributionToHitGroupIndex`). The host copies are made so
+    /// (`victory-gpu` `rtmirror.rs`). `ops`: front face, instance id,
+    /// primitive, contribution.
+    fn bvh_console_values(&mut self, ops: [u32; 4]) -> [V; 4] {
+        let q = self.closest_query();
+        let c = self.cur;
+        let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::NoUnwind, i1, ops[0], &[q]);
+        let id = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, ops[1], &[q]);
+        let p = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, ops[2], &[q]);
+        let instance = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, ops[3], &[q]);
+        let (zero, one, three) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(3));
+        let (fe, ff) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+        let kind = self.s.m.select(c, front, fe, ff);
+        let leaf = self.s.m.bin(c, Bin::LShr, p, one);
+        let leaf = self.s.m.bin(c, Bin::Shl, leaf, three);
+        let leaf = self.s.m.bin(c, Bin::Add, id, leaf);
+        let triangle = self.s.m.bin(c, Bin::And, p, one);
+        let leaf = self.s.m.bin(c, Bin::Or, leaf, triangle);
+        [kind, leaf, instance, zero]
+    }
+
+    /// Mode 3: the candidate's console values (where address 0, the mode 2
+    /// status, is 1): hit kind, leaf pointer, instance pointer.
+    fn bvh_candidate(&mut self, status: V) -> [V; 4] {
+        let c = self.cur;
+        let one = self.s.m.i32(1);
+        let is = self.s.m.cmp(c, pred::EQ, status, one);
+        self.bvh_when(is, |this| this.bvh_console_values([191, 202, 204, 214]))
+    }
+
+    /// Mode 4: the candidate committed where address 0 is not 0 (the
+    /// program's own code took it).
+    fn bvh_take(&mut self, take: V) -> [V; 4] {
+        let q = self.closest_query();
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let yes = self.s.m.cmp(c, pred::NE, take, zero);
+        self.bvh_when(yes, |this| {
+            let (c, void) = (this.cur, this.s.t.void);
+            this.s.op(c, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[q]);
+            [zero; 4]
+        })
+    }
+
+    /// Mode 5: the committed hit: dword 0 1 a triangle, 0 nothing; its
+    /// distance and barycentrics.
+    fn bvh_committed_hit(&mut self) -> [V; 4] {
+        let q = self.closest_query();
+        let i32t = self.s.t.i32;
+        let c = self.cur;
+        let status = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[q]);
+        let zero = self.s.m.i32(0);
+        let hit = self.s.m.cmp(c, pred::NE, status, zero);
+        self.bvh_when(hit, |this| {
+            let f32t = this.s.t.f32;
+            let c = this.cur;
+            let t = this.s.op(c, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[q]);
+            let (c0, c1) = (this.s.m.i8(0), this.s.m.i8(1));
+            let u = this.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, 194, &[q, c0]);
+            let v = this.s.op(c, "rayQuery_StateVector.f32", Attr::NoUnwind, f32t, 194, &[q, c1]);
+            let one = this.s.m.i32(1);
+            let bits = |f: V, this: &mut Self| this.s.m.cast(c, super::Cast::Bitcast, f, i32t);
+            [one, bits(t, this), bits(u, this), bits(v, this)]
+        })
+    }
+
+    /// Mode 6: the committed hit's console values (zeros with none).
+    fn bvh_committed(&mut self) -> [V; 4] {
+        let q = self.closest_query();
+        let i32t = self.s.t.i32;
+        let c = self.cur;
+        let status = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[q]);
+        let zero = self.s.m.i32(0);
+        let hit = self.s.m.cmp(c, pred::NE, status, zero);
+        self.bvh_when(hit, |this| this.bvh_console_values([192, 208, 210, 215]))
+    }
+
+    /// Mode 7, the check (`VICTORY_RT_NATIVE_VERIFY`), after the program's
+    /// own walk ran from the same start: its results (addresses 0-6:
+    /// distance, I, J, hit kind, leaf pointer, instance pointer, abort flag)
+    /// against the host query's committed hit, where the mode 1 status
+    /// (address 7) says the query ran. Counts in `SLOT_RT_COUNTS` dwords
+    /// (`victory-gpu` `rtmirror.rs` says them): 1 rays; 2 host hits, 3 of
+    /// them non-opaque; 4 walk hits; 5 the host nothing where the walk hit,
+    /// 6 the reverse; both a hit and the walk's instance (7), leaf (8), hit
+    /// kind (9), distance (10), barycentrics (11) other than the host's, the
+    /// barycentrics swapped (12), only the triangle bit other (13); 14
+    /// aborted walks; 15 both a hit on a non-opaque triangle and the leaves
+    /// other; 20 mismatches, 21-33 the first one.
+    fn bvh_verify(&mut self, x: &[V]) -> [V; 4] {
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        let minus = self.s.m.i32(0xffff_ffff);
+        let status = x[7];
+        let c = self.cur;
+        let traced = self.s.m.cmp(c, pred::EQ, status, zero);
+        let (yes, after) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(traced, yes, after));
+        self.cur = yes;
+        let q = self.closest_query();
+        let c = self.cur;
+        let committed = self.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[q]);
+        let ours_hit = self.s.m.cmp(c, pred::NE, committed, zero);
+        let [hit_one, t_bits, u_bits, v_bits] = self.bvh_committed_hit();
+        let [kind, leaf, instance, _] = self.bvh_committed();
+        let geometry = self.bvh_when(ours_hit, |this| {
+            let c = this.cur;
+            let g = this.s.op(c, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 209, &[q]);
+            [g, g, g, g]
+        })[0];
+        let _ = hit_one;
+        let c = self.cur;
+        let h = self.s.root_uav_handle(crate::emit::SLOT_RT_COUNTS);
+        let iu = self.s.m.undef(i32t);
+        let one = self.s.m.i32(1);
+        let t = self.as_float(t_bits);
+        let u = self.as_float(u_bits);
+        let v = self.as_float(v_bits);
+        let (ct, ci, cj) = (self.as_float(x[0]), self.as_float(x[1]), self.as_float(x[2]));
+        let c_hit = self.s.m.cmp(c, pred::NE, x[5], zero);
+        let c_miss = self.s.m.cmp(c, pred::EQ, x[5], zero);
+        let yes_b = self.s.m.bool(true);
+        let ours_miss = self.s.m.bin(c, Bin::Xor, ours_hit, yes_b);
+        let non_opaque = self.s.m.cmp(c, pred::EQ, geometry, one);
+        let ours_non_opaque = self.s.m.bin(c, Bin::And, ours_hit, non_opaque);
+        let both = self.s.m.bin(c, Bin::And, ours_hit, c_hit);
+        let other_instance = self.s.m.cmp(c, pred::NE, instance, x[5]);
+        let other_leaf = self.s.m.cmp(c, pred::NE, leaf, x[4]);
+        let other_kind = self.s.m.cmp(c, pred::NE, kind, x[3]);
+        let dt = self.s.m.bin(c, Bin::Sub, ct, t);
+        let dt = self.unary(6, dt);
+        let at_t = self.unary(6, t);
+        let small = self.s.m.f32(0x38D1_B717); // 1e-4
+        let tol = self.s.m.bin(c, Bin::Mul, at_t, small);
+        let tol = self.s.m.bin(c, Bin::Add, tol, small);
+        let t_bad = self.s.m.cmp(c, pred::UGT, dt, tol);
+        let close = self.s.m.f32(0x3A83_126F); // 1e-3
+        let far = |a: V, b: V, this: &mut Self| {
+            let d = this.s.m.bin(c, Bin::Sub, a, b);
+            let d = this.unary(6, d);
+            this.s.m.cmp(c, pred::UGT, d, close)
+        };
+        let i_bad = far(ci, u, self);
+        let j_bad = far(cj, v, self);
+        let ij_bad = self.s.m.bin(c, Bin::Or, i_bad, j_bad);
+        let si_bad = far(ci, v, self);
+        let sj_bad = far(cj, u, self);
+        let swapped_bad = self.s.m.bin(c, Bin::Or, si_bad, sj_bad);
+        let leaf_other_triangle = self.s.m.bin(c, Bin::Xor, leaf, one);
+        let triangle_only = self.s.m.cmp(c, pred::EQ, leaf_other_triangle, x[4]);
+        let aborted = self.s.m.cmp(c, pred::EQ, x[6], minus);
+        let and = |a: V, b: V, this: &mut Self| this.s.m.bin(c, Bin::And, a, b);
+        let miss_hit = and(ours_miss, c_hit, self);
+        let hit_miss = and(ours_hit, c_miss, self);
+        let b_inst = and(both, other_instance, self);
+        let b_leaf = and(both, other_leaf, self);
+        let b_kind = and(both, other_kind, self);
+        let b_t = and(both, t_bad, self);
+        let b_ij = and(both, ij_bad, self);
+        let not_swapped_bad = self.s.m.bin(c, Bin::Xor, swapped_bad, yes_b);
+        let b_swapped = and(b_ij, not_swapped_bad, self);
+        let b_leaf_tri = and(b_leaf, triangle_only, self);
+        let b_non_opaque_leaf = and(b_leaf, ours_non_opaque, self);
+        let counts = [
+            (1u32, yes_b),
+            (2, ours_hit),
+            (3, ours_non_opaque),
+            (4, c_hit),
+            (5, miss_hit),
+            (6, hit_miss),
+            (7, b_inst),
+            (8, b_leaf),
+            (9, b_kind),
+            (10, b_t),
+            (11, b_ij),
+            (12, b_swapped),
+            (13, b_leaf_tri),
+            (14, aborted),
+            (15, b_non_opaque_leaf),
+        ];
+        for &(k, cond) in &counts {
+            let add = self.s.m.select(c, cond, one, zero);
+            let at = self.s.m.i32(4 * k);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, add]);
+        }
+        // The first mismatch, whole.
+        let mut wrong = miss_hit;
+        for cond in [hit_miss, b_inst, b_leaf, b_kind, b_t, b_ij] {
+            wrong = self.s.m.bin(c, Bin::Or, wrong, cond);
+        }
+        let wrong_one = self.s.m.select(c, wrong, one, zero);
+        let at = self.s.m.i32(4 * 20);
+        let seen = self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, wrong_one]);
+        let first = self.s.m.cmp(c, pred::EQ, seen, zero);
+        let first = self.s.m.bin(c, Bin::And, first, wrong);
+        let sample = [x[4], leaf, x[5], instance, x[3], kind, x[0], t_bits, x[1], u_bits, x[2], v_bits, geometry];
+        let eight = self.s.m.i32(8);
+        for (k, &value) in sample.iter().enumerate() {
+            let real = self.s.m.i32(4 * (21 + k as u32));
+            let junk = self.s.m.i32(2048 + 4 * k as u32);
+            let at = self.s.m.select(c, first, real, junk);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
+        }
+        self.s.m.terminate(c, Term::Br(after));
+        self.cur = after;
+        [zero; 4]
     }
 
     /// Title memory at `low`/`high` for a node's bytes: one non-uniform heap

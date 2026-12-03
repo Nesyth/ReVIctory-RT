@@ -196,7 +196,29 @@ const SHADOWS: Known = Known {
 const VBUFFER: Known = Known {
     hash: "6d7fe7745ab9c6d8",
     len: 57152,
-    words: &[(0x8F4, 0xBF82_00A4), (0xDF4, 0xF19C_9F07), (0x11B4, 0x7DAA_8281), (0x1AC8, 0xBEFE_033A), (0x1BFC, 0xBF85_FBE0), (0x1C00, 0xBEFE_030F)],
+    words: &[
+        (0x8F4, 0xBF82_00A4),
+        (0xDF4, 0xF19C_9F07),
+        (0x11B4, 0x7DAA_8281),
+        (0x1AC8, 0xBEFE_033A),
+        (0x1BFC, 0xBF85_FBE0),
+        (0x1C00, 0xBEFE_030F),
+        (0x2520, 0xBF82_0003),
+        (0x2B4C, 0x7DAA_8C81),
+        (0x3598, 0xBEFE_0339),
+        (0xB7C, 0xBF82_0B26),
+        (0x3E44, 0x7DAA_8081),
+        (0x4668, 0xBEFE_033B),
+        (0x50B8, 0xBF82_0003),
+        (0x56E4, 0x7DAA_8A81),
+        (0x6028, 0xBEFE_0339),
+        (0x3808, 0xBF82_0AA7),
+        (0x68C4, 0x7DAA_8881),
+        (0x71E8, 0xBEFE_0338),
+        (0x6298, 0xBF82_05CF),
+        (0x7FF4, 0x7DAA_8681),
+        (0x8838, 0xBEFE_0338),
+    ],
     walks: &[Walk {
         enter_at: 0x8F4,
         walk: 0xB88,
@@ -221,10 +243,241 @@ const VBUFFER: Known = Known {
             exec_saves: &[59, 3, 58],
             restore: &[22, 25, 26, 29, 30, 31, 32, 34, 35, 36, 37, 40, 60, 61, 62, 72, 73],
         }),
+    },
+    // Walks 2-6: the same template (rt-native/walkspec.py, aligned to walk 1). Walks 2 and 4 trace the top level
+    // of the table's +0x80 descriptor, the others +0x20's; walks 2, 4, 5, 6 have no abort flag: the code after
+    // them compares their step count (v38, v36) with the limit s67, so 0 is a walk within it and -1 one past it.
+    Walk {
+        enter_at: 0x2520,
+        walk: 0x2530,
+        exit: 0x36D0,
+        tlas: (12, 7),
+        tmin: 21,
+        tmax: 39,
+        origin: [43, 44, 46],
+        direction: [47, 48, 55],
+        scratch: 200,
+        mask: Mask::Sgpr(52),
+        hand: Hand::Closest(Closest {
+            i: 28,
+            j: 29,
+            kind: 32,
+            leaf: 33,
+            instance: 37,
+            abort: 38,
+            flags: 0x10,
+            any_hit: (0x2B4C, 0x3598),
+            candidate: Candidate { t: 57, i: 65, j: 66, kind: 67, leaf: &[69, 21], instance: &[68, 41], not_opaque: 70 },
+            exec_saves: &[57, 58],
+            restore: &[21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 36, 37, 39, 40, 41, 45, 65, 66, 67, 72, 73],
+        }),
+    },
+    Walk {
+        enter_at: 0xB7C,
+        walk: 0x3818,
+        exit: 0x47A0,
+        tlas: (12, 7),
+        tmin: 25,
+        tmax: 22,
+        origin: [37, 39, 40],
+        direction: [41, 42, 48],
+        scratch: 200,
+        mask: Mask::Sgpr(52),
+        hand: Hand::Closest(Closest {
+            i: 28,
+            j: 29,
+            kind: 30,
+            leaf: 31,
+            instance: 33,
+            abort: 32,
+            flags: 0x10,
+            any_hit: (0x3E44, 0x4668),
+            candidate: Candidate { t: 51, i: 59, j: 60, kind: 61, leaf: &[63, 25], instance: &[62, 35], not_opaque: 64 },
+            exec_saves: &[59, 68],
+            restore: &[22, 25, 27, 28, 29, 30, 31, 33, 34, 35, 36, 38, 59, 60, 61, 72, 73],
+        }),
+    },
+    Walk {
+        enter_at: 0x50B8,
+        walk: 0x50C8,
+        exit: 0x6160,
+        tlas: (12, 7),
+        tmin: 21,
+        tmax: 38,
+        origin: [42, 44, 45],
+        direction: [46, 48, 53],
+        scratch: 200,
+        mask: Mask::Sgpr(52),
+        hand: Hand::Closest(Closest {
+            i: 28,
+            j: 29,
+            kind: 32,
+            leaf: 33,
+            instance: 37,
+            abort: 36,
+            flags: 0x10,
+            any_hit: (0x56E4, 0x6028),
+            candidate: Candidate { t: 56, i: 64, j: 65, kind: 66, leaf: &[68, 21], instance: &[67, 40], not_opaque: 69 },
+            exec_saves: &[57, 58],
+            restore: &[21, 22, 28, 29, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 43, 64, 65, 66, 72, 73],
+        }),
+    },
+    Walk {
+        enter_at: 0x3808,
+        walk: 0x62A8,
+        exit: 0x7320,
+        tlas: (12, 7),
+        tmin: 39,
+        tmax: 40,
+        origin: [42, 43, 49],
+        direction: [50, 51, 52],
+        scratch: 200,
+        mask: Mask::Sgpr(52),
+        hand: Hand::Closest(Closest {
+            i: 28,
+            j: 29,
+            kind: 32,
+            leaf: 33,
+            instance: 37,
+            abort: 38,
+            flags: 0x10,
+            any_hit: (0x68C4, 0x71E8),
+            candidate: Candidate { t: 55, i: 63, j: 64, kind: 65, leaf: &[67, 39], instance: &[66, 41], not_opaque: 68 },
+            exec_saves: &[56, 57],
+            restore: &[27, 28, 29, 30, 31, 32, 33, 34, 36, 37, 39, 40, 41, 63, 64, 65],
+        }),
+    },
+    Walk {
+        enter_at: 0x6298,
+        walk: 0x79D8,
+        exit: 0x8970,
+        tlas: (12, 7),
+        tmin: 38,
+        tmax: 40,
+        origin: [46, 47, 48],
+        direction: [49, 50, 51],
+        scratch: 200,
+        mask: Mask::Sgpr(52),
+        hand: Hand::Closest(Closest {
+            i: 28,
+            j: 29,
+            kind: 32,
+            leaf: 33,
+            instance: 37,
+            abort: 36,
+            flags: 0x10,
+            any_hit: (0x7FF4, 0x8838),
+            candidate: Candidate { t: 54, i: 62, j: 63, kind: 64, leaf: &[66, 38], instance: &[65, 41], not_opaque: 67 },
+            exec_saves: &[56, 57],
+            restore: &[28, 29, 30, 31, 32, 33, 34, 35, 37, 38, 40, 41, 62, 63, 64],
+        }),
     }],
 };
 
-const KNOWN: &[Known] = &[SHADOWS, VBUFFER];
+/// CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar: its first three walks (0x8A8, 0x1730,
+/// 0x22E0), the VBuffer walks' template with other registers (rt-native/walkspec.py), instance mask 0xDA; the
+/// all cull back faces. Walks 4 and 5 (0x2FE8, 0x39F0) are another kind (they keep back-face hits) and stay the
+/// program's own.
+const PROBES: Known = Known {
+    hash: "f22a76fcb967ee59",
+    len: 20864,
+    words: &[
+        (0x8A0, 0xBF82_0003),
+        (0xB1C, 0xF19C_9F07),
+        (0xEDC, 0x7DAA_7481),
+        (0x10D8, 0xBEFE_0318),
+        (0x1210, 0xBEFE_0317),
+        (0x172C, 0xBF82_0002),
+        (0x1994, 0xF19C_9F07),
+        (0x1D5C, 0x7DAA_8281),
+        (0x2078, 0xBEFE_0318),
+        (0x21B0, 0xBEFE_0317),
+        (0x22DC, 0xBF82_0002),
+        (0x2544, 0xF19C_9F07),
+        (0x290C, 0x7DAA_7C81),
+        (0x2B08, 0xBEFE_0314),
+        (0x2C40, 0xBEFE_031B),
+    ],
+    walks: &[
+        Walk {
+            enter_at: 0x8A0,
+            walk: 0x8B0,
+            exit: 0x1210,
+            tlas: (6, 3),
+            tmin: 20,
+            tmax: 28,
+            origin: [33, 35, 41],
+            direction: [26, 32, 36],
+            scratch: 200,
+            mask: Mask::Literal(0xDA),
+            hand: Hand::Closest(Closest {
+                i: 17,
+                j: 27,
+                kind: 29,
+                leaf: 30,
+                instance: 31,
+                abort: 45,
+                flags: 0x10,
+                any_hit: (0xEDC, 0x10D8),
+                candidate: Candidate { t: 44, i: 53, j: 54, kind: 55, leaf: &[57, 20], instance: &[56, 22], not_opaque: 58 },
+                exec_saves: &[24, 25],
+                restore: &[17, 20, 21, 22, 24, 25, 27, 28, 29, 30, 31, 53, 54, 55],
+            }),
+        },
+        Walk {
+            enter_at: 0x172C,
+            walk: 0x1738,
+            exit: 0x21B0,
+            tlas: (22, 3),
+            tmin: 17,
+            tmax: 37,
+            origin: [29, 42, 43],
+            direction: [44, 45, 46],
+            scratch: 200,
+            mask: Mask::Literal(0xDA),
+            hand: Hand::Closest(Closest {
+                i: 33,
+                j: 34,
+                kind: 30,
+                leaf: 35,
+                instance: 36,
+                abort: 25,
+                flags: 0x10,
+                any_hit: (0x1D5C, 0x2078),
+                candidate: Candidate { t: 52, i: 60, j: 61, kind: 62, leaf: &[64, 17], instance: &[63, 26], not_opaque: 65 },
+                exec_saves: &[24, 25],
+                restore: &[15, 17, 23, 24, 26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 50, 60, 61, 62, 69],
+            }),
+        },
+        Walk {
+            enter_at: 0x22DC,
+            walk: 0x22E8,
+            exit: 0x2C40,
+            tlas: (24, 3),
+            tmin: 27,
+            tmax: 26,
+            origin: [29, 37, 43],
+            direction: [44, 45, 46],
+            scratch: 200,
+            mask: Mask::Literal(0xDA),
+            hand: Hand::Closest(Closest {
+                i: 33,
+                j: 34,
+                kind: 30,
+                leaf: 35,
+                instance: 36,
+                abort: 25,
+                flags: 0x10,
+                any_hit: (0x290C, 0x2B08),
+                candidate: Candidate { t: 49, i: 57, j: 58, kind: 59, leaf: &[61, 27], instance: &[60, 28], not_opaque: 62 },
+                exec_saves: &[20, 21],
+                restore: &[23, 24, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 57, 58, 59],
+            }),
+        },
+    ],
+};
+
+const KNOWN: &[Known] = &[SHADOWS, VBUFFER, PROBES];
 
 /// The container hashes of the programs this patches (16 hex digits).
 pub fn known_hashes() -> impl Iterator<Item = &'static str> {
@@ -300,6 +553,7 @@ const CHECK: u32 = 7;
 const P: u8 = 200;
 const K: u8 = 204;
 const X: u8 = 208;
+const WALK_ID: u8 = 209;
 const SAVED: u8 = 210;
 const KEEP: u8 = 240;
 const CHECKED: u8 = 244;
@@ -370,9 +624,10 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
         return None;
     }
     let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let known = KNOWN.iter().find(|k| k.len == code.len() && k.words.iter().all(|&(at, w)| word(at) == Some(w)))?;
+    let program = KNOWN.iter().position(|k| k.len == code.len() && k.words.iter().all(|&(at, w)| word(at) == Some(w)))?;
+    let known = &KNOWN[program];
     let mut words: Vec<u32> = (0..code.len() / 4).map(|i| word(4 * i).unwrap_or(NOP)).collect();
-    for w in known.walks {
+    for (n, w) in known.walks.iter().enumerate() {
         let stub_at = words.len();
         let flags = match &w.hand {
             Hand::Closest(c) => c.flags,
@@ -480,7 +735,9 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
                     let exit_word = words[w.exit / 4];
                     words[w.exit / 4] = branch(S_BRANCH, w.exit / 4, check_at);
                     stub.push(exit_word);
-                    let walk_results = [w.tmax, c.i, c.j, c.kind, c.leaf, c.instance, c.abort, KEEP, KEEP, KEEP, KEEP, KEEP];
+                    // The walk's number for the check's counts per walk: 8 per known program.
+                    stub.push(v_mov(WALK_ID, 0x80 + (8 * program + n) as u32));
+                    let walk_results = [w.tmax, c.i, c.j, c.kind, c.leaf, c.instance, c.abort, KEEP, WALK_ID, KEEP, KEEP, KEEP];
                     stub.extend(marker(CHECK, CHECKED, walk_results));
                     stub.push(branch(S_BRANCH, at(&stub), w.exit / 4 + 1));
                 } else {
@@ -518,6 +775,20 @@ mod tests {
         for &(at, w) in k.words {
             words[at / 4] = w;
         }
+        // The decoder follows the code's flow: conditional branches first
+        // to every walk's entry and candidate code, as the program's own
+        // branches lead there.
+        let mut n = 0;
+        for w in k.walks {
+            let mut to = vec![w.enter_at];
+            if let Hand::Closest(c) = &w.hand {
+                to.push(c.any_hit.0);
+            }
+            for t in to {
+                words[n] = branch(4, n, t / 4);
+                n += 1;
+            }
+        }
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
@@ -546,7 +817,8 @@ mod tests {
         let patched = patch_with(&code, false).expect("known");
         let n = names(&patched, code.len());
         assert_eq!(n[..6], ["s_mov_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32", "image_bvh64_intersect_ray"]);
-        assert_eq!(modes(&patched, code.len()), [START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED]);
+        let one = [START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED];
+        assert_eq!(modes(&patched, code.len()), one.repeat(VBUFFER.walks.len()));
         // The candidate code's copy is in the stub, whole.
         let Hand::Closest(c) = &VBUFFER.walks[0].hand else { unreachable!() };
         let region = (c.any_hit.1 - c.any_hit.0) / 4;
@@ -558,10 +830,31 @@ mod tests {
         let add = insts.iter().find(|i| i.offset >= code.len() && i.name() == Some("s_add_u32")).unwrap();
         assert_eq!(add.words[0], 0x8000_0000 | TURNS << 16 | 0x81 << 8 | TURNS);
         let verify = patch_with(&code, true).expect("known");
-        assert_eq!(modes(&verify, code.len()), [START, PROCEED, CANDIDATE, TAKE, CHECK]);
+        assert_eq!(modes(&verify, code.len()), [START, PROCEED, CANDIDATE, TAKE, CHECK].repeat(VBUFFER.walks.len()));
         // The walk's exit goes through the check.
         let exit = u32::from_le_bytes(verify[0x1C00..0x1C04].try_into().unwrap());
         assert_eq!(exit >> 16, 0xBF82);
+    }
+
+    /// The real programs, dumped (`VICTORY_RTPATCH_DUMPS`: a folder of `<hash>-0.bin`): every walk patched, the
+    /// result decodes, one START marker a closest-hit walk, one marker a first-hit walk.
+    #[test]
+    #[ignore = "needs the dumped programs"]
+    fn real_programs_patch() {
+        let dir = std::env::var("VICTORY_RTPATCH_DUMPS").expect("VICTORY_RTPATCH_DUMPS");
+        for k in KNOWN {
+            let code = std::fs::read(format!("{dir}/{}-0.bin", k.hash)).expect("the dump");
+            for verify in [false, true] {
+                let patched = patch_with(&code, verify).unwrap_or_else(|| panic!("{} patches", k.hash));
+                let m = modes(&patched, code.len());
+                let walks = m.iter().filter(|&&x| x == START || x == FIRST_HIT).count();
+                assert_eq!(walks, k.walks.len(), "{}: {m:?}", k.hash);
+                for w in k.walks {
+                    let at = u32::from_le_bytes(patched[w.enter_at..w.enter_at + 4].try_into().unwrap());
+                    assert_eq!(at >> 16, 0xBF82, "{} {:#x}", k.hash, w.enter_at);
+                }
+            }
+        }
     }
 
     #[test]

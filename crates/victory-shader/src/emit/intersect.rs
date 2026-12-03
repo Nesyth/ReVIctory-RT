@@ -777,6 +777,40 @@ impl<'a> Lower<'a> {
             wrong = self.s.m.bin(c, Bin::Or, wrong, cond);
         }
         let wrong_one = self.s.m.select(c, wrong, one, zero);
+        // Per walk (address 8: the walk's number, `rtpatch`), from dword 40,
+        // sixteen a walk: rays, mismatches, the host nothing where the walk
+        // hit, the reverse; both a hit and other: instance, leaf, kind,
+        // distance; both a hit and something other (8); the first of
+        // those: the walk's and the host's distance, instance, leaf, kind
+        // (9-14).
+        let (mask31, sixty_four, first_dword) = (self.s.m.i32(31), self.s.m.i32(64), self.s.m.i32(160));
+        let id = self.s.m.bin(c, Bin::And, x[8], mask31);
+        let base = self.s.m.bin(c, Bin::Mul, id, sixty_four);
+        let base = self.s.m.bin(c, Bin::Add, base, first_dword);
+        let mut b_wrong = b_inst;
+        for cond in [b_leaf, b_kind, b_t, b_ij] {
+            b_wrong = self.s.m.bin(c, Bin::Or, b_wrong, cond);
+        }
+        let mut b_seen = zero;
+        for (k, cond) in [yes_b, wrong, miss_hit, hit_miss, b_inst, b_leaf, b_kind, b_t, b_wrong].into_iter().enumerate() {
+            let add = self.s.m.select(c, cond, one, zero);
+            let offset = self.s.m.i32(4 * k as u32);
+            let at = self.s.m.bin(c, Bin::Add, base, offset);
+            b_seen = self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, add]);
+        }
+        let b_first = self.s.m.cmp(c, pred::EQ, b_seen, zero);
+        let b_first = self.s.m.bin(c, Bin::And, b_first, b_wrong);
+        let eight = self.s.m.i32(8);
+        // 15: the host's kind << 8 | the walk's.
+        let host_kind = self.s.m.bin(c, Bin::Shl, kind, eight);
+        let kinds = self.s.m.bin(c, Bin::Or, host_kind, x[3]);
+        for (k, &value) in [x[0], t_bits, x[5], instance, x[4], leaf, kinds].iter().enumerate() {
+            let offset = self.s.m.i32(4 * (9 + k as u32));
+            let real = self.s.m.bin(c, Bin::Add, base, offset);
+            let junk = self.s.m.i32(2048 + 64 + 4 * k as u32);
+            let at = self.s.m.select(c, b_first, real, junk);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
+        }
         let at = self.s.m.i32(4 * 20);
         let seen = self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, at, iu, iu, wrong_one]);
         let first = self.s.m.cmp(c, pred::EQ, seen, zero);

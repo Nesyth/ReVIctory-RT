@@ -1353,5 +1353,50 @@ fn say() {
             f(v[32]),
             v[33],
         );
+        // Per walk (`rtpatch` numbers them 8 a known program): from dword 40,
+        // sixteen a walk (`intersect.rs` `bvh_verify` says them).
+        let walks: [u32; 512] = {
+            let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                // SAFETY: inside the mapping; the card adds to it.
+                Some(s) => unsafe {
+                    let p = s.counts.1.cast::<u32>().add(16 + 40);
+                    std::array::from_fn(|k| p.add(k).read_volatile())
+                },
+                None => [0; 512],
+            }
+        };
+        let f = f32::from_bits;
+        let per: Vec<String> = walks
+            .chunks(16)
+            .enumerate()
+            .filter(|(_, w)| w[0] != 0)
+            .map(|(id, w)| {
+                format!(
+                    "{}.{}: {} rays, {} wrong, {} host none, {} walk none; both a hit {} (instance {}, leaf {}, kind {}, \
+                     distance {}), the first: t {} host {}, instance {:#x} host {:#x}, leaf {:#x} host {:#x}, kind {:#x} host {:#x}",
+                    id / 8,
+                    id % 8,
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                    w[8],
+                    w[4],
+                    w[5],
+                    w[6],
+                    w[7],
+                    f(w[9]),
+                    f(w[10]),
+                    w[11],
+                    w[12],
+                    w[13],
+                    w[14],
+                    w[15] & 0xFF,
+                    w[15] >> 8,
+                )
+            })
+            .collect();
+        tracing::info!("native walk check per walk (program.walk): {}", per.join("; "));
     }
 }

@@ -55,6 +55,42 @@ enum Hand {
     /// non-opaque and culls nothing); a back face is taken (the extent shrinks
     /// to it), a front face only lowers [`Faces::front`] to its distance.
     Faces(Faces),
+    /// A packet walk: see [`Packet`].
+    Packet(Packet),
+}
+
+/// A packet walk (the shadow programs' tiled traversals, 32-bit node tests
+/// on descriptors): the wave walks one node at a time, the node in an SGPR,
+/// each lane testing its own ray; a lane leaves at its first accepted hit.
+/// The host's query per lane instead, ending at the first hit taken; the
+/// program's candidate code runs for non-opaque triangles once per instance
+/// among the lanes (it reads the instance in an SGPR, as the walk had it).
+struct Packet {
+    /// The SGPR with the walking lanes (a lane mask) where the stub starts.
+    lanes: u8,
+    /// Where the candidate code reads the candidate's distance and leaf.
+    t: u8,
+    leaf: u8,
+    /// The SGPR the candidate code reads the instance from.
+    instance: u8,
+    /// The program's one-word instructions that derive other SGPRs from the
+    /// instance (copied, in order, after it is set).
+    derive: &'static [usize],
+    /// The program's candidate code `[from, to)`: it takes a candidate by
+    /// setting the extent ([`Walk::tmax`]) to its distance.
+    any_hit: (usize, usize),
+    /// SGPRs the candidate code reads as EXEC saved before it.
+    exec_saves: &'static [u8],
+    /// Where the program reads the hit's leaf and instance after the walk
+    /// (0 where none).
+    leaf_out: u8,
+    instance_out: u8,
+    /// The ray flags (0x4: the first hit taken ends the query).
+    flags: u32,
+    /// What the program's walk starts from that the query and the candidate
+    /// code write (put back before it in verify mode): VGPRs, SGPRs.
+    restore: &'static [u8],
+    restore_s: &'static [u8],
 }
 
 /// A faces walk (ScreenProbes walks 4-5, VBuffer walk 7: whether a probe or a
@@ -1219,8 +1255,60 @@ const SHADOW_TRACE: Known = Known {
     ],
 };
 
+/// CS_RTDistantShadowTrace32_Tiled (`a1b20bc47e3c9597`, wave32): packet
+/// walks of the sun's shadow rays (rt-native/NOTES.md). Walk A (0x908 ..
+/// 0x1714): the ray from 4096 units toward the sun (origin v12 v17 v18,
+/// direction v14 v15 v16 = s18 s22 s62, from v22 to v27), lanes in s90, the
+/// top level at s36 s37 (unmasked: the stub masks it), instance mask 0xA0
+/// (the instance word's bits 29 and 31), back faces culled, opacity as the
+/// instances say; the candidate code (0x1318) tests alpha by the material
+/// and a texture at the hit, reading the instance in s92 and its offset in
+/// s40 s41; the hit's leaf and instance are read after the exit (v24 v25,
+/// the material looked up from them).
+const DISTANT: Known = Known {
+    hash: "a1b20bc47e3c9597",
+    len: 21952,
+    words: &[
+        (0x8BC, 0xBF85_0396),
+        (0x904, 0xBF80_0000),
+        (0x96C, 0xF198_9F07),
+        (0x98C, 0x9002_835C),
+        (0x990, 0xBE83_0380),
+        (0x998, 0x8FA8_8602),
+        (0x1050, 0xF198_9F07),
+        (0x1544, 0x7E36_032D),
+        (0x1720, 0x7E2E_0280),
+    ],
+    walks: &[Walk {
+        enter_at: 0x904,
+        walk: 0x908,
+        exit: 0x1720,
+        tlas: (36, 37),
+        tmin: 22,
+        tmax: 27,
+        origin: [12, 17, 18],
+        direction: [14, 15, 16],
+        scratch: 200,
+        mask: Mask::Literal(0xA0),
+        hand: Hand::Packet(Packet {
+            lanes: 90,
+            t: 45,
+            leaf: 29,
+            instance: 92,
+            derive: &[0x98C, 0x990, 0x998],
+            any_hit: (0x1318, 0x1550),
+            exec_saves: &[1],
+            leaf_out: 24,
+            instance_out: 25,
+            flags: 0x14,
+            restore: &[24, 25, 27],
+            restore_s: &[24, 92],
+        }),
+    }],
+};
+
 /// At most 8 (the check counts 64 walks, 8 a program).
-const KNOWN: &[Known] = &[SHADOWS, VBUFFER, PROBES, GATHER_ALPHA, PRIMARY_GATHER, IRRADIANCE_GATHER, SHADOW_TRACE];
+const KNOWN: &[Known] = &[SHADOWS, VBUFFER, PROBES, GATHER_ALPHA, PRIMARY_GATHER, IRRADIANCE_GATHER, SHADOW_TRACE, DISTANT];
 
 /// The container hashes of the programs this patches (16 hex digits).
 pub fn known_hashes() -> impl Iterator<Item = &'static str> {
@@ -1314,6 +1402,24 @@ const ENTRY_EXEC: u32 = 97;
 /// one dispatch past the card's timeout).
 const TURNS: u32 = 98;
 const MOST_TURNS: u32 = 64;
+/// Packet walks: the candidate lanes not run yet, those of the instance
+/// being run, the walking lanes.
+const WF_LEFT: u32 = 99;
+const WF_GROUP: u32 = 104;
+const WALKING: u32 = 105;
+
+/// `s_and_b32 dst, src0, src1` and `s_andn2_b32` (SOP2; 0xFF: a literal
+/// follows).
+fn s_and(dst: u32, src0: u32, src1: u32) -> u32 {
+    0x8700_0000 | dst << 16 | src1 << 8 | src0
+}
+fn s_andn2(dst: u32, src0: u32, src1: u32) -> u32 {
+    0x8A00_0000 | dst << 16 | src1 << 8 | src0
+}
+/// `v_readfirstlane_b32 s[dst], v[src]`.
+fn v_readfirstlane(dst: u8, src: u8) -> u32 {
+    0x7E00_0400 | u32::from(dst) << 17 | vgpr(src)
+}
 
 /// `s_add_u32 sdst, sdst, src` and `s_cmp_gt_u32 s, src` (inline constants).
 fn s_add(dst: u32, src: u32) -> u32 {
@@ -1382,8 +1488,18 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
             Hand::Closest(c) => c.flags,
             Hand::First { flags, .. } => *flags,
             Hand::Faces(_) => FORCE_NON_OPAQUE,
+            Hand::Packet(p) => p.flags,
         };
-        let mut stub = vec![s_mov(RSRC, u32::from(w.tlas.0)), s_mov(RSRC + 1, u32::from(w.tlas.1))];
+        let mut stub = match &w.hand {
+            // The packet walks keep the top level's address unmasked.
+            Hand::Packet(_) => vec![
+                s_and(RSRC, u32::from(w.tlas.0), 0xFF),
+                0xFFFF_FF00,
+                s_and(RSRC + 1, u32::from(w.tlas.1), 0xFF),
+                0xFF,
+            ],
+            _ => vec![s_mov(RSRC, u32::from(w.tlas.0)), s_mov(RSRC + 1, u32::from(w.tlas.1))],
+        };
         if flags <= 64 {
             stub.push(s_mov(RSRC + 2, 0x80 + flags));
         } else {
@@ -1602,6 +1718,114 @@ fn patch_with(code: &[u8], verify: bool) -> Option<Vec<u8>> {
                     stub.push(branch(S_BRANCH, at(&stub), w.exit / 4));
                 }
             }
+            Hand::Packet(p) => {
+                stub.push(s_mov(ENTRY_EXEC, EXEC_LO));
+                stub.push(s_and(EXEC_LO, EXEC_LO, u32::from(p.lanes)));
+                stub.push(s_mov(WALKING, EXEC_LO));
+                stub.extend(marker(START, P, ray));
+                if verify {
+                    stub.push(v_mov(KEEP, vgpr(P)));
+                }
+                // No mirror of that top level: the program's own walk, from
+                // EXEC as it was.
+                stub.push(v_cmp(V_CMP_EQ_U32, MINUS_ONE, P));
+                let to_query = stub.len();
+                stub.push(NOP);
+                stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
+                stub.push(branch(S_BRANCH, at(&stub), w.walk / 4));
+                stub[to_query] = branch(S_CBRANCH_VCCZ, stub_at + to_query, at(&stub));
+                if verify {
+                    for (k, &r) in p.restore.iter().enumerate() {
+                        stub.push(v_mov(SAVED + k as u8, vgpr(r)));
+                    }
+                    for (k, &r) in p.restore_s.iter().enumerate() {
+                        stub.push(v_mov(SAVED + (p.restore.len() + k) as u8, u32::from(r)));
+                    }
+                }
+                stub.push(s_mov(LOOPING, EXEC_LO));
+                stub.push(s_mov(TURNS, ZERO));
+                let looping = at(&stub);
+                stub.push(s_add(TURNS, 0x81));
+                stub.push(s_cmp_gt_u32(TURNS, 0x80 + MOST_TURNS));
+                let to_capped = stub.len();
+                stub.push(NOP);
+                stub.push(s_mov(EXEC_LO, LOOPING));
+                stub.extend(marker(PROCEED, P, ray));
+                stub.extend(marker(CANDIDATE, K, [P; 12]));
+                stub.push(v_cmp(V_CMP_EQ_U32, 0x81, P));
+                stub.push(s_mov(LOOPING, VCC_LO));
+                let to_done = stub.len();
+                stub.push(NOP);
+                stub.push(s_mov(EXEC_LO, VCC_LO));
+                stub.push(v_mov(p.t, vgpr(P + 1)));
+                stub.push(v_mov(p.leaf, vgpr(K + 1)));
+                // The candidate code once per instance among the lanes.
+                stub.push(s_mov(WF_LEFT, EXEC_LO));
+                let each = at(&stub);
+                stub.push(v_readfirstlane(p.instance, K + 2));
+                stub.push(v_cmp(V_CMP_EQ_U32, u32::from(p.instance), K + 2));
+                stub.push(s_and(EXEC_LO, WF_LEFT, VCC_LO));
+                stub.push(s_mov(WF_GROUP, EXEC_LO));
+                for &d in p.derive {
+                    stub.push(word(d)?);
+                }
+                for &e in p.exec_saves {
+                    stub.push(s_mov(u32::from(e), EXEC_LO));
+                }
+                let copy = copy_code(code, p.any_hit.0, p.any_hit.1, at(&stub))?;
+                stub.extend(copy);
+                stub.push(s_andn2(WF_LEFT, WF_LEFT, WF_GROUP));
+                stub.push(s_mov(EXEC_LO, WF_LEFT));
+                stub.push(branch(S_CBRANCH_SCC1, at(&stub), each));
+                // Taken where the candidate code set the extent to the
+                // candidate's distance.
+                stub.push(s_mov(EXEC_LO, LOOPING));
+                stub.push(v_mov(X, ZERO));
+                stub.push(v_cmp(V_CMP_EQ_F32, vgpr(w.tmax), P + 1));
+                stub.push(vop2(V_CNDMASK_B32, X, vgpr(X), P));
+                stub.extend(marker(TAKE, K, [X; 12]));
+                stub.push(branch(S_BRANCH, at(&stub), looping));
+                let done = at(&stub);
+                stub[to_done] = branch(S_CBRANCH_VCCZ, stub_at + to_done, done);
+                stub[to_capped] = branch(S_CBRANCH_SCC1, stub_at + to_capped, done);
+                stub.push(s_mov(EXEC_LO, WALKING));
+                if verify {
+                    // The walk's start put back; the program's walk; at its
+                    // exit the check, on the lanes that walked (WALKING: 0
+                    // after each check, for arrivals that skipped the walk).
+                    for (k, &r) in p.restore.iter().enumerate() {
+                        stub.push(v_mov(r, vgpr(SAVED + k as u8)));
+                    }
+                    for (k, &r) in p.restore_s.iter().enumerate() {
+                        stub.push(v_readfirstlane(r, SAVED + (p.restore.len() + k) as u8));
+                    }
+                    stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
+                    stub.push(branch(S_BRANCH, at(&stub), w.walk / 4));
+                    let check_at = at(&stub);
+                    let exit_word = words[w.exit / 4];
+                    words[w.exit / 4] = branch(S_BRANCH, w.exit / 4, check_at);
+                    stub.push(exit_word);
+                    stub.push(s_mov(LOOPING, EXEC_LO));
+                    stub.push(s_mov(EXEC_LO, WALKING));
+                    stub.push(v_mov(WALK_ID, 0x80 + (8 * program + n) as u32));
+                    stub.push(v_mov(X, ZERO));
+                    // No I, J or hit kind from the walk: the host's own there.
+                    let walk_results = [w.tmax, P + 2, P + 3, K, p.leaf_out, p.instance_out, X, KEEP, WALK_ID, KEEP, KEEP, KEEP];
+                    stub.extend(marker(CHECK, CHECKED, walk_results));
+                    stub.push(s_mov(WALKING, ZERO));
+                    stub.push(s_mov(EXEC_LO, LOOPING));
+                    stub.push(branch(S_BRANCH, at(&stub), w.exit / 4 + 1));
+                } else {
+                    stub.extend(marker(COMMITTED_HIT, P, ray));
+                    stub.extend(marker(COMMITTED, K, ray));
+                    stub.push(v_cmp(V_CMP_NE_U32, ZERO, P));
+                    for (dst, src) in [(w.tmax, P + 1), (p.leaf_out, K + 1), (p.instance_out, K + 2)] {
+                        stub.push(vop2(V_CNDMASK_B32, dst, vgpr(dst), src));
+                    }
+                    stub.push(s_mov(EXEC_LO, ENTRY_EXEC));
+                    stub.push(branch(S_BRANCH, at(&stub), w.exit / 4));
+                }
+            }
         }
         words[w.enter_at / 4] = branch(S_BRANCH, w.enter_at / 4, stub_at);
         words.extend(stub);
@@ -1629,6 +1853,9 @@ mod tests {
             let mut to = vec![w.enter_at];
             if let Hand::Closest(c) = &w.hand {
                 to.push(c.any_hit.0);
+            }
+            if let Hand::Packet(p) = &w.hand {
+                to.push(p.any_hit.0);
             }
             for t in to {
                 words[n] = branch(4, n, t / 4);
@@ -1667,6 +1894,8 @@ mod tests {
                 (Hand::Closest(_), false) | (Hand::Faces(_), false) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED],
                 (Hand::Closest(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, CHECK],
                 (Hand::Faces(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED, CHECK],
+                (Hand::Packet(_), false) => vec![START, PROCEED, CANDIDATE, TAKE, COMMITTED_HIT, COMMITTED],
+                (Hand::Packet(_), true) => vec![START, PROCEED, CANDIDATE, TAKE, CHECK],
             })
             .collect()
     }

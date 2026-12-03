@@ -308,6 +308,10 @@ const SIZE_SLOTS: u32 = 8192;
 const COMPACT_AFTER: u64 = 3;
 /// The system commit headroom under which the copies stop for the run.
 const COMMIT_FLOOR: u64 = 6 << 30;
+/// The counts buffer: the passes' counts, then (64 bytes in) the native
+/// walks' (`SLOT_RT_COUNTS`): 64 walks of 64 bytes from byte 160, the
+/// first mismatches' spill at byte 4352.
+const COUNTS_BYTES: u64 = 8192;
 
 struct Blas {
     buffer: ID3D12Resource,
@@ -422,11 +426,11 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
         .ok()?;
     let headers = host.shared_buffer(u64::from(HEADER_SLOTS * HEADER_SLOT))?;
     let table = host.shared_buffer(u64::from(TABLE_ROWS) * 32 * u64::from(TABLE_VERSIONS) + 256 * u64::from(TABLE_VERSIONS))?;
-    let counts = host.shared_buffer(4096)?;
+    let counts = host.shared_buffer(COUNTS_BYTES)?;
     // SAFETY: fresh mappings of these sizes.
     unsafe {
         std::ptr::write_bytes(headers.1, 0, (HEADER_SLOTS * HEADER_SLOT) as usize);
-        std::ptr::write_bytes(counts.1, 0, 4096);
+        std::ptr::write_bytes(counts.1, 0, COUNTS_BYTES as usize);
     }
     let ring = |size: u64, what: &str| -> Option<Ring> {
         let buffer = committed(device, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
@@ -1354,8 +1358,8 @@ fn say() {
             v[33],
         );
         // Per walk (`rtpatch` numbers them 8 a known program): from dword 40,
-        // sixteen a walk (`intersect.rs` `bvh_verify` says them).
-        let walks: [u32; 512] = {
+        // sixteen a walk, 64 walks (`intersect.rs` `bvh_verify` says them).
+        let walks: [u32; 1024] = {
             let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
                 // SAFETY: inside the mapping; the card adds to it.
@@ -1363,7 +1367,7 @@ fn say() {
                     let p = s.counts.1.cast::<u32>().add(16 + 40);
                     std::array::from_fn(|k| p.add(k).read_volatile())
                 },
-                None => [0; 512],
+                None => [0; 1024],
             }
         };
         let f = f32::from_bits;

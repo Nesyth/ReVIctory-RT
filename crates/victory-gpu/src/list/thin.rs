@@ -26,6 +26,14 @@
 //! right after. Objects named (pipelines, resources) must live until the list
 //! has run; a recording the title resets or releases without submitting it is
 //! not run any further.
+//!
+//! What may not be looked at earlier: the same things before the submission.
+//! Until it submits a list, the title may still write the descriptor records
+//! its draws name (on the console the card reads them when the list runs).
+//! Translated while the title still recorded, a table read some records
+//! before their last write, and about one presented frame in 80 lost a whole
+//! pass (the foliage, the sun's light) for that frame. So a recording's words
+//! go to the threads when it is submitted ([`hold`]).
 
 use super::*;
 use std::collections::VecDeque;
@@ -39,6 +47,25 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 384;
+
+/// When a recording's words go to the translating threads
+/// (`VICTORY_THIN_HOLD`, 2): 0, every [`CHUNK`] words while the title still
+/// records (until 2026-12-04); 1, when the title closes the list; 2, when it
+/// submits it. With 0 and several threads one presented frame in about 80
+/// lost a whole pass (the foliage, the sun's light): 33 blips in 10,153
+/// frames checked (`crate::framecheck`), 1 in 901 with 1, none in 12,087
+/// with 2. One thread, whose translation lags behind the submissions, had
+/// none either.
+fn hold() -> u8 {
+    static HOLD: OnceLock<u8> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let hold = std::env::var("VICTORY_THIN_HOLD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2u8).min(2);
+        if hold != 2 {
+            tracing::info!(hold, "recordings' words go to the translating threads while they are recorded (0) or at the list's close (1), not at its submission (VICTORY_THIN_HOLD)");
+        }
+        hold
+    })
+}
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -102,7 +129,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= CHUNK && hold() == 0 {
             self.hand_over();
         }
     }
@@ -125,7 +152,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= CHUNK && hold() == 0 {
             self.hand_over();
         }
     }
@@ -162,7 +189,9 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        if hold() < 2 || self.submitted {
+            self.hand_over();
+        }
     }
 }
 
@@ -755,6 +784,8 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             }
             front.close();
             front.submitted = true;
+            // (Held to now: `hold`.)
+            front.hand_over();
             let recording = front.recording.clone();
             if let Some(r) = &recording
                 && !r.done()

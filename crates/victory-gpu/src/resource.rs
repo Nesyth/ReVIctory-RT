@@ -2038,12 +2038,16 @@ pub(crate) fn title_texture_bytes(this: This) -> u64 {
 /// Whether the host supports `D3D12_FEATURE_D3D12_OPTIONS12::RelaxedFormatCastingSupported`
 /// and `ID3D12Device10::CreateCommittedResource3`, allowing R32_UINT UAV textures
 /// to be sampled directly as R9G9B9E5_SHAREDEXP without a staging copy.
+///
+/// Off unless `VICTORY_DIRECT_ALIAS=1` (this fork, 2026-12-04): on the RX 7900 XTX the
+/// driver says it supports the cast, and with it the city was black but for the lights'
+/// flares (parking spot, merged build 44156ee); with it off the picture is right.
 #[cfg(windows)]
 fn relaxed_format_casting() -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var_os("VICTORY_DIRECT_ALIAS").is_some_and(|v| v == "0") {
+        if std::env::var_os("VICTORY_DIRECT_ALIAS").is_none_or(|v| v != "1") {
             return false;
         }
         let Some(host) = crate::host::host() else {

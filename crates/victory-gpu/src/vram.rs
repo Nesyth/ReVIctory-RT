@@ -314,7 +314,8 @@ pub(crate) static EVACUATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 ///
 /// Over the line ([`target_percent`] of the budget, `kept` counted as used):
 /// what is over less what is pending goes, of what has been unused for a
-/// second from 95 % of the budget and for 2.5 s below. Under it the rule of
+/// second from 95 % of the budget and for 2.5 s below; below 95 % less the
+/// `usable` room too ([`drain_counts_room`]). Under it the rule of
 /// before (`host::vram_keep`) with only the usable room counted free: holes
 /// in sparse blocks are memory the system counts, not room.
 pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64, percent: u64) -> Plan {
@@ -324,11 +325,33 @@ pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64,
     let line = budget / 100 * percent;
     let wanted = used.saturating_add(kept);
     if wanted > line {
-        let idle_ms = if u128::from(used) * 100 >= u128::from(budget) * 95 { 1_000 } else { 2_500 };
-        return Plan { idle_ms, most: (wanted - line).saturating_sub(pending), drain: true, empties_only: false };
+        let hard = u128::from(used) * 100 >= u128::from(budget) * 95;
+        let idle_ms = if hard { 1_000 } else { 2_500 };
+        let room = if hard || !drain_counts_room() { 0 } else { usable };
+        let most = (wanted - line).saturating_sub(pending).saturating_sub(room);
+        return Plan { idle_ms, most, drain: true, empties_only: false };
     }
     let (idle_ms, most) = crate::host::vram_keep(budget, used.saturating_sub(usable).saturating_add(kept));
     Plan { idle_ms, most, drain: false, empties_only: false }
+}
+
+/// Whether a drain under 95 % of the budget counts the room of the texture
+/// blocks that new textures take without a new block as given back
+/// (`VICTORY_DRAIN_ROOM`, on; `0`: as before, A/B-able).
+///
+/// A texture let go leaves a hole in its block, and the system counts the
+/// block as before until it is empty: the next pass, before the next
+/// submission, saw the same use over the line and let as much go again.
+/// In play-20261204-124527 (merged build, a city route, budget 19,967 MB
+/// with other programs at 4.5 GB) one look 217 MB over the line let go
+/// 35,036 textures (1,388 MB) in five seconds and left 1,681 MB of holes,
+/// and another 42,662 (2,195 MB): the city's textures went grey and came
+/// back, and those windows ran at 7.8 and 9.3 fps. With the room counted,
+/// what is let go fills the holes new textures take first, and a pass
+/// stops once they hold what was over.
+pub(crate) fn drain_counts_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DRAIN_ROOM").is_none_or(|v| v != "0"))
 }
 
 /// Whether the sweep goes by what the title itself has let go
@@ -881,6 +904,8 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         mb(buffers + bvh),
         mb(rest + measured),
     );
+    #[cfg(windows)]
+    crate::bigalloc::sites::report();
     if !victory_core::logging::stats_enabled() {
         return;
     }
@@ -1113,6 +1138,11 @@ mod tests {
         assert_eq!(plan(budget, 10_300 * MB, 0, 0, 4_096 * MB, 90).most, 0);
         // Over the line but under 95 %: 2.5 s unused.
         assert_eq!(plan(budget, 10_500 * MB, 0, 0, 0, 90).idle_ms, 2_500);
+        // Under 95 %, the blocks' usable room counts as given back: holes
+        // left by textures let go end a drain the system's count would not.
+        let r = plan(budget, 10_500 * MB, 100 * MB, 0, 0, 90);
+        assert_eq!(r.most, 10_500 * MB - line - 100 * MB);
+        assert_eq!(plan(budget, 10_500 * MB, 2_000 * MB, 0, 0, 90).most, 0);
         assert_eq!(plan(budget, 9_500 * MB, 0, 500 * MB, 0, 85).idle_ms, 2_500);
     }
 

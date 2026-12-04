@@ -150,6 +150,15 @@ fn keep(at: *mut u8, size: usize) -> bool {
 
 /// Asks the system for a block of `size` bytes, or takes a kept one.
 fn make(size: usize, zeroed: bool) -> *mut u8 {
+    let at = make_block(size, zeroed);
+    #[cfg(windows)]
+    if !at.is_null() && sites::on() {
+        sites::made(at as usize, size);
+    }
+    at
+}
+
+fn make_block(size: usize, zeroed: bool) -> *mut u8 {
     use std::sync::atomic::Ordering::Relaxed;
     if !keeping() {
         return system_alloc(size);
@@ -170,6 +179,10 @@ fn make(size: usize, zeroed: bool) -> *mut u8 {
 /// Lets go of a block [`make`] made for `size` bytes.
 fn let_go(at: *mut u8, size: usize) {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(windows)]
+    if sites::on() {
+        sites::gone(at as usize);
+    }
     if keeping() && keep(at, class(size)) {
         KEPT_COUNTS[2].fetch_add(1, Relaxed);
         return;
@@ -269,6 +282,244 @@ pub(crate) unsafe fn realloc(at: *mut u8, layout: Layout, size: usize) -> *mut u
         }
     }
     moved
+}
+
+/// Where the big blocks alive now were asked for (`VICTORY_BIG_SITES=1`;
+/// off: one load a big block): each block's stack is noted at its making
+/// and its bytes counted to that stack until it is let go; [`report`] says
+/// the stacks that hold the most. Fixed tables, nothing allocated.
+#[cfg(windows)]
+pub(crate) mod sites {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+    const FRAMES: usize = 12;
+    const SITES: usize = 1024;
+    const BLOCKS: usize = 1 << 16;
+    /// A block place given back (probes go on past it).
+    const GONE: usize = 1;
+
+    static ON: AtomicU8 = AtomicU8::new(0);
+    static KEYS: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
+    static STACKS: [[AtomicUsize; FRAMES]; SITES] = [const { [const { AtomicUsize::new(0) }; FRAMES] }; SITES];
+    /// Bytes and blocks alive by stack.
+    static LIVE: [[AtomicUsize; 2]; SITES] = [const { [const { AtomicUsize::new(0) }; 2] }; SITES];
+    static AT: [AtomicUsize; BLOCKS] = [const { AtomicUsize::new(0) }; BLOCKS];
+    /// The block's stack (its place in [`KEYS`]) and size.
+    static OF: [[AtomicUsize; 2]; BLOCKS] = [const { [const { AtomicUsize::new(0) }; 2] }; BLOCKS];
+    /// Blocks and bytes not noted (a table full).
+    static MISSED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+    pub(crate) fn on() -> bool {
+        let state = ON.load(Relaxed);
+        if state != 0 {
+            return state == 2;
+        }
+        use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+        let mut value = [0u16; 8];
+        let wide: [u16; 18] = {
+            let mut w = [0u16; 18];
+            for (to, from) in w.iter_mut().zip("VICTORY_BIG_SITES".encode_utf16()) {
+                *to = from;
+            }
+            w
+        };
+        // SAFETY: a terminated name and a buffer of the size given.
+        let n = unsafe { GetEnvironmentVariableW(wide.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
+        let state = if n == 1 && value[0] == u16::from(b'1') { 2 } else { 1 };
+        ON.store(state, Relaxed);
+        state == 2
+    }
+
+    fn slot(at: usize) -> usize {
+        (at >> 16).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - 16)
+    }
+
+    /// Notes a block made at `at` of `size` bytes.
+    pub(super) fn made(at: usize, size: usize) {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [0usize; FRAMES];
+        // SAFETY: room for `FRAMES` return addresses.
+        let n = unsafe { RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr().cast(), std::ptr::null_mut()) };
+        let mut key = 0xcbf2_9ce4_8422_2325usize;
+        for &f in &frames[..n as usize] {
+            key = (key ^ f).wrapping_mul(0x0100_0000_01b3);
+        }
+        let key = key | 2;
+        let mut site = key % SITES;
+        let mut found = None;
+        for _ in 0..SITES {
+            let k = KEYS[site].load(Relaxed);
+            if k == key {
+                found = Some(site);
+                break;
+            }
+            if k == 0 && KEYS[site].compare_exchange(0, key, Relaxed, Relaxed).is_ok() {
+                for (to, &f) in STACKS[site].iter().zip(&frames) {
+                    to.store(f, Relaxed);
+                }
+                found = Some(site);
+                break;
+            }
+            if KEYS[site].load(Relaxed) == key {
+                found = Some(site);
+                break;
+            }
+            site = (site + 1) % SITES;
+        }
+        let Some(site) = found else {
+            MISSED[0].fetch_add(1, Relaxed);
+            MISSED[1].fetch_add(size, Relaxed);
+            return;
+        };
+        let mut place = slot(at);
+        for _ in 0..BLOCKS {
+            let a = AT[place].load(Relaxed);
+            if (a == 0 || a == GONE) && AT[place].compare_exchange(a, at, Relaxed, Relaxed).is_ok() {
+                OF[place][0].store(site, Relaxed);
+                OF[place][1].store(size, Relaxed);
+                LIVE[site][0].fetch_add(size, Relaxed);
+                LIVE[site][1].fetch_add(1, Relaxed);
+                return;
+            }
+            place = (place + 1) % BLOCKS;
+        }
+        MISSED[0].fetch_add(1, Relaxed);
+        MISSED[1].fetch_add(size, Relaxed);
+    }
+
+    /// Notes the block at `at` let go.
+    pub(super) fn gone(at: usize) {
+        let mut place = slot(at);
+        for _ in 0..BLOCKS {
+            let a = AT[place].load(Relaxed);
+            if a == 0 {
+                return;
+            }
+            if a == at {
+                let site = OF[place][0].load(Relaxed);
+                let size = OF[place][1].load(Relaxed);
+                LIVE[site][0].fetch_sub(size, Relaxed);
+                LIVE[site][1].fetch_sub(1, Relaxed);
+                AT[place].store(GONE, Relaxed);
+                return;
+            }
+            place = (place + 1) % BLOCKS;
+        }
+    }
+
+    /// The module of `address` and the offset in it.
+    fn module(address: usize) -> (String, usize, bool) {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+            GetModuleHandleExW, GetModuleHandleW,
+        };
+        let mut module = std::ptr::null_mut();
+        let mut path = [0u16; 260];
+        // SAFETY: an address, no name; plain queries.
+        unsafe {
+            let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+            if GetModuleHandleExW(flags, address as *const u16, &mut module) == 0 {
+                return ("?".into(), address, false);
+            }
+            let len = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
+            let path = String::from_utf16_lossy(&path[..len]);
+            let file = path.rsplit('\\').next().unwrap_or("?").to_string();
+            (file, address - module as usize, module == GetModuleHandleW(std::ptr::null()))
+        }
+    }
+
+    type FromAddress = unsafe extern "system" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u8) -> i32;
+
+    /// The system's symbol library, loaded at the first report.
+    fn symbols() -> Option<(FromAddress, usize)> {
+        static SYMBOLS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        let (f, process) = (*SYMBOLS.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            type Initialize = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> i32;
+            type Options = unsafe extern "system" fn(u32) -> u32;
+            // SAFETY: the system's own library and functions, by their names
+            // and signatures.
+            unsafe {
+                let module = LoadLibraryExA(c"dbghelp.dll".as_ptr().cast(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if module.is_null() {
+                    return None;
+                }
+                let options: Options = std::mem::transmute(GetProcAddress(module, c"SymSetOptions".as_ptr().cast())?);
+                let initialize: Initialize = std::mem::transmute(GetProcAddress(module, c"SymInitializeW".as_ptr().cast())?);
+                let from = GetProcAddress(module, c"SymFromAddr".as_ptr().cast())?;
+                let process = GetCurrentProcess();
+                options(0x2 | 0x4 | 0x200);
+                let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_path_buf())).unwrap_or_default();
+                let beside: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(beside.as_os_str()).chain([0]).collect();
+                initialize(process, beside.as_ptr(), 1);
+                Some((from as usize, process as usize))
+            }
+        }))?;
+        // SAFETY: the address of `SymFromAddr`, which has this signature.
+        Some((unsafe { std::mem::transmute::<usize, FromAddress>(f) }, process))
+    }
+
+    fn name(address: usize) -> String {
+        let (file, at, ours) = module(address);
+        if ours && let Some((from, process)) = symbols() {
+            const NAME: usize = 84;
+            const ROOM: usize = 512;
+            let mut info = [0u64; (NAME + ROOM) / 8 + 1];
+            let p = info.as_mut_ptr().cast::<u8>();
+            let mut off = 0u64;
+            // SAFETY: a buffer of the structure's size and the name's, its
+            // size fields set as asked.
+            unsafe {
+                p.cast::<u32>().write(88);
+                p.add(80).cast::<u32>().write(ROOM as u32);
+                if from(process as *mut _, address as u64 - 1, &mut off, p) != 0 {
+                    let name = std::ffi::CStr::from_ptr(p.add(NAME).cast()).to_string_lossy().into_owned();
+                    return name.replace("victory_gpu::", "").replace("victory_hle::", "hle::");
+                }
+            }
+        }
+        format!("{}+{at:#x}", file.strip_suffix(".dll").unwrap_or(&file))
+    }
+
+    /// Says the stacks that hold the most bytes in big blocks now.
+    pub(crate) fn report() {
+        if !on() {
+            return;
+        }
+        let mut all: Vec<(usize, usize, usize)> = (0..SITES)
+            .filter(|&s| KEYS[s].load(Relaxed) != 0)
+            .map(|s| (LIVE[s][0].load(Relaxed), LIVE[s][1].load(Relaxed), s))
+            .collect();
+        let total: usize = all.iter().map(|a| a.0).sum();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        tracing::info!(
+            "big blocks alive by where they were asked for (VICTORY_BIG_SITES): {} MB in all of {} stacks; {} blocks {} MB not noted",
+            total >> 20,
+            all.len(),
+            MISSED[0].load(Relaxed),
+            MISSED[1].load(Relaxed) >> 20
+        );
+        for &(bytes, blocks, s) in all.iter().take(12).filter(|a| a.0 >= 32 << 20) {
+            let mut parts = Vec::new();
+            for f in &STACKS[s] {
+                let f = f.load(Relaxed);
+                if f == 0 {
+                    break;
+                }
+                let n = name(f);
+                let plain = n.trim_start_matches('<').trim_start_matches("impl$").trim_start_matches(|c: char| c.is_ascii_digit());
+                let skipped = ["std::", "core::", "alloc::", "mimalloc", "bigalloc", "copystat"].iter().any(|p| plain.starts_with(p) || n.contains(p));
+                if !skipped {
+                    parts.push(n);
+                }
+                if parts.len() == 5 {
+                    break;
+                }
+            }
+            tracing::info!("  {} MB in {blocks} blocks: {}", bytes >> 20, parts.join(" < "));
+        }
+    }
 }
 
 #[cfg(windows)]

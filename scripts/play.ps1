@@ -252,7 +252,10 @@ if ($RayTracing) {
 }
 if ($PcQuality) {
     $settings.VICTORY_TITLE_QUALITY = 'directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1'
-    $settings.VICTORY_SMALL_CULL = '1.35'; $settings.VICTORY_LOD_SCALE = '0.85'
+    # Not VICTORY_LOD_SCALE=0.85 (2026-12-04): with it the title drops props near the camera for good, the
+    # metal partitions of the hotel lobby among them (lobby turns: gone with it, back without it, every other
+    # switch of the preset kept).
+    $settings.VICTORY_SMALL_CULL = '1.35'
 }
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use victory_hle::replay::play::{self, Options};
+use victory_replay::play::{self, Options};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Timing {

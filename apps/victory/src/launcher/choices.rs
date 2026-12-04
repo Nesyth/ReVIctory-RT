@@ -9,15 +9,8 @@ pub(super) type Set = &'static [(&'static str, &'static str)];
 
 const BASE: Set = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
-    ("VICTORY_CARD_STEPS", "2"),
-    ("VICTORY_INDIRECT_BATCH", "2"),
-    ("VICTORY_MAP_THREADS", "1"),
-    ("VICTORY_TITLE_PRIORITIES", "0"),
-    ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_TABLE_TEMPLATES", "0"),
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
@@ -45,7 +38,7 @@ const FAST: Set = &[
     ("VICTORY_PORT_JOURNAL", "1"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_CONSTANTS", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "1024"),
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
@@ -53,7 +46,7 @@ const FAST: Set = &[
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
-    ("VICTORY_PIPELINE_WAIT_MS", "50"),
+    ("VICTORY_PIPELINE_WAIT_MS", "5"),
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_DSTORAGE_PRIORITY", "below"),
     ("VICTORY_PICKED_WRITES", "2"),
@@ -83,7 +76,6 @@ const GPU_OPT: Set = &[
     ("VICTORY_JOIN_BORROW", "1"),
     ("VICTORY_POOL_BLOCK_MB", "16"),
     ("VICTORY_RIPE_BLOCKS", "4"),
-    ("VICTORY_CARD_AWAKE", "0"),
     ("VICTORY_RECOMP", "2"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
@@ -127,7 +119,6 @@ const PC_QUALITY: Set = &[
         "directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1",
     ),
     ("VICTORY_SMALL_CULL", "1.35"),
-    ("VICTORY_LOD_SCALE", "0.85"),
 ];
 const FAST_SOFT: Set =
     &[("VICTORY_INDIRECT_BATCH_WIDE", "1"), ("VICTORY_CLAMP_SCAN", "1"), ("VICTORY_JOIN_SEND", "1")];
@@ -535,9 +526,6 @@ impl Choices {
         if fsr_fg_on {
             put(FRAMEGEN);
         }
-        if self.gpu_opt {
-            out.remove("VICTORY_CARD_BUFFERS_MIN_MB");
-        }
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
         if self.fast {
             let (thin, wide) = thread_counts(self.threads);
@@ -730,8 +718,9 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_VERSION"], "4");
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
-        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
-        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
+        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_KB"], "1024");
+        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
+        // (ray tracing, always on in this fork, sets `VICTORY_LEGACY_MUL=data`)
         assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
         assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
         assert!(!s.contains_key("VICTORY_JOIN_CLAMP_BARRIERS"));
@@ -750,12 +739,16 @@ mod tests {
         assert_eq!(opt["VICTORY_NATIVE_FP16"], "1");
         assert_eq!(opt["VICTORY_MESH_SPLIT"], "0");
         assert!(!opt.contains_key("VICTORY_INDIRECT_CLAMP"));
-        assert_eq!(opt["VICTORY_CARD_AWAKE"], "0");
+        assert!(!opt.contains_key("VICTORY_CARD_AWAKE"));
         assert_eq!(opt["VICTORY_RECOMP"], "2");
-        assert_eq!(opt["VICTORY_RT_PRESET"], "nort");
+        // (ray tracing is on by default in this fork: no `nort` preset)
+        assert!(!opt.contains_key("VICTORY_RT_PRESET"));
+        let opt_nort = Choices { ray_tracing: false, ..Choices::default() }.settings(false);
+        assert_eq!(opt_nort["VICTORY_RT_PRESET"], "nort");
         assert_eq!(opt["VICTORY_INPLACE"], "1");
         assert_eq!(opt["VICTORY_SMALL_CULL"], "1.35");
-        assert_eq!(opt["VICTORY_LOD_SCALE"], "0.85");
+        // (no LOD scale: as `play.ps1 -PcQuality`, 2026-12-04)
+        assert!(!opt.contains_key("VICTORY_LOD_SCALE"));
         assert!(opt["VICTORY_TITLE_QUALITY"].contains("volumetricsRaymarchQuality=0"));
         assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
         let stock_q = Choices { pc_quality: false, ..Choices::default() }.settings(false);

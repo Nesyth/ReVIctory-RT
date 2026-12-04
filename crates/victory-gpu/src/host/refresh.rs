@@ -1048,15 +1048,38 @@ impl Batch {
                         crate::soft::guard_views_ranges(&sr);
                     }
                 }
-                refresh_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                // Leading multi-megabyte refreshes (the big heaps, sorted
+                // longest_first) would otherwise run on a single thread inside
+                // `refresh_each` (`IN_WIDE=true` blocks `Shadow::take_all`
+                // fan-out), straggling for 3-4 ms while the other threads sit
+                // idle. Run up to 2 huge ones first with `IN_WIDE=false` so
+                // `take_all` spreads their 128 KiB runs across all threads.
+                const BIG_FANOUT: usize = 4 << 20;
+                let total = refreshes.len();
+                let big = refreshes
+                    .iter()
+                    .take(2)
+                    .take_while(|(_, from, to)| to.saturating_sub(*from) >= BIG_FANOUT)
+                    .count();
+                for (shadow, from, to) in refreshes.drain(..big) {
+                    if (total > FEW || beside) && shadow.nothing_new(from, to - from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                        continue;
                     }
-                    Self::update(shadow, *from, *to);
-                });
+                    Self::update(&shadow, from, to);
+                }
+                if !refreshes.is_empty() {
+                    refresh_each(refreshes.len(), move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if (total > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                            #[cfg(feature = "diagnostics")]
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

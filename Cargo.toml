@@ -19,6 +19,7 @@ victory-loader = { path = "crates/victory-loader" }
 victory-recomp = { path = "crates/victory-recomp" }
 victory-hle = { path = "crates/victory-hle" }
 victory-gpu = { path = "crates/victory-gpu" }
+victory-replay = { path = "crates/victory-replay" }
 victory-dxil = { path = "crates/victory-dxil" }
 victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }

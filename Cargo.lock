@@ -857,6 +857,7 @@ dependencies = [
  "victory-loader",
  "victory-pe",
  "victory-recomp",
+ "victory-replay",
  "victory-shader",
  "walkdir",
  "windows-sys",
@@ -969,6 +970,19 @@ version = "0.1.0"
 dependencies = [
  "tracing",
  "victory-loader",
+ "windows-sys",
+]
+
+[[package]]
+name = "victory-replay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "victory-gpu",
+ "windows",
  "windows-sys",
 ]
 

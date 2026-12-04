@@ -9,9 +9,9 @@ use windows::core::{Interface, Result};
 use super::wire;
 
 /// Lists of our own on a queue, with a fence.
-pub(super) struct Worker {
-    pub(super) device: ID3D12Device,
-    pub(super) queue: ID3D12CommandQueue,
+pub struct Worker {
+    pub device: ID3D12Device,
+    pub queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     event: HANDLE,
     value: u64,
@@ -24,7 +24,7 @@ pub(super) struct Worker {
 unsafe impl Send for Worker {}
 
 impl Worker {
-    pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
+    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
         // SAFETY: plain object creation.
         unsafe {
             Ok(Worker {
@@ -39,7 +39,7 @@ impl Worker {
     }
 
     /// Records a list and sends it; the value [`Worker::wait`] takes.
-    pub(super) fn send(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
+    pub fn send(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
         // SAFETY: lists and allocators of ours whose last run has finished.
         unsafe {
             let done = self.fence.GetCompletedValue();
@@ -74,14 +74,14 @@ impl Worker {
     }
 
     /// Everything sent to the queue so far has run.
-    pub(super) fn idle(&mut self) -> Result<()> {
+    pub fn idle(&mut self) -> Result<()> {
         self.value += 1;
         // SAFETY: our queue and fence.
         unsafe { self.queue.Signal(&self.fence, self.value)? };
         self.wait(self.value)
     }
 
-    pub(super) fn wait(&self, value: u64) -> Result<()> {
+    pub fn wait(&self, value: u64) -> Result<()> {
         // SAFETY: our fence and event.
         unsafe {
             if self.fence.GetCompletedValue() < value {
@@ -93,13 +93,13 @@ impl Worker {
     }
 
     /// Sends and waits.
-    pub(super) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+    pub fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
         let value = self.send(record)?;
         self.wait(value)
     }
 }
 
-pub(super) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -117,7 +117,7 @@ pub(super) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOU
 }
 
 /// A buffer of ours; heap types that are mapped come with their mapping.
-pub(super) fn buffer(
+pub fn buffer(
     device: &ID3D12Device,
     kind: D3D12_HEAP_TYPE,
     size: u64,
@@ -153,7 +153,7 @@ pub(super) fn buffer(
 }
 
 /// Planes of a format (depth and stencil, or a video format's).
-pub(super) fn planes(format: i32) -> u32 {
+pub fn planes(format: i32) -> u32 {
     match format {
         19..=22 | 44..=47 | 103..=106 => 2,
         _ => 1,
@@ -161,7 +161,7 @@ pub(super) fn planes(format: i32) -> u32 {
 }
 
 /// Subresources of a texture (1 for a buffer).
-pub(super) fn subresources(d: &wire::Desc) -> u32 {
+pub fn subresources(d: &wire::Desc) -> u32 {
     if d.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
         return 1;
     }
@@ -175,7 +175,7 @@ pub(super) fn subresources(d: &wire::Desc) -> u32 {
 
 /// The layout of `count` subresources from `first` in a buffer, and its
 /// size.
-pub(super) fn footprints(
+pub fn footprints(
     device: &ID3D12Device,
     desc: &D3D12_RESOURCE_DESC,
     first: u32,
@@ -200,7 +200,7 @@ pub(super) fn footprints(
 }
 
 /// A location naming a subresource; no reference is taken.
-pub(super) fn sub_location(res: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+pub fn sub_location(res: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(res) },
@@ -212,7 +212,7 @@ pub(super) fn sub_location(res: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY
 }
 
 /// A location naming bytes of a buffer; no reference is taken.
-pub(super) fn placed_location(
+pub fn placed_location(
     res: &ID3D12Resource,
     f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> D3D12_TEXTURE_COPY_LOCATION {
@@ -225,7 +225,7 @@ pub(super) fn placed_location(
 }
 
 /// A transition; no reference is taken.
-pub(super) fn transition(
+pub fn transition(
     res: &ID3D12Resource,
     sub: u32,
     before: u32,
@@ -248,7 +248,7 @@ pub(super) fn transition(
 
 /// The barriers that move a texture from `from` (one state, or one for each
 /// subresource) to `to`.
-pub(super) fn moves(
+pub fn moves(
     res: &ID3D12Resource,
     from: &[u32],
     to: &[u32],
@@ -269,7 +269,7 @@ pub(super) fn moves(
     }
 }
 
-pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
+pub fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(d.dimension),
         Alignment: d.alignment,
@@ -287,7 +287,7 @@ pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
     }
 }
 
-pub(super) fn from_desc(d: &D3D12_RESOURCE_DESC) -> wire::Desc {
+pub fn from_desc(d: &D3D12_RESOURCE_DESC) -> wire::Desc {
     wire::Desc {
         dimension: d.Dimension.0,
         alignment: d.Alignment,
@@ -302,7 +302,7 @@ pub(super) fn from_desc(d: &D3D12_RESOURCE_DESC) -> wire::Desc {
     }
 }
 
-pub(super) fn to_props(p: &wire::HeapProps) -> D3D12_HEAP_PROPERTIES {
+pub fn to_props(p: &wire::HeapProps) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE(p.kind),
         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY(p.cpu),
@@ -311,7 +311,7 @@ pub(super) fn to_props(p: &wire::HeapProps) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-pub(super) fn from_props(p: &D3D12_HEAP_PROPERTIES) -> wire::HeapProps {
+pub fn from_props(p: &D3D12_HEAP_PROPERTIES) -> wire::HeapProps {
     wire::HeapProps {
         kind: p.Type.0,
         cpu: p.CPUPageProperty.0,
@@ -321,7 +321,7 @@ pub(super) fn from_props(p: &D3D12_HEAP_PROPERTIES) -> wire::HeapProps {
 
 /// How the CPU sees memory of a heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Seen {
+pub enum Seen {
     /// Not at all: the card's own.
     No,
     /// Cached, read and written.
@@ -332,7 +332,7 @@ pub(super) enum Seen {
     ReadBack,
 }
 
-pub(super) fn seen(p: &wire::HeapProps) -> Seen {
+pub fn seen(p: &wire::HeapProps) -> Seen {
     match D3D12_HEAP_TYPE(p.kind) {
         D3D12_HEAP_TYPE_DEFAULT => Seen::No,
         D3D12_HEAP_TYPE_UPLOAD => Seen::Combined,
@@ -350,7 +350,7 @@ pub(super) fn seen(p: &wire::HeapProps) -> Seen {
 /// 8-bit RGB of a presented texture's rows (and the greatest channel value
 /// of the format, for the signal-to-noise ratio). `None` for formats not
 /// shown.
-pub(super) fn rgb(
+pub fn rgb(
     width: u32,
     height: u32,
     pitch: u32,
@@ -399,7 +399,7 @@ pub(super) fn rgb(
 
 /// Peak signal-to-noise ratio of two pictures of 8-bit channels, in dB
 /// (infinite if equal).
-pub(super) fn psnr(a: &[u8], b: &[u8]) -> f64 {
+pub fn psnr(a: &[u8], b: &[u8]) -> f64 {
     let sum: u64 = a
         .iter()
         .zip(b)
@@ -413,7 +413,7 @@ pub(super) fn psnr(a: &[u8], b: &[u8]) -> f64 {
 }
 
 /// The adapter a device is on: name, vendor and device number.
-pub(super) fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
+pub fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
     use windows::Win32::Graphics::Dxgi::*;
     // SAFETY: plain queries.
     let desc = unsafe {
@@ -439,7 +439,7 @@ pub(super) fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
 /// and each list that did not finish: how far it got and the operations
 /// around the first it had not finished. Without such data (it is on only
 /// when asked for before the device was made), what is missing.
-pub(super) fn removal_data(device: &ID3D12Device) -> String {
+pub fn removal_data(device: &ID3D12Device) -> String {
     use std::fmt::Write as _;
     let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
         return String::new();

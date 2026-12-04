@@ -442,7 +442,7 @@ impl Player {
                     }
                 }
             }
-            std::fs::write(file(".png".into()), crate::capture::png(w * slices, h, &rgb))?;
+            std::fs::write(file(".png".into()), victory_gpu::replay::support::png(w * slices, h, &rgb))?;
         }
         Ok(())
     }

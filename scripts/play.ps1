@@ -209,14 +209,8 @@ if (-not $Nvidia -and -not $NoNvidia) {
 if ($NoNvidia) { $Nvidia = $false }
 if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm, -Shaders)."; exit 1 }
 $settings = @{
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'
-    VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY_COPY = '1'
     VICTORY_AMBIENT = '0.8'
-    # A workaround, not a fix: trees and props vanish for a frame in some sessions, and a run without table
-    # templates (tables made slot by slot, as before them) showed none of it. Not shown to be the cause: runs
-    # with them showed none either. Costs the translating threads time. -More @{VICTORY_TABLE_TEMPLATES='1'}: on.
-    VICTORY_TABLE_TEMPLATES = '0'
     # The title's own 30 fps cap, for steady pacing while the frame takes more than 33 ms at times.
     # -More @{VICTORY_FRAME_INTERVAL_MS='0'} uncaps it, '16.667' for 60 (also live in the menu).
     VICTORY_FRAME_INTERVAL_MS = '33.333'
@@ -288,11 +282,11 @@ if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
-    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '6'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
-    $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
+    $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
@@ -323,7 +317,6 @@ if ($SoftPages) {
 }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($GpuOpt) {
-    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
     $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
     $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
@@ -332,7 +325,7 @@ if ($GpuOpt) {
     $settings.VICTORY_NATIVE_FP16 = '1'; $settings.VICTORY_MESH_SPLIT = '0'
     $settings.VICTORY_JOIN_BORROW = '1'
     $settings.VICTORY_POOL_BLOCK_MB = '16'; $settings.VICTORY_RIPE_BLOCKS = '4'
-    $settings.VICTORY_CARD_AWAKE = '0'; $settings.VICTORY_RECOMP = '2'
+    $settings.VICTORY_RECOMP = '2'
     if (-not $RayTracing) { $settings.VICTORY_RT_PRESET = 'nort' }
 }
 if ($Nvidia) {

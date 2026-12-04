@@ -99,7 +99,7 @@ pub struct Options {
     /// Barrier calls of the clamps joined to the call right before them
     /// (`VICTORY_JOIN_CLAMP_BARRIERS`).
     pub merge_clamp_barriers: bool,
-    /// The reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_STANDIN`)
+    /// The reflections' stand-in (`victory_gpu::replay::support`, `VICTORY_REFLECT_STANDIN`)
     /// after each `CS_TemporalResolve2_Opaque` of the frame: the estimate's
     /// share, the most, the least and whether views with sky keep the title's
     /// (1; 0: not, to see what it does indoors), and whether that counts only
@@ -109,9 +109,9 @@ pub struct Options {
     pub reflect: Option<[f32; 5]>,
     /// The stand-in for the indirect light the capture has reads the depth
     /// from this place of the title's table instead (dwords into the table of
-    /// root parameter 0: `crate::ambient::DEPTH` before and after a fix).
+    /// root parameter 0: `victory_gpu::replay::support::DEPTH` before and after a fix).
     pub ambient_depth: Option<u32>,
-    /// This build's stand-in for the diffuse light (`crate::ambient`) in
+    /// This build's stand-in for the diffuse light (`victory_gpu::replay::support`) in
     /// place of the one the capture has, changed as [`edit::AmbientEdit`]
     /// says (a small share stands for a view whose estimate fell, as when
     /// looking down at the road; 0: the title's own light; a bright region
@@ -129,7 +129,7 @@ pub struct Options {
     /// Milliseconds the sender waits after each submission, as a title does
     /// that prepares the next one meanwhile: the card stands idle.
     pub pace: f64,
-    /// The card kept awake meanwhile (`crate::host::awake`).
+    /// The card kept awake meanwhile (`victory_gpu::replay::support::awake`).
     pub awake: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
@@ -482,7 +482,7 @@ fn buffer_bytes(s: &Slot) -> Option<(u32, u64, u64)> {
     let element = if stride > 0 {
         u64::from(stride)
     } else {
-        crate::resource::element(format).map(|(bytes, _)| bytes)?
+        victory_gpu::replay::support::element(format).map(|(bytes, _)| bytes)?
     };
     Some((s.res, first.checked_mul(element)?, u64::from(count) * element))
 }
@@ -706,7 +706,7 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         let mut b = player.prepare(options)?;
         // (Without, the card's clocks fall between runs: capture-2 took
         // 49 ms a frame instead of 34, with loops from 43 to 56.)
-        let _awake = if options.awake { crate::host::awake::start(&player.device, || true) } else { None };
+        let _awake = if options.awake { victory_gpu::replay::support::awake::start(&player.device, || true) } else { None };
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
         for _ in 1..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
@@ -1536,7 +1536,7 @@ impl Player {
             return false;
         };
         let by = (from - start) as u32;
-        crate::descriptor::host::move_raw(at, o.va + start, bytes, by)
+        victory_gpu::replay::support::move_raw(at, o.va + start, bytes, by)
     }
 
     fn make_descriptors(&mut self) -> Result<()> {
@@ -2564,9 +2564,9 @@ impl Player {
                 .pipelines
                 .iter()
                 .filter_map(|p| {
-                    let kind = self.program_names(p).iter().find_map(|n| match crate::ambient::role(n.as_bytes()) {
-                        Some(crate::ambient::Role::Reflect(kind))
-                            if kind.target == crate::ambient::ReflectTarget::Opaque =>
+                    let kind = self.program_names(p).iter().find_map(|n| match victory_gpu::replay::support::role(n.as_bytes()) {
+                        Some(victory_gpu::replay::support::Role::Reflect(kind))
+                            if kind.target == victory_gpu::replay::support::ReflectTarget::Opaque =>
                         {
                             Some(kind)
                         }
@@ -2575,7 +2575,7 @@ impl Player {
                     Some((p.id, kind.slots[0]))
                 })
                 .collect();
-            let words = crate::ambient::reflect_words_gated(
+            let words = victory_gpu::replay::support::reflect_words_gated(
                 level,
                 most,
                 least,
@@ -2682,7 +2682,7 @@ impl Player {
                     replaced += n;
                 }
                 if let Some((ambient, resolves, words)) = &reflect {
-                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::SKY_PROBE);
+                    let at = (victory_gpu::replay::support::REFLECT_DEPTH, victory_gpu::replay::support::SKY_PROBE);
                     (cmds, n) = edit::reflect(cmds, resolves, ambient, words, at);
                     reflected += n;
                 }
@@ -2711,8 +2711,8 @@ impl Player {
             report.notes.push(format!("--merge-clamp-barriers joined {clamp_merged} barrier calls of clamps to the call before"));
         }
         if o.clamp_scan {
-            let shape = crate::indirect::batch::Shape { scan: true, ..crate::indirect::batch::Shape::OLD };
-            match crate::indirect::batch_shaped_for(&self.device, shape) {
+            let shape = victory_gpu::replay::support::batch::Shape { scan: true, ..victory_gpu::replay::support::batch::Shape::OLD };
+            match victory_gpu::replay::support::batch_shaped_for(&self.device, shape) {
                 Ok((root, pso)) => {
                     self.roots.insert(edit::SCAN_CLAMP, root);
                     self.pipelines.insert(edit::SCAN_CLAMP, pso);
@@ -2772,7 +2772,7 @@ impl Player {
     /// What lists edited by [`edit::reflect`] name: the passes and the sky
     /// shares' buffer.
     fn make_reflect(&mut self) -> Result<()> {
-        let (root, sky, mirror) = crate::ambient::reflect_pipelines(&self.device)?;
+        let (root, sky, mirror) = victory_gpu::replay::support::reflect_pipelines(&self.device)?;
         self.roots.insert(edit::REFLECT_ROOT, root);
         self.pipelines.insert(edit::REFLECT_SKY, sky);
         self.pipelines.insert(edit::REFLECT_MIRROR, mirror);
@@ -2781,7 +2781,7 @@ impl Player {
 
     /// What lists edited by [`edit::ambient`] name: this build's passes.
     fn make_ambient(&mut self) -> Result<()> {
-        let (root, passes) = crate::ambient::ambient_pipelines(&self.device)?;
+        let (root, passes) = victory_gpu::replay::support::ambient_pipelines(&self.device)?;
         self.roots.insert(edit::AMBIENT_ROOT, root);
         for (id, pso) in edit::AMBIENT_PASSES.into_iter().zip(passes) {
             self.pipelines.insert(id, pso);
@@ -2790,7 +2790,7 @@ impl Player {
     }
 
     /// What the stand-in for the diffuse light found in the run: the title's
-    /// own light (`crate::ambient::TITLE_AT` in the probe's sums), the places
+    /// own light (`victory_gpu::replay::support::TITLE_AT` in the probe's sums), the places
     /// it was taken from, and the screen's slow mean in the cells.
     fn ambient_found(&mut self) -> Result<Option<String>> {
         let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
@@ -2804,15 +2804,15 @@ impl Player {
         let word = |b: &[u8], at: usize| b.get(at..at + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
         let float = |b: &[u8], at: usize| f32::from_bits(word(b, at));
         let luma = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-        let title = float(&stats, crate::ambient::TITLE_AT);
-        let places = word(&stats, crate::ambient::TITLE_AT + 4);
-        let scale = float(&stats, crate::ambient::SCALE_AT);
-        let at = crate::ambient::CELLS_AT as usize * 16;
+        let title = float(&stats, victory_gpu::replay::support::TITLE_AT);
+        let places = word(&stats, victory_gpu::replay::support::TITLE_AT + 4);
+        let scale = float(&stats, victory_gpu::replay::support::SCALE_AT);
+        let at = victory_gpu::replay::support::CELLS_AT as usize * 16;
         let shown = luma([0, 4, 8].map(|o| float(&cells, at + o)));
         // The sky probe's light as the reflections' passes found it (the
         // sky-lit test; its fourth word 0: not read).
-        let probe = [0, 4, 8].map(|o| float(&stats, crate::ambient::PROBE_AT + o));
-        let probe_read = float(&stats, crate::ambient::PROBE_AT + 12) > 0.0;
+        let probe = [0, 4, 8].map(|o| float(&stats, victory_gpu::replay::support::PROBE_AT + o));
+        let probe_read = float(&stats, victory_gpu::replay::support::PROBE_AT + 12) > 0.0;
         let probe = if probe_read {
             format!(
                 "; the sky probe's light {:.4} {:.4} {:.4} (luminance {:.4}), the title's own light against it {:.4}",
@@ -2856,7 +2856,7 @@ impl Player {
         let (res, _) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_DEFAULT,
-            crate::ambient::SKY_BYTES.next_multiple_of(64 << 10),
+            victory_gpu::replay::support::SKY_BYTES.next_multiple_of(64 << 10),
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         )?;
         // SAFETY: a live buffer.
@@ -2868,7 +2868,7 @@ impl Player {
     /// What lists edited by [`edit::batch_clamps`] name: the pass, its
     /// tables and scratch buffers.
     fn make_batches(&mut self, jobs: &[u8], scratches: &[(u32, u64)]) -> Result<()> {
-        let (root, pso) = crate::indirect::batch_for(&self.device)?;
+        let (root, pso) = victory_gpu::replay::support::batch_for(&self.device)?;
         self.roots.insert(edit::BATCH_ROOT, root);
         self.pipelines.insert(edit::BATCH, pso);
         let (table, data) = gpu::buffer(
@@ -4022,7 +4022,7 @@ impl Player {
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
-        let _awake = if o.awake { crate::host::awake::start(&self.device, || true) } else { None };
+        let _awake = if o.awake { victory_gpu::replay::support::awake::start(&self.device, || true) } else { None };
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
@@ -4277,7 +4277,7 @@ impl Player {
             .image
             .clone()
             .unwrap_or_else(|| self.folder.join("replay.png"));
-        std::fs::write(&path, crate::capture::png(p.width, p.height, &rgb))?;
+        std::fs::write(&path, victory_gpu::replay::support::png(p.width, p.height, &rgb))?;
         let mut recorded = vec![0; bytes.len()];
         read_at(
             &File::open(self.folder.join("present.bin"))?,

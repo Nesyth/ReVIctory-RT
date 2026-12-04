@@ -6,12 +6,12 @@
 //! picture and buffer must be the same.
 //!
 //! `VICTORY_TEST_D3D_DEBUG=1` runs it under the debug layer.
-#![cfg(all(windows, feature = "diagnostics"))]
+#![cfg(windows)]
 
 use std::mem::ManuallyDrop;
 
-use victory_gpu::replay::play::{self, Buffers, Options, Player};
 use victory_gpu::replay::record::{self, At, Settings};
+use victory_replay::play::{self, Buffers, Options, Player};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{

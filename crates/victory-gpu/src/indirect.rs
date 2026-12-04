@@ -40,7 +40,7 @@ use windows::core::s;
 
 use crate::host::{HostList, host, transition};
 
-pub(crate) mod batch;
+pub mod batch;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -405,7 +405,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             ..Default::default()
         })?;
         #[cfg(feature = "diagnostics")]
-        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
+        crate::host::name(&pso, || crate::replay::wire::CLAMP.into());
         Ok(Clamp { root, pso })
     }
 }
@@ -696,13 +696,13 @@ pub(crate) fn open_batch(
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer: of the shape lists were recorded with before the switches.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+pub fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     batch_shaped_for(device, batch::Shape::OLD)
 }
 
 /// [`batch_for`] of another shape.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn batch_shaped_for(device: &ID3D12Device, shape: batch::Shape) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+pub fn batch_shaped_for(device: &ID3D12Device, shape: batch::Shape) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, &shape.source()).map(|c| (c.root, c.pso))
 }
 

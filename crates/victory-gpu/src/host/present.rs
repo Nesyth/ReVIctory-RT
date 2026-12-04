@@ -119,6 +119,8 @@ pub(super) fn meter_lines(lines: impl FnOnce() + Send + 'static) {
 pub(super) struct Meter {
     pub(super) last_present: windows::core::HRESULT,
     pub(super) since: std::time::Instant,
+    pub(super) last_frame: std::time::Instant,
+    pub(super) frame_ms: Vec<f32>,
     pub(super) frames: u32,
     #[cfg(feature = "diagnostics")]
     pub(super) copy_stats_frames: u64,
@@ -134,6 +136,8 @@ impl Meter {
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
+            last_frame: now,
+            frame_ms: Vec::with_capacity(256),
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
@@ -168,12 +172,18 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        let now = std::time::Instant::now();
+        let dt_ms = now.saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
+        self.last_frame = now;
+        if self.frame_ms.len() < 2048 {
+            self.frame_ms.push(dt_ms);
+        }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
         }
-        let elapsed = self.since.elapsed();
+        let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -182,7 +192,8 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        let mut samples = std::mem::replace(&mut self.frame_ms, Vec::with_capacity(256));
+        (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -238,11 +249,27 @@ impl Meter {
                 );
             }
             if !stats {
-                let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb);
+                let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb, &samples);
                 #[cfg(feature = "diagnostics")]
                 let _ = copy_stats_frames;
                 crate::list::thin::reset_line();
                 return;
+            }
+            if !samples.is_empty() {
+                samples.sort_unstable_by(f32::total_cmp);
+                let n = samples.len();
+                let pct = |p: f64| samples[((n as f64 * p).floor() as usize).min(n - 1)];
+                let p50 = pct(0.50);
+                let p95 = pct(0.95);
+                let p99 = pct(0.99);
+                let max_ms = samples[n - 1];
+                let over_25 = samples.iter().filter(|&&v| v > 25.0).count();
+                let over_50 = samples.iter().filter(|&&v| v > 50.0).count();
+                let low1_fps = if p99 > 0.001 { 1000.0 / p99 } else { 0.0 };
+                tracing::info!(
+                    target: victory_core::logging::STATS_TARGET,
+                    "frame pacing: n={n} p50={p50:.1}ms p95={p95:.1}ms p99={p99:.1}ms max={max_ms:.1}ms 1%low={low1_fps:.1}fps >25ms={over_25} >50ms={over_50}"
+                );
             }
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;

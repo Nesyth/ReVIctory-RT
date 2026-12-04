@@ -88,7 +88,7 @@ pub(super) fn sent(device: &ID3D12Device) {
 }
 
 /// The thread that keeps the card busy; it ends when this is dropped.
-pub(crate) struct Awake {
+pub struct Awake {
     stop: std::sync::Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -103,7 +103,7 @@ impl Drop for Awake {
 }
 
 /// Keeps the card of `device` busy while `wanted`.
-pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
+pub fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
     let thread = std::thread::Builder::new()

@@ -2645,6 +2645,9 @@ fn texture_kind(resource: This) -> groups::Texture {
     if resource.is_null() || !crate::resource::is_resource(resource) {
         return groups::Texture::Missing;
     }
+    if let Some(source) = crate::resource::direct_alias_of(resource) {
+        return texture_kind(source);
+    }
     if crate::resource::made_copy(resource).is_none() {
         return groups::Texture::Missing;
     }

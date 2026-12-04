@@ -5342,10 +5342,7 @@ impl HostHeap {
                     // overwriting `views.heap` from slot 0.
                     pending.flush();
                     let made = std::mem::take(&mut views.made);
-                    let templates = std::mem::take(&mut views.templates);
-                    views.seen.clear();
-                    views.area_used = 0;
-                    crate::host::later(move || drop((made, templates)));
+                    crate::host::later(move || drop(made));
                     at = 0;
                 }
                 let twin = twinned(&view);
@@ -7236,7 +7233,7 @@ fn own_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 /// no raw view. An AMD descriptor of a raw buffer is its address (48 bits),
 /// its bytes and flags; only one that says just that is changed, and only
 /// where what the handle points at is the descriptor. False: not moved.
-pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+pub fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
     // (Off dwords too, as the typed view it stands for begins there: a view
     // of 16 bit values at an odd one.)
     if by >= bytes {
@@ -7933,7 +7930,12 @@ fn buffer_uav_on(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    castable_r9g9b9e5: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -7968,6 +7970,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    // Relaxed format casting: R32_UINT / R32_TYPELESS UAV texture viewed
+    // directly as R9G9B9E5_SHAREDEXP SRV (preserve the cast view format).
+    if !unordered && castable_r9g9b9e5 && view == 67 && (own == 42 || own == 39) {
+        return true;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -8275,8 +8282,11 @@ fn make_twinned(
         .flatten(),
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(copy) = crate::resource::host_copy(resource) {
+            let direct_source = crate::resource::direct_alias_of(resource);
+            let view_resource = direct_source.unwrap_or(resource);
+            if let Some(copy) = crate::resource::host_copy(view_resource) {
                 let texture = &copy.texture;
+                let cast_r9g9b9e5 = direct_source.is_some();
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -8302,7 +8312,58 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if cast_r9g9b9e5 {
+                    match &mut desc {
+                        Some(d) => {
+                            if d.Format.0 == 0 {
+                                d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                            }
+                        }
+                        None => {
+                            // SAFETY: a live resource.
+                            let own = unsafe { texture.GetDesc() };
+                            let mut whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                Shader4ComponentMapping: 5768,
+                                ..Default::default()
+                            };
+                            if own.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                                whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                                whole.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture3D: D3D12_TEX3D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                };
+                            } else if own.DepthOrArraySize > 1 {
+                                whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                                whole.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        FirstArraySlice: 0,
+                                        ArraySize: u32::from(own.DepthOrArraySize),
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                };
+                            } else {
+                                whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                whole.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2D: D3D12_TEX2D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                };
+                            }
+                            desc = Some(whole);
+                        }
+                    }
+                }
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, cast_r9g9b9e5) {
                     return None;
                 }
                 // Cube array views: the translator reads them as cube arrays
@@ -8434,7 +8495,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.

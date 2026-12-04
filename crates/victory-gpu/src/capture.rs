@@ -187,7 +187,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
 }
 
 /// A PNG of `width * height` pixels of 8-bit RGB.
-pub(crate) fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+pub fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row = width as usize * 3;
     let mut raw = Vec::with_capacity((row + 1) * height as usize);
     for line in rgb.chunks_exact(row.max(1)) {

@@ -5,13 +5,13 @@
 //!
 //! `BIG_TEXTURES` (17000), `BIG_CARD` (600 buffers of 1 MB in the card's
 //! memory) and `BIG_FOLDER` (a temporary one) change it.
-#![cfg(all(windows, feature = "diagnostics"))]
+#![cfg(windows)]
 
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 
-use victory_gpu::replay::play::{self, Options};
 use victory_gpu::replay::record::{self, At, Settings};
+use victory_replay::play::{self, Options};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;

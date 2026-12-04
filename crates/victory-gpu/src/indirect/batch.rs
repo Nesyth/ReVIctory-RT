@@ -39,44 +39,44 @@ use super::{Clamp, uav_barrier};
 use crate::host::transition;
 
 /// The jobs of a pass of the default shape.
-pub(crate) const JOBS: u32 = 256;
+pub const JOBS: u32 = 256;
 /// The jobs of a wide one (`VICTORY_INDIRECT_BATCH_WIDE=1`).
-pub(crate) const WIDE_JOBS: u32 = 1024;
+pub const WIDE_JOBS: u32 = 1024;
 /// The bytes of a default table in upload memory: the count, then the jobs.
 #[cfg(test)]
-pub(crate) const TABLE: u64 = table_bytes(JOBS);
+pub const TABLE: u64 = table_bytes(JOBS);
 /// The bytes of a clamped record's place in the scratch buffer.
-pub(crate) const SLOT: u32 = 32;
+pub const SLOT: u32 = 32;
 /// The source buffers a pass of the default shape can read.
-pub(crate) const SOURCES: usize = 4;
+pub const SOURCES: usize = 4;
 /// The most a pass of any shape reads.
-pub(crate) const MOST_SOURCES: usize = 8;
+pub const MOST_SOURCES: usize = 8;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
-pub(crate) const TIMES: u32 = 31;
+pub const TIMES: u32 = 31;
 
 /// The bytes of a table of `jobs` jobs.
-pub(crate) const fn table_bytes(jobs: u32) -> u64 {
+pub const fn table_bytes(jobs: u32) -> u64 {
     16 + 16 * jobs as u64
 }
 
 /// What a pass looks like: its jobs, the sources it reads, and how it charges
 /// the budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Shape {
-    pub(crate) jobs: u32,
-    pub(crate) sources: usize,
+pub struct Shape {
+    pub jobs: u32,
+    pub sources: usize,
     /// One group, with a prefix sum ([`SCAN_BODY`]); else groups of 64.
-    pub(crate) scan: bool,
+    pub scan: bool,
 }
 
 impl Shape {
     /// The shape lists were recorded with before the switches.
-    pub(crate) const OLD: Shape = Shape { jobs: JOBS, sources: SOURCES, scan: false };
+    pub const OLD: Shape = Shape { jobs: JOBS, sources: SOURCES, scan: false };
 
     /// The shape this run's passes have (`VICTORY_CLAMP_SCAN`,
     /// `VICTORY_INDIRECT_BATCH_WIDE`).
-    pub(crate) fn current() -> Shape {
+    pub fn current() -> Shape {
         static SHAPE: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
         *SHAPE.get_or_init(|| {
             let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
@@ -100,17 +100,17 @@ impl Shape {
     }
 
     /// The bytes of its table.
-    pub(crate) fn table(&self) -> u64 {
+    pub fn table(&self) -> u64 {
         table_bytes(self.jobs)
     }
 
     /// The groups the pass is dispatched with.
-    pub(crate) fn groups(&self) -> u32 {
+    pub fn groups(&self) -> u32 {
         if self.scan { 1 } else { self.jobs.div_ceil(64) }
     }
 
     /// Its HLSL.
-    pub(crate) fn source(&self) -> String {
+    pub fn source(&self) -> String {
         let n = self.sources;
         let srvs: Vec<String> = (0..=n).map(|i| format!("SRV(t{i})")).collect();
         let mut s = format!("#define RS \"{}, UAV(u0), UAV(u1)\"\n#define JOBS {}u\n", srvs.join(", "), self.jobs);
@@ -137,7 +137,7 @@ impl Shape {
 
 /// The pass of the default shape, as lists were recorded with it.
 #[cfg(test)]
-pub(crate) fn old_source() -> String {
+pub fn old_source() -> String {
     Shape::OLD.source()
 }
 
@@ -401,19 +401,19 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
 "#;
 
 /// The words of a record of `kind` (PC argument numbering).
-pub(crate) fn words(kind: u32) -> Option<u32> {
+pub fn words(kind: u32) -> Option<u32> {
     super::min_stride(kind).map(|bytes| bytes / 4)
 }
 
 /// A job's first word.
-pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
+pub fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
 }
 
 /// The jobs of a pass as the CPU fills them ([`Shape::source`]), and where it
 /// keeps which record is where.
 #[derive(Default)]
-pub(crate) struct Table {
+pub struct Table {
     /// The table in upload memory ([`table_bytes`] of `jobs` bytes).
     at: usize,
     /// The place of the first clamped record in the scratch buffer.
@@ -435,7 +435,7 @@ impl Table {
     /// # Safety
     /// As [`Table::with_jobs`]'s.
     #[cfg(test)]
-    pub(crate) unsafe fn new<const N: usize>(at: *mut u8, base: u32, sources: [u64; N]) -> Table {
+    pub unsafe fn new<const N: usize>(at: *mut u8, base: u32, sources: [u64; N]) -> Table {
         // SAFETY: the caller's.
         unsafe { Table::with_jobs(at, base, &sources, JOBS) }
     }
@@ -447,7 +447,7 @@ impl Table {
     /// `at` is [`table_bytes`] of `jobs` bytes of mapped upload memory,
     /// 4-byte aligned, that live until the list that reads them is recorded
     /// and is not run before.
-    pub(crate) unsafe fn with_jobs(at: *mut u8, base: u32, sources: &[u64], jobs: u32) -> Table {
+    pub unsafe fn with_jobs(at: *mut u8, base: u32, sources: &[u64], jobs: u32) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
         let mut named = [0; MOST_SOURCES];
@@ -461,7 +461,7 @@ impl Table {
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
-    pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+    pub fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id && s != 0)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
@@ -501,7 +501,7 @@ impl Table {
 /// before it instead of a call of its own. In capture-2 (barriers not
 /// precise) 156 of the 218 passes came right after a barrier call of the
 /// title's.
-pub(crate) fn join_barriers() -> bool {
+pub fn join_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_CLAMP_BARRIERS").is_some_and(|v| v == "1"))
 }

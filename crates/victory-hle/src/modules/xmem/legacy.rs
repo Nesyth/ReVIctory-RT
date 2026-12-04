@@ -29,9 +29,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    ALIASES_ASKED, ALIASES_DONE, ALIASES_MOVED, Busy, Costed, GROUP, Op, PAGE, Physical, Slice,
-    arrange, async_aliases, lean, lift_thread, map, page_table, physical, pool, port_on,
-    shown_mut, side_by_side, split, unmap, wait_aliases,
+    ALIASES_ASKED, ALIASES_DONE, ALIASES_MOVED, Costed, GROUP, Op, PAGE, Physical, Slice,
+    arrange, async_aliases, lean, lift_thread, map, page_table, physical, port_on,
+    run_ops, shown_mut, split, unmap, wait_aliases,
 };
 
 /// Whether this path runs: the software page table is off.
@@ -58,7 +58,6 @@ pub(super) fn map_physical_pages(address: *mut c_void, n: usize, pages: *const u
     }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
-    let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -107,7 +106,6 @@ pub(super) fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     victory_gpu::title_memory_streamed(to, len);
     let _costed = Costed::begin(None);
-    let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
@@ -134,42 +132,7 @@ pub(super) fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     for &(to, _, len) in ranges {
         victory_gpu::title_memory_streamed(to as usize, len as usize);
     }
-    if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
-    }
-    // By the page: the address, and the one whose page it is to show.
-    let pages: Vec<(usize, Option<usize>)> = ranges
-        .iter()
-        .flat_map(|&(to, from, len)| {
-            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
-        })
-        .collect();
-    if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
-    }
-    let mut ok = true;
-    let mut at = 0;
-    while at < pages.len() {
-        let _busy = Busy::begin();
-        let mut physical = physical();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut touched = std::collections::HashSet::new();
-        for &(to, from) in &pages[at..] {
-            // A page the group changes already, or one it would be mapped
-            // from: after it.
-            if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
-                break;
-            }
-            let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
-            touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
-            at += 1;
-        }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
-    }
-    ok
+    ranges.iter().all(|&(to, from, len)| map_alias(to, from, len))
 }
 
 /// Page-mapping copies to do, in order: the number of each and its pages,
@@ -259,8 +222,7 @@ fn alias_mapper() {
         let mut ok = true;
         while ops.peek().is_some() {
             let group: Vec<Op> = ops.by_ref().take(GROUP).collect();
-            let _busy = Busy::begin();
-            let mut physical = physical();
+                    let mut physical = physical();
             let _changing = victory_gpu::title_memory_remapping();
             ok &= change(&mut physical, group);
         }
@@ -317,7 +279,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
-    let done = pool::all(ops);
+    let done = run_ops(ops);
     let mut ok = true;
     for (op, done) in done {
         match op.slice {

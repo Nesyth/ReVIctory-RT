@@ -217,27 +217,14 @@ pub(super) struct ListViews {
     pub(super) step: usize,
     pub(super) start: usize,
     pub(super) made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// Tables of this recording kept whole, by their shape ([`Template`]).
-    pub(super) templates: std::collections::HashMap<Shape, std::sync::Arc<Template>, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The shapes made afresh once in it: a shape gets a template the second
-    /// time ([`HostHeap::template_make`]).
-    pub(super) seen: std::collections::HashSet<Shape, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// Where the templates' descriptors are kept (a heap the card does not
-    /// see, made on first use, and its first slot), and how many of its
-    /// [`TEMPLATE_SLOTS`] they take.
-    pub(super) area: Option<(ID3D12DescriptorHeap, usize)>,
-    pub(super) area_used: u32,
 }
 
 impl ListViews {
     pub(super) const SLOTS: u32 = 8192;
 
-    /// Emptied for another recording (the template area kept for it).
+    /// Emptied for another recording.
     pub(super) fn clear(&mut self) {
         self.made.clear();
-        self.templates.clear();
-        self.seen.clear();
-        self.area_used = 0;
     }
 
     pub(super) fn new() -> Option<ListViews> {
@@ -260,10 +247,6 @@ impl ListViews {
                 step,
                 start,
                 made: Default::default(),
-                templates: Default::default(),
-                seen: Default::default(),
-                area: None,
-                area_used: 0,
             })
         }
     }
@@ -272,242 +255,6 @@ impl ListViews {
         debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
-
-    /// Slot `i` of the template area (made).
-    pub(super) fn area_slot(&self, i: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let (_, start) = self.area.as_ref()?;
-        (i < TEMPLATE_SLOTS).then(|| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * self.step })
-    }
-}
-
-/// A table's shape ([`Template`]): its address, its slot count, and a hash of
-/// the records of all its slots but those the shader reads as constant
-/// buffers, with those slots' places.
-pub(crate) type Shape = (u64, u32, u64);
-
-/// The most slots a [`Template`] has; a longer table is made as before.
-pub(crate) const TEMPLATE_MOST: u32 = 256;
-
-/// Slots of a recording's template area: a template takes two per slot of
-/// its table (the descriptors, then their raw twins). With none left, a
-/// table is made as before.
-pub(super) const TEMPLATE_SLOTS: u32 = 8192;
-
-/// Whether a list keeps a table's descriptors whole once it has made a table
-/// of the same shape twice, and makes the next such tables from them
-/// (`VICTORY_TABLE_TEMPLATES`, on; `0`: every one made slot by slot).
-///
-/// The title's culling and lighting dispatches each bind a table of some
-/// thirty views that differs from the dispatch before only in one constant
-/// buffer: the table is another (`crate::draw::State::tables` keys tables by
-/// all their records), so every slot of it was made again, each a
-/// descriptor and its raw twin copied one at a time, and its resource held
-/// again (17,000 tables a frame while driving, nearly two thirds of the
-/// translating threads' time in `tables`). A template copies the table's
-/// descriptors in two ranged copies; only its constant buffers are made for
-/// the draw, as before.
-pub(crate) fn table_templates() -> bool {
-    crate::toggled!("VICTORY_TABLE_TEMPLATES")
-}
-
-/// What one slot of a [`Template`] is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Place {
-    /// The view the record of these words names, as the recording's
-    /// [`ListViews`] made it.
-    Listed([u32; 3]),
-    /// A constant buffer, made for each draw (its bytes are copied for it);
-    /// a null view in the template.
-    Constant,
-    /// No view (a slot the shader does not name): a null view.
-    Null,
-}
-
-/// A table's descriptors as a list made them, kept whole in its recording's
-/// template area ([`table_templates`]): a table of the same shape is made by
-/// copying them over its dynamic slots, its constant buffers then made for
-/// it. The list holds the resources they show (`Held`) from the table they
-/// were made for until it has run; the template goes with the recording's
-/// views ([`ListViews::clear`]).
-pub(crate) struct Template {
-    /// Its first slot in the area; its raw twins' are `n` further.
-    pub(super) at: u32,
-    pub(super) n: u32,
-    /// The slots the shader reads as constant buffers (whatever their
-    /// records, which the shape leaves out).
-    pub(crate) cbvs: Box<[u32]>,
-    pub(crate) places: Box<[Place]>,
-    /// Which slots have a raw twin that is not a null view.
-    pub(super) twins: Box<[bool]>,
-    /// Per slot its entry in the table of view sizes ([`HostHeap::size_is`]).
-    pub(super) sizes: Box<[u32]>,
-}
-
-/// [`ListViews`] of `recording` for this thread, as [`HostHeap::make_listed`]
-/// takes them.
-pub(super) fn with_list_views<T>(recording: u64, f: impl FnOnce(&mut ListViews) -> Option<T>) -> Option<T> {
-    LIST_VIEWS.with(|views| {
-        let mut views = views.borrow_mut();
-        if views.as_ref().is_none_or(|v| v.recording != recording) {
-            *views = Some(switch_list_views(views.take(), recording)?);
-        }
-        f(views.as_mut()?)
-    })
-}
-
-impl HostHeap {
-    /// The template `recording` has for tables of `shape`.
-    pub(crate) fn template(&self, recording: u64, shape: Shape) -> Option<std::sync::Arc<Template>> {
-        if self.sampler || recording == 0 {
-            return None;
-        }
-        with_list_views(recording, |views| views.templates.get(&shape).cloned())
-    }
-
-    /// Makes the template of `shape` in `recording` from the slots of a table
-    /// just made, `places`, whose slots the shader reads as constant buffers
-    /// are `cbvs` â€” the second time a table of that shape is made (one made
-    /// once is likely made once). Whether it was made.
-    pub(crate) fn template_make(&self, recording: u64, shape: Shape, cbvs: &[u32], places: &[Place]) -> bool {
-        let n = places.len() as u32;
-        if self.sampler || recording == 0 || n == 0 || n > TEMPLATE_MOST {
-            return false;
-        }
-        let Some(host) = host() else { return false };
-        with_list_views(recording, |views| {
-            if views.templates.contains_key(&shape) {
-                return None;
-            }
-            if views.seen.len() >= 1 << 16 {
-                views.seen.clear();
-            }
-            if views.seen.insert(shape) || views.area_used + 2 * n > TEMPLATE_SLOTS {
-                return None;
-            }
-            // Every view as this recording made it (they all are: they were
-            // just copied from there).
-            if places.iter().any(|p| matches!(p, Place::Listed(words) if !views.made.contains_key(words))) {
-                return None;
-            }
-            if views.area.is_none() {
-                // SAFETY: plain object creation.
-                let heap: ID3D12DescriptorHeap = unsafe {
-                    host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: TEMPLATE_SLOTS,
-                        ..Default::default()
-                    })
-                }
-                .ok()?;
-                // SAFETY: a live heap.
-                let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
-                views.area = Some((heap, start));
-            }
-            let at = views.area_used;
-            let mut twins = Vec::with_capacity(places.len());
-            let mut sizes = Vec::with_capacity(places.len());
-            let mut pending = PendingCopies::new();
-            for (k, place) in (0..n).zip(places) {
-                let (to, to_twin) = (views.area_slot(at + k)?, views.area_slot(at + n + k)?);
-                let made = match place {
-                    Place::Listed(words) => views.made.get(words),
-                    Place::Constant | Place::Null => None,
-                };
-                match made {
-                    Some(made) => {
-                        pending.push(to, views.slot(made.at));
-                        if made.twin {
-                            pending.push(to_twin, views.slot(made.at + 1));
-                        }
-                        if !made.twin {
-                            null_buffer_view(to_twin);
-                        }
-                        twins.push(made.twin);
-                        sizes.push(made.size);
-                    }
-                    // As `make_null` makes it (a constant buffer is made over
-                    // it for each draw).
-                    None => {
-                        null_view(to);
-                        null_buffer_view(to_twin);
-                        twins.push(false);
-                        sizes.push(0);
-                    }
-                }
-            }
-            pending.flush();
-            views.area_used += 2 * n;
-            let template =
-                Template { at, n, cbvs: cbvs.into(), places: places.into(), twins: twins.into(), sizes: sizes.into() };
-            views.templates.insert(shape, std::sync::Arc::new(template));
-            Some(())
-        })
-        .is_some()
-    }
-
-    /// Slots `first..first + n` (dynamic ones, `n` the template's) and their
-    /// raw twins made from the template `template` of `shape` in `recording`,
-    /// as [`HostHeap::make_listed`] makes each: the descriptors copied whole,
-    /// the twins' state as they show. Its constant buffers are the caller's
-    /// to make. Whether it was copied (else nothing was).
-    pub(crate) fn template_copy(&self, recording: u64, shape: Shape, template: &std::sync::Arc<Template>, first: u32) -> bool {
-        if self.sampler || recording == 0 {
-            return false;
-        }
-        let Some(host) = host() else { return false };
-        let n = template.n;
-        if first.checked_add(n).is_none_or(|end| end > self.count + self.dynamic) {
-            return false;
-        }
-        with_list_views(recording, |views| {
-            // (Still this recording's, as it was found.)
-            if !views.templates.get(&shape).is_some_and(|t| std::sync::Arc::ptr_eq(t, template)) {
-                return None;
-            }
-            let from = views.area_slot(template.at)?;
-            let from_twins = views.area_slot(template.at + n)?;
-            // SAFETY: slots of our heap, and of a heap the card does not see.
-            unsafe { host.device.CopyDescriptorsSimple(n, self.cpu(first), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-            // (A constant buffer's is entered when it is made over its slot.)
-            for (k, (&size, place)) in (0..n).zip(template.sizes.iter().zip(&template.places)) {
-                if *place != Place::Constant {
-                    self.size_is(first + k, size);
-                }
-            }
-            let end = (first + n).min(self.twins.len() as u32);
-            if first < end {
-                // SAFETY: as above.
-                unsafe {
-                    host.device
-                        .CopyDescriptorsSimple(end - first, self.cpu(self.raw + first), from_twins, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                };
-                for (made, &twin) in self.twins[first as usize..end as usize].iter().zip(&template.twins) {
-                    made.store(twin, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                let now = crate::host::coarse_ms() as u32;
-                for i in (first..first + n).chain((first..end).map(|i| self.raw + i)) {
-                    if let Some(written) = self.written.get(i as usize) {
-                        written.store(now, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-            Some(())
-        })
-        .is_some()
-    }
-}
-
-/// What is known of the record `words` in `recording`, as this thread made
-/// its view for it ([`HostHeap::make_listed`]).
-pub(crate) fn listed_known(recording: u64, words: [u32; 3]) -> Option<Listed> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.listed)
-    })
 }
 
 thread_local! {
@@ -537,22 +284,9 @@ pub(super) struct Parked {
 /// are made anew.
 pub(super) const PARKED_MOST: usize = 512;
 
-pub(super) const fn owned_on() -> bool {
-    true
-}
-
 /// The views of `recording` for this thread, `held` (another recording's,
 /// or none) put down.
 pub(super) fn switch_list_views(held: Option<ListViews>, recording: u64) -> Option<ListViews> {
-    if !owned_on() {
-        let mut views = match held {
-            Some(v) => v,
-            None => ListViews::new()?,
-        };
-        views.recording = recording;
-        views.clear();
-        return Some(views);
-    }
     let mut guard = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     let parked = guard.get_or_insert_with(Parked::default);
     if let Some(mut put) = held {
@@ -592,7 +326,7 @@ pub(super) fn switch_list_views(held: Option<ListViews>, recording: u64) -> Opti
 /// `recording` is done: its views are emptied for another, now or when the
 /// thread holding them puts them down.
 pub(crate) fn list_views_done(recording: u64) {
-    if recording == 0 || !owned_on() {
+    if recording == 0 {
         return;
     }
     let mut guard = PARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -650,124 +384,9 @@ pub(crate) fn views_full() -> u64 {
     VIEWS_FULL.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
-/// for every table).
+/// Whether a list makes a view its tables hold once.
 pub(crate) const fn list_views() -> bool {
     true
-}
-
-#[cfg(test)]
-mod template_tests {
-    use super::*;
-
-    /// A shape gets a template the second time a table of it is made, only
-    /// of views its recording keeps; the template is copied over dynamic
-    /// slots with the raw twins' state it shows, and goes with the
-    /// recording's views.
-    #[test]
-    fn a_template_is_made_the_second_time_and_copied_whole() {
-        let Some(heap) = HostHeap::new(false, 64) else {
-            eprintln!("no host descriptor heap; skipped");
-            return;
-        };
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xfeed_0000_0000);
-        let recording = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (a, b, unknown) = ([VIEW_TAG, 1, 1], [VIEW_TAG, 2, 1], [VIEW_TAG, 3, 1]);
-        with_list_views(recording, |views| {
-            for (words, twin, size) in [(a, true, 400), (b, false, 0)] {
-                let at = 2 * views.made.len() as u32;
-                null_buffer_view(views.slot(at));
-                null_buffer_view(views.slot(at + 1));
-                let listed = Listed { kind: None, texture: false, ready: (0, 0, false), tabled: None };
-                views.made.insert(words, ListView { view: View::Shader(0, None), at, twin, size, kept: None, listed });
-            }
-            Some(())
-        })
-        .unwrap();
-        let places = [Place::Listed(a), Place::Constant, Place::Listed(b), Place::Null];
-        let shape = (0x1000, 4, 77);
-        assert!(!heap.template_make(recording, shape, &[1], &places), "made once");
-        assert!(heap.template(recording, shape).is_none());
-        assert!(heap.template_make(recording, shape, &[1], &places));
-        assert!(!heap.template_make(recording, shape, &[1], &places), "made already");
-        let template = heap.template(recording, shape).unwrap();
-        assert_eq!((&template.cbvs[..], &template.places[..]), (&[1][..], &places[..]));
-        assert_eq!(&template.twins[..], &[true, false, false, false]);
-        assert_eq!(&template.sizes[..], &[400, 0, 0, 0]);
-
-        // Not of a view the recording keeps, nor longer than the most.
-        let other = (0x2000, 2, 78);
-        for _ in 0..2 {
-            assert!(!heap.template_make(recording, other, &[], &[Place::Listed(unknown), Place::Null]));
-        }
-        let long = vec![Place::Null; TEMPLATE_MOST as usize + 1];
-        for _ in 0..2 {
-            assert!(!heap.template_make(recording, (0x3000, TEMPLATE_MOST + 1, 79), &[], &long));
-        }
-
-        let first = heap.dynamic(4).unwrap();
-        let twins = first + 4 <= heap.twins.len() as u32;
-        if twins {
-            for made in &heap.twins[first as usize..first as usize + 4] {
-                made.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        // (A size its slots had from the table before goes with it; the
-        // constant buffer's is its own maker's.)
-        let sizes = || {
-            let entry = |k: u32| heap.sizes[(first + k - heap.count) as usize].load(std::sync::atomic::Ordering::Relaxed);
-            [entry(0), entry(1), entry(2), entry(3)]
-        };
-        for k in 0..4 {
-            heap.size_is(first + k, 64);
-        }
-        assert!(heap.template_copy(recording, shape, &template, first));
-        if table_sizes() {
-            assert_eq!(sizes(), [400, 64, 0, 0]);
-            let (_, _, data) = heap.strides.as_ref().expect("a view heap's table");
-            let at = (*data + victory_shader::emit::VIEW_SIZES as usize) as *const u32;
-            // SAFETY: inside the mapping, an upload buffer's.
-            let read = |k: u32| unsafe { at.add((first + k) as usize).read_volatile() };
-            assert_eq!([read(0), read(1), read(2), read(3)], [400, 64, 0, 0], "what shaders read");
-            // A table of nulls over them, and slots given back.
-            heap.make_null(first);
-            assert_eq!(read(0), 0);
-            heap.size_is(first + 3, 8);
-            heap.null_range(first, 4);
-            assert_eq!(sizes(), [0; 4]);
-            assert_eq!([read(0), read(1), read(2), read(3)], [0; 4]);
-            // The title's own slots are not entered here.
-            heap.size_is(0, 64);
-            // SAFETY: as above.
-            assert_eq!(unsafe { at.read_volatile() }, 0);
-            assert!(heap.template_copy(recording, shape, &template, first));
-        }
-        if twins {
-            let shown: Vec<bool> =
-                heap.twins[first as usize..first as usize + 4].iter().map(|t| t.load(std::sync::atomic::Ordering::Relaxed)).collect();
-            assert_eq!(shown, [true, false, false, false]);
-        }
-        // Not past the heap, nor for another recording.
-        assert!(!heap.template_copy(recording, shape, &template, heap.count + heap.dynamic - 2));
-        let another = recording ^ (1 << 40);
-        assert!(!heap.template_copy(another, shape, &template, first));
-        list_views_done(another);
-
-        // Gone with the recording's views.
-        with_list_views(recording, |views| {
-            views.clear();
-            Some(())
-        })
-        .unwrap();
-        assert!(heap.template(recording, shape).is_none());
-        assert!(!heap.template_copy(recording, shape, &template, first));
-        heap.release(first, 4);
-        list_views_done(recording);
-        if let Some(host) = host() {
-            // SAFETY: a plain query.
-            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
-        }
-    }
 }
 
 /// Buffer views a thread made for title slots, by their record (`key`: the

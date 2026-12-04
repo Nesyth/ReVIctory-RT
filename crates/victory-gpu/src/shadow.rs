@@ -326,7 +326,7 @@ fn card_limits() -> (u64, u64) {
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
         let (mut min_bytes, max_bytes) = resolve_card_limits_for(
             vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
+            None,
             env_mb("VICTORY_CARD_BUFFERS_MB"),
             victory_shader::emit::nvidia_mode(),
         );
@@ -1354,7 +1354,7 @@ pub(crate) fn relay() -> bool {
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "2" || v == "1") && !keeps())
 }
 
 /// The submission being prepared (its number among those started): what

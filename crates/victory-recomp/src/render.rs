@@ -33,6 +33,8 @@ pub const BIND_SHADER_PARAMS_RVA: usize = 0x4da_8bd0;
 pub const CLEAR_BOUND_SLOTS_RVA: usize = 0x4da_9ec0;
 pub const BIND_GFX_TABLES_RVA: usize = 0x248_c2a0;
 pub const BIND_CMP_TABLES_RVA: usize = 0x248_c6b0;
+pub const BIND_GFX_TABLES_ALT_RVA: usize = 0x003_2130;
+pub const BIND_DRAW_VERTEX_STREAMS_RVA: usize = 0x003_3cc0;
 pub const INDIRECT_DRAW_DISPATCH_RVA: usize = 0x4e3_3e10;
 pub const INDIRECT_DRAW_OFFSET_RVA: usize = 0x555_e800;
 
@@ -50,7 +52,6 @@ const FRAME_STAMP_RVA: usize = 0xa94_37ac;
 
 const CLEAR_SRV_TRACKED_RVA: usize = 0x000_4430;
 const CLEAR_CBV_TRACKED_RVA: usize = 0x000_6b10;
-const FLUSH_STATE_LIGHT_RVA: usize = 0x003_2130;
 const FLUSH_STATE_FULL_RVA: usize = 0x003_2520;
 const CLEAR_SLOTS_PRE_RVA: usize = 0x4e8_aa10;
 const RELEASE_BOUND_SLOT_RVA: usize = 0x4da_9f50;
@@ -61,6 +62,19 @@ const GFX_PRE_BIND_RVA: usize = 0x4e3_4010;
 const CMP_PRE_BIND_RVA: usize = 0x4da_6190;
 const GFX_ALLOC_SLOW_RVA: usize = 0x4d9_f450;
 const CMP_ALLOC_SLOW_RVA: usize = 0x4e3_2460;
+
+// Callees & globals for `vic_BindDrawVertexStreams` (`+0x0033cc0`).
+const TLS_LAZY_INIT_RVA: usize = 0x55d_b994;
+const MESH_CHECK_READY_RVA: usize = 0x4d9_db40;
+const MESH_BIND_GEOM_RVA: usize = 0x555_ee70;
+const PRE_DRAW_NOTIFY_RVA: usize = 0x4f2_2150;
+const MAP_VERTEX_SLOT_RVA: usize = 0x078_b960;
+const MAP_VERTEX_SLOT_TABLE_RVA: usize = 0x61e_0270;
+const DUMMY_VB_GLOBAL_RVA: usize = 0x9ab_3b70;
+const DUMMY_VB_INIT_RVA: usize = 0x43a_4ab0;
+const ROOT_CBV0_REMAP_BASE_RVA: usize = 0x9e1_dac0;
+const ROOT_CBV0_REMAP_SIZE_RVA: usize = 0x9e1_dac8;
+const ROOT_CBV0_REMAP_DST_RVA: usize = 0x9e1_dad0;
 
 pub(crate) const BIND_SHADER_PARAMS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
@@ -80,6 +94,18 @@ pub(crate) const BIND_GFX_TABLES_PROLOGUE: &[u8] = &[
 pub(crate) const BIND_CMP_TABLES_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0xb9, 0x48, 0x23, 0x01, 0x00, 0x48,
+];
+
+pub(crate) const BIND_GFX_TABLES_ALT_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0xa9, 0x28, 0x23, 0x01, 0x00, 0x48,
+];
+
+/// First 24 bytes of `vic_BindDrawVertexStreams` (`+0x0033cc0`), stopping cleanly
+/// right before `mov rcx, gs:[0x58]` at `+0x0033cd8`.
+pub(crate) const BIND_DRAW_VERTEX_STREAMS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x48, 0x48, 0x89, 0x54, 0x24, 0x38, 0x49, 0x89, 0xce,
 ];
 
 pub(crate) const INDIRECT_DRAW_DISPATCH_PROLOGUE: &[u8] = &[
@@ -657,6 +683,496 @@ pub extern "win64" fn recomp_bind_cmp_descriptor_tables(ctx: *mut u8) {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. `vic_BindGraphicsDescriptorTablesAlt` (`+0x0032130`, FLUSH_STATE_LIGHT).
+//
+// Fast-path graphics descriptor/root-view/root-constant flusher used on every
+// draw and ExecuteIndirect when only table/root dirty bits are set. Collapses
+// the 7-hop ring allocator thunk (`+0x2484aa0`) into inline `bump_alloc_fast_inner`
+// and calls `tables::fill_graphics_direct` directly in Rust.
+
+#[inline(always)]
+fn adjust_gfx_packet_hdr(hdr: u32, extra_add: u32, stage_flags: u8) -> u32 {
+    let h = hdr.wrapping_add(extra_add);
+    if (h & 0xff00) < 0xe100 && (stage_flags & 3) != 0 {
+        h.wrapping_add(0x400)
+    } else {
+        h
+    }
+}
+
+#[inline(always)]
+unsafe fn emit_gfx_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64) {
+    // SAFETY: exact D3D12.X graphics root-table packet encoding verified against
+    // `+0x00321ec..+0x0032296` and `+0x003222a..+0x00322e8`.
+    unsafe {
+        let cur = *(cmd_list.add(0x18) as *const *mut u8);
+        let end = *(cmd_list.add(0x30) as *const *mut u8);
+        if cur < end {
+            let mut hdr = *(cmd_list.add(0x144 + (root_idx as usize) * 4) as *const u32);
+            if hdr < 0x4000_0000 {
+                *cmd_list.add(0x140) = 1;
+            } else {
+                hdr = adjust_gfx_packet_hdr(hdr, 0, *cmd_list.add(0x548));
+            }
+            (cur as *mut u32).write(hdr);
+            (cur.add(4) as *mut u32).write(gpu_handle as u32);
+            (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(8));
+        } else {
+            let vt = *(cmd_list as *const *const usize);
+            let f: SetRootTableVtableFn = std::mem::transmute(*vt.add(0x120 / 8));
+            f(cmd_list, root_idx, gpu_handle);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn emit_gfx_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_off: usize) -> bool {
+    // SAFETY: exact D3D12.X graphics root-view packet encoding verified against
+    // `+0x003230e..+0x003238c` (CBV) and `+0x00323b3..+0x0032425` (SRV).
+    unsafe {
+        let cur = *(cmd_list.add(0x18) as *const *mut u8);
+        let end = *(cmd_list.add(0x30) as *const *mut u8);
+        if cur < end {
+            let mut hdr = *(cmd_list.add(0x144 + (root_idx as usize) * 4) as *const u32);
+            if hdr < 0x4000_0000 {
+                *cmd_list.add(0x140) = 1;
+            } else {
+                hdr = adjust_gfx_packet_hdr(hdr, 0x100, *cmd_list.add(0x548));
+            }
+            (cur as *mut u32).write(hdr);
+            (cur.add(4) as *mut u64).write_unaligned(gpu_va);
+            (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(12));
+            false
+        } else {
+            let vt = *(cmd_list as *const *const usize);
+            let f: SetRootViewVtableFn = std::mem::transmute(*vt.add(vtable_off / 8));
+            f(cmd_list, root_idx, gpu_va);
+            true
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: usize) {
+    // SAFETY: verified instruction-for-instruction against `+0x0032130..+0x0032518`.
+    unsafe {
+        let pipe = *(ctx.add(0x12328) as *const *const u8);
+        let ring_ctx = ctx.add(0x12780);
+        let mut cmd_list = *(ctx.add(0x127c8) as *const *mut u8);
+        if cmd_list.is_null() {
+            let ensure: VoidCtxFn = std::mem::transmute(base + GFX_ENSURE_CMDLIST_RVA);
+            ensure(ring_ctx);
+            cmd_list = *(ctx.add(0x127c8) as *const *mut u8);
+        }
+
+        // 1. Bind up to 4 graphics root descriptor tables.
+        let tables_direct = super::tables::is_active();
+        let stride = *((base + DESC_STRIDE_RVA) as *const u32);
+        let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
+        let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
+
+        for i in 0..4usize {
+            let root_idx = *pipe.add(0x50 + i);
+            if root_idx == 0xff {
+                continue;
+            }
+            let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
+            let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
+            let table_dirty = ((dirty >> i) & 0x1011) != 0;
+            let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
+
+            if table_dirty || cached == 0 {
+                let gpu_handle = if persistent != 0 {
+                    persistent
+                } else {
+                    let count = *(layout.add(8) as *const u16) as u32;
+                    if count == 0 {
+                        continue;
+                    }
+                    let bytes = count.wrapping_mul(stride);
+                    let mut cpu_ptr =
+                        super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                    if cpu_ptr.is_null() {
+                        let slow: RingAllocSlowFn = std::mem::transmute(base + GFX_ALLOC_SLOW_RVA);
+                        cpu_ptr = slow(ring_ctx, bytes, stride);
+                    }
+                    if tables_direct {
+                        super::tables::fill_graphics_direct(ring_ctx, layout, cpu_ptr);
+                    } else {
+                        let fill: FillTableFn =
+                            std::mem::transmute(base + super::tables::GFX_TABLE_FILL_RVA);
+                        fill(ring_ctx, layout, cpu_ptr);
+                    }
+                    (cpu_ptr as u64).wrapping_add(gpu_offset)
+                };
+                (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
+                let ridx = *pipe.add(0x50 + i) as u32;
+                emit_gfx_root_table(cmd_list, ridx, gpu_handle);
+            } else if (dirty & (1u64 << 16)) != 0 {
+                emit_gfx_root_table(cmd_list, root_idx as u32, cached);
+            }
+        }
+
+        // 2. Graphics root CBVs (bit 36 = 0x24).
+        if (dirty & (1u64 << 36)) != 0 {
+            let mut count = *pipe.add(0x59);
+            if count != 0 {
+                let mut k = 0usize;
+                while k < count as usize {
+                    let ridx = (*pipe.add(0x58) as usize + k) as u32;
+                    let gpu_va = *(ctx.add(0xda40 + k * 8) as *const u64);
+                    if emit_gfx_root_view(cmd_list, ridx, gpu_va, 0x160) {
+                        count = *pipe.add(0x59);
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        // 3. Graphics root SRVs (bit 37 = 0x25).
+        if (dirty & (1u64 << 37)) != 0 {
+            let mut count = *pipe.add(0x5b);
+            if count != 0 {
+                let mut k = 0usize;
+                while k < count as usize {
+                    let ridx = (*pipe.add(0x5a) as usize + k) as u32;
+                    let gpu_va = *(ctx.add(0xda80 + k * 8) as *const u64);
+                    if emit_gfx_root_view(cmd_list, ridx, gpu_va, 0x170) {
+                        count = *pipe.add(0x5b);
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        // 4. Graphics root 32-bit constants (bit 38 = 0x26).
+        if (dirty & (1u64 << 38)) != 0 {
+            let count = *pipe.add(0x57) as u32;
+            if count != 0 {
+                let ridx = *pipe.add(0x56) as u32;
+                let src = ctx.add(0x47a48) as *const u32;
+                let cur = *(cmd_list.add(0x18) as *const *mut u8);
+                let end = *(cmd_list.add(0x30) as *const *mut u8);
+                if cur < end {
+                    let mut hdr = *(cmd_list.add(0x144 + (ridx as usize) * 4) as *const u32);
+                    if hdr < 0x4000_0000 {
+                        *cmd_list.add(0x140) = 1;
+                    } else {
+                        let extra = match count {
+                            1 => 0,
+                            2 => 0x100,
+                            4 => 0x200,
+                            _ => 0x300,
+                        };
+                        hdr = adjust_gfx_packet_hdr(hdr, extra, *cmd_list.add(0x548));
+                    }
+                    let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
+                    (cur as *mut u32).write(pkt);
+                    std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
+                    (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
+                } else {
+                    let vt = *(cmd_list as *const *const usize);
+                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x140 / 8));
+                    set_consts(cmd_list, ridx, count, src, 0);
+                }
+            }
+        }
+    }
+}
+
+pub extern "win64" fn recomp_bind_gfx_descriptor_tables_alt(ctx: *mut u8, dirty: u64) {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe { bind_gfx_descriptor_tables_alt_inner(ctx, dirty, base) };
+}
+
+// ---------------------------------------------------------------------------
+// 3c. `vic_BindDrawVertexStreams` (`+0x0033cc0`, #2 hottest self on render
+//     threads): collapses 16 `tls::redirect` thunk calls into a single inline
+//     `gs:[0x58]` TLS read and inlines `0x14078b960` (slot lookup),
+//     `0x1443a4ab0` (dummy VB singleton), and `0x144f80240` (root CBV0 bind).
+
+type LazyTlsInitFn = unsafe extern "win64" fn();
+type MeshCheckReadyFn = unsafe extern "win64" fn(*const u8) -> u8;
+type MeshBindGeomFn = unsafe extern "win64" fn(*mut u8, usize);
+type MapVertexSlotFn = unsafe extern "win64" fn(u32) -> i32;
+type GetDummyVbFn = unsafe extern "win64" fn() -> usize;
+
+#[inline(always)]
+unsafe fn clear_vertex_stream_state(ctx: *mut u8) {
+    // SAFETY: exact match to `+0x0033e2b..+0x0033ecc` and `+0x003426b..+0x003430c`.
+    unsafe {
+        if *(ctx.add(0x12530) as *const u32) != 0 {
+            std::ptr::write_bytes(ctx.add(0x12420), 0, 256);
+            std::ptr::write_bytes(ctx.add(0x12538), 0, 256);
+            *ctx.add(0x12523) |= 0x20;
+        }
+        (ctx.add(0x12530) as *mut u32).write(0);
+    }
+}
+
+#[inline(always)]
+unsafe fn bind_root_cbv0_inline(ctx: *mut u8, mut vptr: u64, size: u32, base: usize) {
+    // SAFETY: verified instruction-for-instruction against `FUN_144f80240` (`+0x4f80240`).
+    unsafe {
+        let prev = *(ctx.add(0x47a00) as *const usize);
+        (ctx.add(0x47a00) as *mut usize).write(0);
+        if prev != 0 {
+            let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
+            release(ctx, prev);
+        }
+        let rbase = *((base + ROOT_CBV0_REMAP_BASE_RVA) as *const u64);
+        let (diff, borrow) = vptr.overflowing_sub(rbase);
+        if !borrow {
+            let rend = rbase.wrapping_add(*((base + ROOT_CBV0_REMAP_SIZE_RVA) as *const u64));
+            if rend > vptr {
+                vptr = diff.wrapping_add(*((base + ROOT_CBV0_REMAP_DST_RVA) as *const u64));
+            }
+        }
+        (ctx.add(0xda40) as *mut u64).write(vptr);
+        (ctx.add(0xda60) as *mut u64).write(size as u64);
+        *ctx.add(0x24) |= 0x10;
+    }
+}
+
+#[inline(always)]
+unsafe fn map_vertex_slot_inline(stream_id: u32, base: usize) -> i32 {
+    // SAFETY: verified against `FUN_14078b960` (`+0x078b960`).
+    const TRAP_MASK: u64 = 0x000f_fff0_08cc_c0ee;
+    let idx = (stream_id & 0xff) as usize;
+    unsafe {
+        if (TRAP_MASK & (1u64 << (idx & 63))) == 0 {
+            *((base + MAP_VERTEX_SLOT_TABLE_RVA) as *const i32).add(idx)
+        } else {
+            let f: MapVertexSlotFn = std::mem::transmute(base + MAP_VERTEX_SLOT_RVA);
+            f(stream_id)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn get_dummy_vb_inline(base: usize) -> usize {
+    // SAFETY: verified against `FUN_1443a4ab0` (`+0x43a4ab0`).
+    unsafe {
+        let cached = *((base + DUMMY_VB_GLOBAL_RVA) as *const usize);
+        if cached != 0 {
+            cached
+        } else {
+            let init: GetDummyVbFn = std::mem::transmute(base + DUMMY_VB_INIT_RVA);
+            init()
+        }
+    }
+}
+
+/// Core implementation of `vic_BindDrawVertexStreams` (`+0x0033cc0`).
+#[inline(always)]
+unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, base: usize) -> u32 {
+    // SAFETY: verified instruction-for-instruction against `+0x0033cc0..+0x003445f`.
+    unsafe {
+        // Single inline TLS lookup + lazy init check (replaces 16 `tls::redirect` calls!).
+        let tls = super::sync::current_title_tls_block();
+        if tls.add(0x08).read() == 0 {
+            let init: LazyTlsInitFn = std::mem::transmute(base + TLS_LAZY_INIT_RVA);
+            init();
+        }
+        let ctx_slot = tls.add(0x12a8) as *const *mut u8;
+        let mut ctx = ctx_slot.read();
+        let pipe = *(ctx.add(0x12328) as *const *const u8);
+
+        let p79 = *pipe.add(0x79);
+        if *ctx.add(0x1237d) != p79 {
+            *ctx.add(0x1237d) = p79;
+            let bit18 = u64::from(*ctx.add(0x123fd) != p79) << 18;
+            let dirty_ptr = ctx.add(0x12520) as *mut u64;
+            dirty_ptr.write((dirty_ptr.read() & !0x4_0000u64) | bit18);
+        }
+
+        let p8 = *(pipe.add(0x08) as *const *const u8);
+        if !p8.is_null()
+            && ((*(p8.add(0x50) as *const u64) & 0x0300_0000_0000_0000) == 0x0300_0000_0000_0000)
+        {
+            // Mesh-shader geometry path (`140033db0..140033f68`).
+            let check_ready: MeshCheckReadyFn = std::mem::transmute(base + MESH_CHECK_READY_RVA);
+            if check_ready(*(geom.add(0x40) as *const *const u8)) == 0 {
+                return 0;
+            }
+            if *(ctx.add(0x12320) as *const usize) != 0 {
+                (ctx.add(0x12320) as *mut usize).write(0);
+                *ctx.add(0x12522) |= 0x80;
+            }
+            clear_vertex_stream_state(ctx);
+
+            let vbuf = *(geom.add(0x08) as *const *const u8);
+            let vptr = *(vbuf.add(0x18) as *const u64);
+            if *(ctx.add(0xda40) as *const u64) != vptr {
+                let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
+                let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
+                bind_root_cbv0_inline(ctx, vptr, size, base);
+            }
+
+            let m40 = *(geom.add(0x40) as *const *const *const u8);
+            let m28 = *((*(m40)).add(0x28) as *const usize);
+            let bind_geom: MeshBindGeomFn = std::mem::transmute(base + MESH_BIND_GEOM_RVA);
+            bind_geom(ctx_slot.read(), m28);
+            return 2;
+        }
+
+        // Standard / vertex-pulling geometry path (`140033f6d..14003444c`).
+        let pre_notify: LazyTlsInitFn = std::mem::transmute(base + PRE_DRAW_NOTIFY_RVA);
+        pre_notify();
+        ctx = ctx_slot.read();
+
+        let g10 = *(geom.add(0x10) as *const usize);
+        if *(ctx.add(0x12638) as *const usize) != g10 {
+            (ctx.add(0x12638) as *mut usize).write(g10);
+            *ctx.add(0x12523) |= 0x01;
+        }
+
+        let p8 = *(pipe.add(0x08) as *const *const u8);
+        if p8.is_null() {
+            return 0;
+        }
+        let vbuf0 = *(geom.add(0x08) as *const *const u8);
+        let v40 = *(vbuf0.add(0x40) as *const *const u8);
+
+        if (*p8.add(0x56) & 0x10) != 0 {
+            // Vertex-pulling path (`1400341fc..140034368`).
+            if *(v40 as *const u32) == 0 {
+                return 0;
+            }
+            if *(ctx.add(0x12320) as *const usize) != 0 {
+                (ctx.add(0x12320) as *mut usize).write(0);
+                *ctx.add(0x12522) |= 0x80;
+            }
+            clear_vertex_stream_state(ctx);
+
+            let vbuf = *(geom.add(0x08) as *const *const u8);
+            let vptr = *(vbuf.add(0x18) as *const u64);
+            if *(ctx.add(0xda40) as *const u64) != vptr {
+                let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
+                let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
+                bind_root_cbv0_inline(ctx, vptr, size, base);
+            }
+            return 1;
+        }
+
+        // Standard IA vertex stream binding (`140033fd3..140034447`).
+        let mut pipe_mask = *(p8.add(0x48) as *const u64);
+        let decl = *(geom.add(0x20) as *const *const u8);
+        let elem_arr = *(decl.add(0x118) as *const *const u32);
+        let mut decl_mask = *(decl.add(0x08) as *const u64);
+
+        if *(ctx.add(0x12320) as *const *const u8) != decl {
+            (ctx.add(0x12320) as *mut *const u8).write(decl);
+            *ctx.add(0x12522) |= 0x80;
+        }
+
+        if pipe_mask == 0 || decl_mask == 0 {
+            if (*decl.add(0x55) as i8) < 0 {
+                (ctx.add(0x12530) as *mut u32).write(0);
+            }
+            return 1;
+        }
+
+        let mut max_slot: i32 = -1;
+        let mut bound_mask: u64 = 0;
+        let mut elem_idx: usize = 0;
+
+        loop {
+            let stream_id = (*elem_arr.add(elem_idx)) >> 26;
+            let cur_decl = *(geom.add(0x20) as *const *const u8);
+            let slot = if (*cur_decl.add(0x55) as i8) < 0 {
+                map_vertex_slot_inline(stream_id, base)
+            } else {
+                elem_idx as i32
+            };
+
+            if slot >= 0 {
+                let s = slot as usize;
+                let override_mask = *mask_ptr;
+                if (override_mask & (1u32 << (stream_id & 31))) != 0 {
+                    let dummy_vb = get_dummy_vb_inline(base);
+                    let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                    let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
+                    if p_vb.read() != dummy_vb || p_meta.read() != 4 {
+                        p_vb.write(dummy_vb);
+                        p_meta.write(4);
+                        *ctx.add(0x12523) |= 0x20;
+                    }
+                    (ctx.add(0x12530) as *mut u32).write((slot + 1) as u32);
+                } else if *v40.add(0x104 + stream_id as usize) != 0 {
+                    let stride_b = *v40.add(0xd0 + stream_id as usize) as u64;
+                    let off_u32 = *(v40.add((stream_id as usize) * 4) as *const u32) as u64;
+                    let packed = (off_u32 << 32) | stride_b;
+                    let vb_ptr = *(geom.add(0x08) as *const usize);
+                    let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                    let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
+                    if p_vb.read() != vb_ptr || p_meta.read() != packed {
+                        p_vb.write(vb_ptr);
+                        p_meta.write(packed);
+                        *ctx.add(0x12523) |= 0x20;
+                    }
+                    (ctx.add(0x12530) as *mut u32).write((slot + 1) as u32);
+                } else {
+                    let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                    if p_vb.read() != 0 {
+                        p_vb.write(0);
+                        (ctx.add(0x12538 + s * 8) as *mut u64).write(0);
+                        *ctx.add(0x12523) |= 0x20;
+                    }
+                    (ctx.add(0x12530) as *mut u32).write(slot as u32);
+                }
+                bound_mask |= 1u64 << (s & 63);
+            }
+
+            let shift = decl_mask.trailing_zeros().wrapping_add(1);
+            if max_slot <= slot {
+                max_slot = slot;
+            }
+            pipe_mask = pipe_mask.wrapping_shr(shift);
+            if pipe_mask == 0 {
+                break;
+            }
+            decl_mask = decl_mask.wrapping_shr(shift);
+            elem_idx += 1;
+            if decl_mask == 0 {
+                break;
+            }
+        }
+
+        let end_decl = *(geom.add(0x20) as *const *const u8);
+        if (*end_decl.add(0x55) as i8) < 0 {
+            let final_count = if max_slot >= 0 {
+                let limit = (max_slot + 1) as usize;
+                for s in 0..limit {
+                    if (bound_mask & (1u64 << (s & 63))) == 0 {
+                        let dummy_vb = get_dummy_vb_inline(base);
+                        let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                        let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
+                        if p_vb.read() != dummy_vb || p_meta.read() != 4 {
+                            p_vb.write(dummy_vb);
+                            p_meta.write(4);
+                            *ctx.add(0x12523) |= 0x20;
+                        }
+                        (ctx.add(0x12530) as *mut u32).write((s + 1) as u32);
+                    }
+                }
+                limit as u32
+            } else {
+                0
+            };
+            (ctx.add(0x12530) as *mut u32).write(final_count);
+        }
+
+        1
+    }
+}
+
+pub extern "win64" fn recomp_bind_draw_vertex_streams(geom: *const u8, mask_ptr: *const u32) -> u32 {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe { bind_draw_vertex_streams_inner(geom, mask_ptr, base) }
+}
+
+// ---------------------------------------------------------------------------
 // 4. `vic_IndirectDrawDispatch` (`+0x4e33e10`) &
 //    `vic_IndirectDrawOffset` (`+0x555e800`) — hot render-thread ExecuteIndirect
 //    frontends (#5 & #11 on render threads).
@@ -722,8 +1238,7 @@ unsafe fn indirect_draw_flush_prefix(ctx: *mut u8, base: usize) -> *mut u8 {
             let p_hi = ctx.add(0x12528) as *mut u64;
             p_hi.write(p_hi.read() | d1);
             (ctx.add(0x12520) as *mut u64).write(0);
-            let light_flush: FlushStateFn = std::mem::transmute(base + FLUSH_STATE_LIGHT_RVA);
-            light_flush(ctx, flush_bits | d1);
+            bind_gfx_descriptor_tables_alt_inner(ctx, flush_bits | d1, base);
         }
 
         if (merged_lo & DIRTY_TABLE_BITS) != 0 {
@@ -812,6 +1327,18 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_bind_cmp_descriptor_tables as *const () as usize,
         },
         FunctionTarget {
+            name: "vic_BindGraphicsDescriptorTablesAlt",
+            offset: BIND_GFX_TABLES_ALT_RVA,
+            prologue: BIND_GFX_TABLES_ALT_PROLOGUE,
+            replacement: recomp_bind_gfx_descriptor_tables_alt as *const () as usize,
+        },
+        FunctionTarget {
+            name: "vic_BindDrawVertexStreams",
+            offset: BIND_DRAW_VERTEX_STREAMS_RVA,
+            prologue: BIND_DRAW_VERTEX_STREAMS_PROLOGUE,
+            replacement: recomp_bind_draw_vertex_streams as *const () as usize,
+        },
+        FunctionTarget {
             name: "vic_IndirectDrawDispatch",
             offset: INDIRECT_DRAW_DISPATCH_RVA,
             prologue: INDIRECT_DRAW_DISPATCH_PROLOGUE,
@@ -892,5 +1419,18 @@ mod tests {
         for i in 0..CLEAR_SLOTS_COUNT {
             assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
         }
+    }
+
+    #[test]
+    fn gfx_packet_hdr_adjustment_matches_title_rules() {
+        // Below 0xe100 with stage flag bits (&3) set -> +0x400.
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0, 1), 0xc000_d400);
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0x100, 2), 0xc000_d500);
+        // Stage flags clear -> no +0x400.
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0, 0), 0xc000_d000);
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_d000, 0x100, 0x04), 0xc000_d100);
+        // At or above 0xe100 -> no +0x400 even with stage flags set.
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_e100, 0, 3), 0xc000_e100);
+        assert_eq!(adjust_gfx_packet_hdr(0xc000_e000, 0x100, 3), 0xc000_e100);
     }
 }

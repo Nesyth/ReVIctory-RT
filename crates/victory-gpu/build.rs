@@ -10,7 +10,10 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             files(&path, out);
         } else {
-            out.push(path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
         }
     }
 }
@@ -22,6 +25,7 @@ fn main() {
     // The translator, what it is built from, and the form entries are kept in.
     let mut all = vec![
         crates.join("victory-shader/Cargo.toml"),
+        crates.join("victory-dxil/Cargo.toml"),
         here.join("src/shader_cache.rs"),
         root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
@@ -29,6 +33,9 @@ fn main() {
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
+    let dxil_source = crates.join("victory-dxil/src");
+    println!("cargo:rerun-if-changed={}", dxil_source.display());
+    files(&dxil_source, &mut all);
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {

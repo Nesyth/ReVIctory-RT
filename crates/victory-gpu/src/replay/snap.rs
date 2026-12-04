@@ -45,7 +45,7 @@ enum Stage {
 
 /// Where the recorder is.
 #[derive(Default)]
-pub(super) struct Phase {
+pub struct Phase {
     presents: u64,
     stage: Stage,
     /// Submissions of this frame so far, and lists among them that were not
@@ -55,7 +55,7 @@ pub(super) struct Phase {
 }
 
 impl Phase {
-    pub(super) fn done(&self) -> bool {
+    pub fn done(&self) -> bool {
         matches!(self.stage, Stage::Done)
     }
 }
@@ -1185,7 +1185,7 @@ fn copy_out(
 }
 
 /// Records the copy of a texture's subresource, in `state`, into `to`.
-pub(super) fn read_sub(
+pub fn read_sub(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     sub: u32,
@@ -1314,7 +1314,7 @@ unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize
 /// that have tiles, by its regions (`Place::Reserved`) taken in order: a
 /// buffer's region is a run of tiles from tile `x`; a later one maps or
 /// unmaps over an earlier one. Runs that touch are one range.
-pub(super) fn mapped_ranges(regions: &[[u32; 10]], width: u64) -> Vec<(u64, u64)> {
+pub fn mapped_ranges(regions: &[[u32; 10]], width: u64) -> Vec<(u64, u64)> {
     const TILE: u64 = 65536;
     let tiles = width.div_ceil(TILE) as usize;
     let mut held = vec![false; tiles];

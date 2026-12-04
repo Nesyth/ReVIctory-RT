@@ -74,7 +74,7 @@ pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
 /// calls that saved.
 ///
 /// With `VICTORY_REPLAY_MERGE_QUIET=1`, only what the renderer's
-/// `VICTORY_JOIN_BARRIERS_MORE` joins (`crate::host::rec::more`): a call
+/// `VICTORY_JOIN_BARRIERS_MORE` joins (`victory_gpu::replay::support::rec_more`): a call
 /// after which only root signatures, pipelines, view heaps and root
 /// constants were set, or one right after the call before that changes a
 /// resource of it again.
@@ -199,10 +199,10 @@ fn join(have: &mut Vec<Barrier>, b: Barrier) {
 
 /// Whether a batched clamp's root parameter `param` is the scratch buffer it
 /// writes: after its sources and table, of either shape
-/// (`crate::indirect::batch::Shape`; the clamp of one execution has no such
+/// (`victory_gpu::replay::support::batch::Shape`; the clamp of one execution has no such
 /// parameter).
 pub fn batch_scratch_param(param: u32) -> bool {
-    use crate::indirect::batch::{MOST_SOURCES, SOURCES};
+    use victory_gpu::replay::support::batch::{MOST_SOURCES, SOURCES};
     param as usize == SOURCES + 1 || param as usize == MOST_SOURCES + 1
 }
 
@@ -219,7 +219,7 @@ pub struct Clamp {
 }
 
 /// The clamp passes of a list (`psos`: the clamp's pipelines), given places
-/// in the results from `next` on. A batched clamp (`crate::indirect::batch`,
+/// in the results from `next` on. A batched clamp (`victory_gpu::replay::support::batch`,
 /// as the host layer makes them now: its table of jobs at root parameter
 /// `SOURCES`, the scratch buffer it
 /// writes as the unordered-access view after it) is taken with all of its
@@ -409,7 +409,7 @@ pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
 /// shaders store to buffers is not told apart from one it ended for a full
 /// table there.) By their place in `clamps`.
 pub fn joinable_clamps(cmds: &[Cmd], clamps: &[Clamp], psos: &HashSet<u32>, compute: &HashSet<u32>) -> Vec<usize> {
-    use crate::indirect::batch::{JOBS, MOST_SOURCES, WIDE_JOBS};
+    use victory_gpu::replay::support::batch::{JOBS, MOST_SOURCES, WIDE_JOBS};
     // Per pass: its sources and the executions that read it, and whether
     // what lies before it (from the pass before) can have ended a batch.
     let scratches: HashSet<u32> = clamps.iter().map(|c| c.scratch).collect();
@@ -667,7 +667,7 @@ pub fn scan_clamps(cmds: Vec<Cmd>, psos: &HashSet<u32>) -> (Vec<Cmd>, u32) {
 }
 
 /// The root signature, pipeline and table of the batched clamp
-/// (`crate::indirect::batch`), and the scratch buffer it writes in the
+/// (`victory_gpu::replay::support::batch`), and the scratch buffer it writes in the
 /// first list of the frame (the next lists' are the ids before it), in lists
 /// edited by [`batch_clamps`].
 pub const BATCH_ROOT: u32 = u32::MAX - 2;
@@ -713,7 +713,7 @@ pub fn batch_clamps(
     careful: bool,
     jobs: &mut Vec<u8>,
 ) -> (Vec<Cmd>, Batched) {
-    use crate::indirect::batch::{JOBS, SLOT, SOURCES, TIMES, job};
+    use victory_gpu::replay::support::batch::{JOBS, SLOT, SOURCES, TIMES, job};
     const DISPATCH: u32 = 2;
     let mut done = Batched::default();
     // Clamps the host layer batched already (it does by default) are left
@@ -957,7 +957,7 @@ pub const REFLECT_SKY: u32 = u32::MAX - 6;
 pub const REFLECT_MIRROR: u32 = u32::MAX - 7;
 pub const REFLECT_SKIES: u32 = u32::MAX - 6;
 
-/// What the stand-in for the indirect light (`crate::ambient`) bound in a
+/// What the stand-in for the indirect light (`victory_gpu::replay::support`) bound in a
 /// recorded frame, where it ran after the diffuse light's resolve: its
 /// cells, points and the probe's sums, the picture's size and camera
 /// `[near, tan_y]`.
@@ -1054,7 +1054,7 @@ pub fn ambient_depth(mut cmds: Vec<Cmd>, dwords: u32) -> (Vec<Cmd>, u32) {
 }
 
 /// The root signature and the passes of this build's stand-in for the
-/// diffuse light (`crate::ambient::ambient_pipelines`, in that order), in
+/// diffuse light (`victory_gpu::replay::support::ambient_pipelines`, in that order), in
 /// lists edited by [`ambient`].
 pub const AMBIENT_ROOT: u32 = u32::MAX - 8;
 pub const AMBIENT_PASSES: [u32; 7] =
@@ -1121,7 +1121,7 @@ pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
             values[0] = level.to_bits();
         }
         if same {
-            // (Never so in a run: `crate::ambient`'s `keep` and `mean`.)
+            // (Never so in a run: `victory_gpu::replay::support`'s `keep` and `mean`.)
             if edit.light > 0.0 {
                 values[1] = (-edit.light).to_bits();
             }
@@ -1169,7 +1169,7 @@ pub fn ambient(cmds: Vec<Cmd>, edit: AmbientEdit) -> (Vec<Cmd>, u32) {
         let passes = if same {
             vec![(keep, [8, 9, 1]), (mean, [1, 1, 1])]
         } else {
-            let pts = crate::ambient::POINTS_GROUPS;
+            let pts = victory_gpu::replay::support::POINTS_GROUPS;
             let mut passes = vec![(place, [8, 9, 1]), (gather, pts), (tally, pts), (typical, [1, 1, 1])];
             if edit.level != Some(0.0) {
                 passes.push((raise_pass, raise));
@@ -1261,7 +1261,7 @@ pub fn reflect(
             view(6, REFLECT_SKIES),
             Cmd::Table { graphics: false, param: 7, heap, slot: probe },
             Cmd::Pipeline { pso: REFLECT_SKY },
-            Cmd::Dispatch { groups: crate::ambient::POINTS_GROUPS },
+            Cmd::Dispatch { groups: victory_gpu::replay::support::POINTS_GROUPS },
             wait(),
             Cmd::Pipeline { pso: REFLECT_MIRROR },
             Cmd::Dispatch { groups: [w.div_ceil(8), h.div_ceil(8), 1] },
@@ -1358,7 +1358,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(dispatched, [[8, 9, 1], crate::ambient::POINTS_GROUPS, crate::ambient::POINTS_GROUPS, [1, 1, 1], [8, 4, 1]]);
+        assert_eq!(dispatched, [[8, 9, 1], victory_gpu::replay::support::POINTS_GROUPS, victory_gpu::replay::support::POINTS_GROUPS, [1, 1, 1], [8, 4, 1]]);
         assert!(out.contains(&pso(AMBIENT_PASSES[6])) && !out[..10].contains(&pso(8)));
         let next = out.iter().position(|c| *c == pso(77)).unwrap();
         assert_eq!(&out[next + 1..], &cmds[cmds.len() - 8..]);
@@ -1673,7 +1673,7 @@ mod tests {
 
     #[test]
     fn clamps_are_batched() {
-        use crate::indirect::batch::job;
+        use victory_gpu::replay::support::batch::job;
         let clamp = |kind, offset, records, source| {
             let view = |param, res| Cmd::RootView {
                 graphics: false,

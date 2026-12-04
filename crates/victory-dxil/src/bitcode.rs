@@ -243,6 +243,10 @@ pub struct Module {
     /// for factors it finds finite once every join is known
     /// (`opt::Module::legacy`).
     pub legacy: std::collections::HashSet<u32>,
+    /// `rawBufferLoad` instructions that read immutable constant buffers
+    /// (`VICTORY_PORT_CBV=1`): treated as `Effect::Pure` by the optimiser so
+    /// constant loads CSE across UAV stores and loops just like `cbufferLoadLegacy`.
+    pub pure_reads: std::collections::HashSet<u32>,
     /// With [`Module::legacy`]: what the program reads is taken to be finite
     /// (`Module::finite_data`).
     pub finite_reads: bool,

@@ -194,7 +194,7 @@ pub fn short_target(target: &str) -> &str {
     if target == "victory_gpu::overlay" || target.starts_with("victory_gpu::overlay::") {
         return "ui";
     }
-    if target == "victory_gpu::replay" || target.starts_with("victory_gpu::replay::") {
+    if target == "victory_gpu::replay" || target.starts_with("victory_gpu::replay::") || target == "victory_replay" || target.starts_with("victory_replay::") {
         return "replay";
     }
     if target == "victory_gpu" || target.starts_with("victory_gpu::") {

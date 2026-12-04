@@ -447,8 +447,28 @@ impl Lower<'_> {
                     let a = f(self, 0)?;
                     return float(self, a);
                 }
+                let src_val = match v.src.first() {
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+                    _ => None,
+                };
+                let src_f16 = src_val.and_then(|val| self.f16_vals.get(&val).copied());
+                let src_flt = src_val.and_then(|val| self.floats.get(&val).copied());
                 let a = s(self, 0)?;
-                int(self, a)
+                int(self, a)?;
+                if guard.is_none()
+                    && Self::sdwa_dst(inst).is_none()
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && let Some(new) = inst.write(Reg::V(reg))
+                {
+                    if let Some(pair) = src_f16 {
+                        self.f16_vals.insert(new, pair);
+                    }
+                    if let Some(fv) = src_flt {
+                        self.floats.insert(new, fv);
+                    }
+                }
+                Ok(())
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
@@ -790,18 +810,24 @@ impl Lower<'_> {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
                 let mut xs = Vec::new();
+                let native_f16 = self.native_f16_on();
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
-                        let x = self.f16_operand(inst, op)?;
-                        let h = if v.opsel >> i & 1 != 0 {
-                            let k16 = self.s.m.i32(16);
-                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        if native_f16 {
+                            let h = self.half_of_operand(inst, op, v.opsel >> i & 1 != 0)?;
+                            self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32)
                         } else {
-                            x
-                        };
-                        self.s
-                            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                            let x = self.f16_operand(inst, op)?;
+                            let h = if v.opsel >> i & 1 != 0 {
+                                let k16 = self.s.m.i32(16);
+                                self.s.m.bin(c, Bin::LShr, x, k16)
+                            } else {
+                                x
+                            };
+                            self.s
+                                .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                        }
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -826,6 +852,35 @@ impl Lower<'_> {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
+                if native_f16 {
+                    let f16t = self.s.f16_ty();
+                    let h_val = self.s.m.cast(c, Cast::FpTrunc, r, f16t);
+                    let h = self.half_to_i32_low16(h_val);
+                    let old_val = inst.read(Reg::V(reg));
+                    let old = match old_val {
+                        Some(o) => self.i32_of(o)?,
+                        None => self.s.m.i32(0),
+                    };
+                    let hi_dst = name == "v_fma_mixhi_f16";
+                    let (keep, shifted) = if hi_dst {
+                        let k16 = self.s.m.i32(16);
+                        (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
+                    } else {
+                        (0xFFFF_0000, h)
+                    };
+                    let keep = self.s.m.i32(keep);
+                    let old = self.s.m.bin(c, Bin::And, old, keep);
+                    let x = self.s.m.bin(c, Bin::Or, old, shifted);
+                    self.write(inst, Reg::V(reg), x, guard);
+                    if guard.is_none()
+                        && let Some(new) = inst.write(Reg::V(reg))
+                    {
+                        let mut pair = old_val.and_then(|o| self.f16_vals.get(&o).copied()).unwrap_or([None, None]);
+                        pair[usize::from(hi_dst)] = Some(h_val);
+                        self.f16_vals.insert(new, pair);
+                    }
+                    return Ok(());
+                }
                 let old = match inst.read(Reg::V(reg)) {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
@@ -978,9 +1033,36 @@ impl Lower<'_> {
                     let r = self.s.m.select(c, cond, bb, a);
                     return float(self, r);
                 }
+                let src_pair = |l: &Self, idx: usize| -> Option<[Option<V>; 2]> {
+                    let r = match v.src.get(idx) {
+                        Some(&Operand::Vector { reg, .. }) => Reg::V(reg),
+                        Some(&Operand::Scalar { code, .. }) => Reg::S(code),
+                        _ => return None,
+                    };
+                    l.f16_vals.get(&inst.read(r)?).copied()
+                };
+                let p0 = src_pair(self, 0);
+                let p1 = src_pair(self, 1);
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                int(self, r)?;
+                if guard.is_none()
+                    && Self::sdwa_dst(inst).is_none()
+                    && let (Some(p0), Some(p1)) = (p0, p1)
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && let Some(new) = inst.write(Reg::V(reg))
+                {
+                    let mut out = [None, None];
+                    for k in 0..2 {
+                        if let (Some(h0), Some(h1)) = (p0[k], p1[k]) {
+                            out[k] = Some(self.s.m.select(c, cond, h1, h0));
+                        }
+                    }
+                    if out[0].is_some() || out[1].is_some() {
+                        self.f16_vals.insert(new, out);
+                    }
+                }
+                Ok(())
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
             | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -2853,7 +2935,11 @@ impl Lower<'_> {
             }
             "f32" | "f16" => {
                 let (a, b) = if ty == "f16" {
-                    (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
+                    if self.native_f16_on() {
+                        (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?)
+                    } else {
+                        (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
+                    }
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };

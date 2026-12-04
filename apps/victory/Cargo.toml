@@ -13,6 +13,7 @@ victory-pe.workspace = true
 victory-loader.workspace = true
 victory-recomp.workspace = true
 victory-hle.workspace = true
+victory-replay = { workspace = true, optional = true }
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
 anyhow.workspace = true
@@ -56,6 +57,7 @@ tempfile.workspace = true
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
+    "dep:victory-replay",
     "victory-core/diagnostics",
     "victory-hle/diagnostics",
     "victory-loader/diagnostics",

@@ -53,7 +53,7 @@ use hlsl_ext::SOURCE_EXT;
 /// or water. Each has its own live toggle (`VICTORY_REFLECT_STANDIN`,
 /// `VICTORY_REFLECT_GLASS`, `VICTORY_REFLECT_WATER`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ReflectTarget {
+pub enum ReflectTarget {
     Opaque,
     Glass,
     Water,
@@ -62,15 +62,15 @@ pub(crate) enum ReflectTarget {
 /// Which reflection resolve ran: the output slots it may write and the depth
 /// SRV it reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ReflectKind {
-    pub(crate) target: ReflectTarget,
-    pub(crate) slots: [(u8, u32); 2],
-    pub(crate) depth: (u8, u32),
+pub struct ReflectKind {
+    pub target: ReflectTarget,
+    pub slots: [(u8, u32); 2],
+    pub depth: (u8, u32),
 }
 
 /// Which part of the indirect lighting a compute program plays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Role {
+pub enum Role {
     /// Captures the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`).
     Radiance,
     /// Evaluates missed ScreenProbe GI rays (`CS_ScreenProbe_RayMiss`): cleans
@@ -124,7 +124,7 @@ impl Role {
 }
 
 /// The program's part in this, by its name in the container.
-pub(crate) fn role(container: &[u8]) -> Option<Role> {
+pub fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     if has(b"CS_ScreenProbes_TemporalResolve_CB") {
         Some(Role::Resolve { cb: true })
@@ -186,7 +186,7 @@ pub(crate) const ROUGH_SPEC_CB: (u8, u32) = (1, 168);
 pub(crate) const RAW_LIGHT: (u8, u32) = (1, 120);
 pub(crate) const RAW_LIGHT_CB: (u8, u32) = (1, 128);
 /// Scene Depth SRV (`R32_FLOAT`, `t59`) in `CS_ScreenProbes_TemporalResolve*`.
-pub(crate) const DEPTH: (u8, u32) = (0, 688);
+pub const DEPTH: (u8, u32) = (0, 688);
 /// Scene Stencil SRV (`X32_TYPELESS_G8X24_UINT`, `t213`, bit 3 `0x08` = `IS_INTERIOR`).
 pub(crate) const STENCIL: (u8, u32) = (0, 464);
 /// GBuffer World Normal SRV (`t397`, 12+12-bit octahedral packed in RGB8 unorm).
@@ -203,10 +203,10 @@ pub(crate) const REFLECTED_1: [(u8, u32); 2] = [(1, 136), (1, 152)];
 pub(crate) const REFLECTED_PLAIN: [(u8, u32); 2] = [(1, 120), (1, 136)];
 pub(crate) const REFLECTED_ALPHA_PLAIN: [(u8, u32); 2] = [(1, 80), (1, 88)];
 pub(crate) const REFLECTED_WATER_PLAIN: [(u8, u32); 2] = [(1, 80), (1, 88)];
-pub(crate) const REFLECT_DEPTH: (u8, u32) = (0, 752);
+pub const REFLECT_DEPTH: (u8, u32) = (0, 752);
 pub(crate) const WATER_DEPTH: (u8, u32) = (1, 32);
 /// Sky probe cube SRV (`R9G9B9E5`, 6 slices) in `CS_RayMiss`.
-pub(crate) const SKY_PROBE: (u8, u32) = (0, 832);
+pub const SKY_PROBE: (u8, u32) = (0, 832);
 /// 288-byte view constants SRVs in table 1.
 pub(crate) const VIEW_RESOLVE: (u8, u32) = (1, 0);
 pub(crate) const VIEW_PROBE_RAYMISS: (u8, u32) = (1, 72);
@@ -627,12 +627,12 @@ fn shade() -> [f32; 2] {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
-pub(crate) const POINTS_GROUPS: [u32; 3] = [160u32.div_ceil(8), 90u32.div_ceil(8), 1];
-pub(crate) const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
+pub const POINTS_GROUPS: [u32; 3] = [160u32.div_ceil(8), 90u32.div_ceil(8), 1];
+pub const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
 const CACHED_W: u32 = 640;
 const CACHED_H: u32 = 360;
 const EXTRA_BYTES: u64 = 1152 + (CACHED_W as u64) * (CACHED_H as u64) * 4;
-pub(crate) const CELLS_AT: u32 = CELLS as u32;
+pub const CELLS_AT: u32 = CELLS as u32;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -747,7 +747,7 @@ fn pipelines<const N: usize>(
 
 /// Offline frame replayer reflection pipelines (`RS`).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn reflect_pipelines(
+pub fn reflect_pipelines(
     device: &ID3D12Device,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)> {
     let (root, [sky, mirror]) = pipelines(device, [("SKY", s!("sky_share")), ("MIRROR", s!("mirror"))])?;
@@ -756,7 +756,7 @@ pub(crate) fn reflect_pipelines(
 
 /// Offline frame replayer diffuse pipelines (`RS`).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn ambient_pipelines(
+pub fn ambient_pipelines(
     device: &ID3D12Device,
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; 7])> {
     pipelines(device, [
@@ -771,11 +771,11 @@ pub(crate) fn ambient_pipelines(
 }
 
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) const TITLE_AT: usize = 192;
+pub const TITLE_AT: usize = 192;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) const SCALE_AT: usize = 200;
+pub const SCALE_AT: usize = 200;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) const PROBE_AT: usize = 208;
+pub const PROBE_AT: usize = 208;
 
 #[cfg(test)]
 pub(crate) fn reflect_words(level: f32, most: f32, least: f32, size: [u32; 2]) -> [u32; 15] {
@@ -783,7 +783,7 @@ pub(crate) fn reflect_words(level: f32, most: f32, least: f32, size: [u32; 2]) -
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reflect_words_gated(
+pub fn reflect_words_gated(
     level: f32,
     most: f32,
     least: f32,
@@ -992,7 +992,7 @@ pub(crate) struct Views {
 
 /// Runs the appropriate no-RT stand-in pass(es) immediately after the title's
 /// compute dispatch of `role`.
-pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
         return false;

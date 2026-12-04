@@ -752,6 +752,8 @@ pub struct Player {
     frequency: f64,
     objects: HashMap<u32, Object>,
     _heaps: HashMap<u32, ID3D12Heap>,
+    /// The heaps whose tiles reserved resources have ([`map_tiles`]).
+    _tile_heaps: Vec<ID3D12Heap>,
     roots: HashMap<u32, ID3D12RootSignature>,
     pipelines: HashMap<u32, ID3D12PipelineState>,
     signatures: HashMap<u32, ID3D12CommandSignature>,
@@ -856,6 +858,7 @@ impl Player {
             frequency,
             objects: HashMap::new(),
             _heaps: HashMap::new(),
+            _tile_heaps: Vec::new(),
             roots: HashMap::new(),
             pipelines: HashMap::new(),
             signatures: HashMap::new(),
@@ -1001,6 +1004,23 @@ impl Player {
         if unknown > 0 {
             self.note(format!(
                 "{unknown} root views name memory in no known buffer: they are null in the replay"
+            ));
+        }
+        let views = self
+            .commands
+            .iter()
+            .flatten()
+            .map(|c| match c {
+                Cmd::VertexBuffers { views: Some(all), .. } => {
+                    all.iter().filter(|(va, _, _)| matches!(va, Va::Unknown { .. })).count()
+                }
+                Cmd::IndexBuffer { view: Some((Va::Unknown { .. }, _, _)) } => 1,
+                _ => 0,
+            })
+            .sum::<usize>();
+        if views > 0 {
+            self.note(format!(
+                "{views} vertex or index buffer views name memory in no known buffer: they are empty in the replay (read as zeros)"
             ));
         }
         // Arguments of indirect calls that are addresses: the replay's
@@ -1173,10 +1193,29 @@ impl Player {
                             &mut made,
                         )
                     }
+                    Place::Reserved { .. } => self.device.CreateReservedResource(
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        clear,
+                        &mut made,
+                    ),
                 }
             };
             match (result, made) {
                 (Ok(()), Some(res)) => {
+                    if let Place::Reserved { regions } = &r.place {
+                        match map_tiles(&self.device, &self.worker.queue, &res, regions, is_buffer)
+                        {
+                            Ok(heaps) => self._tile_heaps.extend(heaps),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "tiles of reserved resource {} not mapped: {e:?}",
+                                    r.id
+                                );
+                                failed += 1;
+                            }
+                        }
+                    }
                     // SAFETY: a live resource.
                     let va = if is_buffer {
                         unsafe { res.GetGPUVirtualAddress() }
@@ -3515,10 +3554,14 @@ impl Player {
                 Cmd::IndexBuffer { view } => {
                     let v = view
                         .as_ref()
-                        .map(|(va, size, format)| D3D12_INDEX_BUFFER_VIEW {
-                            BufferLocation: self.va(va),
-                            SizeInBytes: *size,
-                            Format: DXGI_FORMAT(*format),
+                        .map(|(va, size, format)| {
+                            let at = self.va(va);
+                            D3D12_INDEX_BUFFER_VIEW {
+                                BufferLocation: at,
+                                // (Of memory in no buffer: none, read as zeros.)
+                                SizeInBytes: empty_unless(at, *size),
+                                Format: DXGI_FORMAT(*format),
+                            }
                         });
                     l.IASetIndexBuffer(v.as_ref().map(|v| v as *const _));
                 }
@@ -3530,10 +3573,18 @@ impl Player {
                     Some(views) => {
                         let all: Vec<D3D12_VERTEX_BUFFER_VIEW> = views
                             .iter()
-                            .map(|(va, size, stride)| D3D12_VERTEX_BUFFER_VIEW {
-                                BufferLocation: self.va(va),
-                                SizeInBytes: *size,
-                                StrideInBytes: *stride,
+                            .map(|(va, size, stride)| {
+                                let at = self.va(va);
+                                // A view of memory in no buffer the capture has
+                                // (made where the recorder did not see it) is an
+                                // empty one, which reads zeros. With its size and
+                                // no address, the card read from address 0 and
+                                // stopped (capture-17, the grass trail map).
+                                D3D12_VERTEX_BUFFER_VIEW {
+                                    BufferLocation: at,
+                                    SizeInBytes: empty_unless(at, *size),
+                                    StrideInBytes: empty_unless(at, *stride),
+                                }
                             })
                             .collect();
                         l.IASetVertexBuffers(*start, Some(&all));
@@ -4392,6 +4443,106 @@ fn heap_flags(recorded: i32) -> D3D12_HEAP_FLAGS {
     D3D12_HEAP_FLAGS(recorded & !drop)
 }
 
+/// Maps the tiles of a reserved resource as the capture has them
+/// (`Place::Reserved`): each region in the order the host mapped it, a
+/// mapped one to a heap of its own (in the card's memory, as the host's are),
+/// an unmapped one to none. The queue then has the mappings ahead of the
+/// copies of the capture's contents. The heaps, to be kept while the
+/// resource lives.
+fn map_tiles(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    res: &ID3D12Resource,
+    regions: &[[u32; 10]],
+    is_buffer: bool,
+) -> Result<Vec<ID3D12Heap>> {
+    const TILE: u64 = 65536;
+    // SAFETY: a live resource.
+    let flags = unsafe { res.GetDesc() }.Flags;
+    let only = if is_buffer {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+    } else if (flags.0
+        & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0))
+        != 0
+    {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
+    } else {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+    };
+    let mut heaps = Vec::new();
+    for &[sub, x, y, z, tiles, use_box, width, height, depth, unmapped] in regions {
+        if tiles == 0 {
+            continue;
+        }
+        let at = D3D12_TILED_RESOURCE_COORDINATE {
+            X: x,
+            Y: y,
+            Z: z,
+            Subresource: sub,
+        };
+        let size = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles,
+            UseBox: (use_box != 0).into(),
+            Width: width,
+            Height: height as u16,
+            Depth: depth as u16,
+        };
+        if unmapped != 0 {
+            let null = D3D12_TILE_RANGE_FLAG_NULL;
+            // SAFETY: a live reserved resource; one region, one range.
+            unsafe {
+                queue.UpdateTileMappings(
+                    res,
+                    1,
+                    Some(&at),
+                    Some(&size),
+                    None::<&ID3D12Heap>,
+                    1,
+                    Some(&null),
+                    None,
+                    None,
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            continue;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: u64::from(tiles) * TILE,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: TILE,
+            Flags: only,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+            .with_context(|| format!("a heap of {tiles} tiles"))?;
+        let heap = heap.ok_or_else(|| anyhow!("no heap of {tiles} tiles"))?;
+        let none = D3D12_TILE_RANGE_FLAG_NONE;
+        let start = 0u32;
+        // SAFETY: a live reserved resource and a heap of `tiles` tiles; one
+        // region, one range that covers it.
+        unsafe {
+            queue.UpdateTileMappings(
+                res,
+                1,
+                Some(&at),
+                Some(&size),
+                Some(&heap),
+                1,
+                Some(&none),
+                Some(&start),
+                Some(&tiles),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        heaps.push(heap);
+    }
+    Ok(heaps)
+}
+
 /// Copies a resource into its copy to restore from (`save`), or back. A
 /// texture's copy in `flat` is a buffer of its subresources as
 /// `GetCopyableFootprints` lays them out.
@@ -4530,9 +4681,20 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
         .collect()
 }
 
+/// `value` for a view of memory at `at`; 0 for one of no memory (an empty view).
+fn empty_unless(at: u64, value: u32) -> u32 {
+    if at == 0 { 0 } else { value }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_of_no_memory_is_empty() {
+        assert_eq!(empty_unless(0, 4080), 0);
+        assert_eq!(empty_unless(0x1_0000, 4080), 4080);
+    }
 
     #[test]
     fn programs_are_named() {

@@ -66,6 +66,9 @@ pub const EXPECTED_PRESET1: [u8; PRESET_LEN] = [
 pub enum Preset {
     Balanced,
     Performance,
+    /// Minimal ScreenProbe / RT overhead when `VICTORY_BVH_BUILDER=0` (ambient
+    /// stand-in supplies lighting, so RT trace/binning/probe work is wasted).
+    NoRt,
 }
 
 impl Preset {
@@ -73,6 +76,7 @@ impl Preset {
         match self {
             Preset::Balanced => "balanced",
             Preset::Performance => "performance",
+            Preset::NoRt => "nort",
         }
     }
 
@@ -85,7 +89,7 @@ impl Preset {
         let put_f32 = |buf: &mut [u8; PRESET_LEN], off: usize, v: f32| {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
         };
-        // Both profiles halve screen probes per tile (+0x04: 4 -> 2) and GI budget (+0x40: 24 -> 12).
+        // Both RT profiles halve screen probes per tile (+0x04: 4 -> 2) and GI budget (+0x40: 24 -> 12).
         put_u32(&mut out, 0x04, 2);
         put_u32(&mut out, 0x40, 12);
         match self {
@@ -102,8 +106,8 @@ impl Preset {
                 }
             }
             Preset::Performance => {
-                // Cut ScreenProbe rays to 35% (+0x08: 1.0 -> 0.35) and drop RT
-                // VBuffer / Reflection / Alpha targets from half-res (1) to quarter-res (2).
+                // Cut ScreenProbe rays (+0x08: 1.0 -> 0.35) and drop RT VBuffer /
+                // Reflection / Alpha targets from half-res (1) to quarter-res (2).
                 // Also apply tighter glossy cutoff [0.15, 0.25], P0 specular ramps,
                 // P0 extra-subpass flags off, and P0's smaller GI cache tier (5 -> 3).
                 put_f32(&mut out, 0x08, 0.35);
@@ -127,16 +131,36 @@ impl Preset {
                 }
                 put_u32(&mut out, 0xf8, 3);
             }
+            Preset::NoRt => {
+                // When VICTORY_BVH_BUILDER=0, keep stock half-res reflection targets
+                // (+0x20/+0x24/+0x28 = 1) and Opaque/Water/Alpha reflection flags
+                // (+0xbc/+0xbd/+0xbe = 1) so SSR and water temporal resolve stay
+                // aligned. Keep enough ScreenProbe screen-space traces (+0x04=2
+                // layers/tile, +0x08=0.25 rays, +0x40=8 budget) so screen-space
+                // GI bounce and denoising stay clean without fireflies, while
+                // disabling RT shadow subpasses (+0xbf/+0xc0 = 0), zeroing far
+                // BVH trace distances, and shrinking the GI cache tier (5 -> 3).
+                put_u32(&mut out, 0x04, 2);
+                put_f32(&mut out, 0x08, 0.25);
+                put_u32(&mut out, 0x40, 8);
+                out[0xbf] = 0;
+                out[0xc0] = 0;
+                for off in [0xdc, 0xe0, 0xe4] {
+                    put_f32(&mut out, off, 0.0);
+                }
+                put_u32(&mut out, 0xf8, 3);
+            }
         }
         out
     }
 }
 
-/// Parses `VICTORY_RT_PRESET` (`balanced` / `performance`; unset, `0`, `off`, `stock`: `None`).
+/// Parses `VICTORY_RT_PRESET` (`balanced` / `performance` / `nort`; unset, `0`, `off`, `stock`: `None`).
 pub fn parse(set: Option<&str>) -> Option<Preset> {
     match set.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("balanced" | "1") => Some(Preset::Balanced),
         Some("performance" | "perf" | "2") => Some(Preset::Performance),
+        Some("nort" | "no_rt" | "minimal" | "3") => Some(Preset::NoRt),
         _ => None,
     }
 }
@@ -280,6 +304,17 @@ mod tests {
         assert_eq!(perf[0xbc..=0xc0], [0, 0, 0, 0, 0]);
         assert_eq!(f32_at(&perf, 0xdc), 0.0);
         assert_eq!(u32_at(&perf, 0xf8), 3);
+
+        let nort = Preset::NoRt.bytes();
+        assert_eq!(u32_at(&nort, 0x04), 2);
+        assert_eq!(f32_at(&nort, 0x08), 0.25);
+        assert_eq!(u32_at(&nort, 0x20), 1);
+        assert_eq!(u32_at(&nort, 0x24), 1);
+        assert_eq!(u32_at(&nort, 0x28), 1);
+        assert_eq!(u32_at(&nort, 0x40), 8);
+        assert_eq!(nort[0xbc..=0xc0], [1, 1, 1, 0, 0]);
+        assert_eq!(f32_at(&nort, 0xdc), 0.0);
+        assert_eq!(u32_at(&nort, 0xf8), 3);
     }
 
     #[cfg(windows)]

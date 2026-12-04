@@ -59,10 +59,10 @@ impl Coming {
     }
 }
 
-/// Whether what the pass finds goes to the first list of a frame that picks
-/// views from the heap, in the order of the submissions.
-pub(crate) fn sweep_first() -> bool {
-    crate::toggled!("VICTORY_SWEEP_FIRST")
+/// What the heap pass finds goes to the first list of a frame that picks
+/// views from the heap, in submission order.
+pub(crate) const fn sweep_first() -> bool {
+    true
 }
 
 type Key = (usize, u64, u64);
@@ -182,9 +182,8 @@ pub(super) fn log(frames: f64) {
     }
 }
 
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PASS_ASIDE").is_none_or(|v| v != "0"))
+pub(crate) const fn on() -> bool {
+    true
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -223,28 +222,10 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
     coming
 }
 
-/// The texture side of the pass over the heap's views (`crate::draw`
-/// `texture_pass`) on a thread of its own, "victory-textures"
-/// (`VICTORY_HEAP_TEXTURES_ASIDE`, on; it takes effect with
-/// `VICTORY_UPLOAD_AHEAD=1` and `VICTORY_SHOW_AFTER=1`, which `scripts\play.ps1`
-/// sets; `=0`: on the thread that records the list, as before).
-///
-/// The pass made host textures and their staging and recorded their uploads
-/// into the list of whichever recording thread first bound the heap in a
-/// frame: 36 ms of that thread a frame on the first visit to an area (2 ms on
-/// the second), its list and every list submitted behind it waiting (play
-/// 2026-11-27 02:55, 72-182 ms frames against 35-37 there on the return).
-/// Here the recording thread only asks for a pass and goes on: no list waits
-/// for it. What the thread makes is uploaded by the copy queue of the uploads
-/// ahead (`crate::texture::ahead`), and the slot shows it once that copy has
-/// run (`HostHeap::texture_slot_show_ahead`); until then the lists read what
-/// the slot shows now, as they did for a slot not uploaded yet. What needs a
-/// list (a texture lists have used already, one read through tables, one the
-/// copy queue turns down) is handed back ([`Handed`]) and recorded by the
-/// next lists, a few milliseconds at a time.
-pub(crate) fn textures_switch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES_ASIDE").is_none_or(|v| v != "0"))
+/// The texture pass runs on its own thread (`victory-textures`) alongside list
+/// recording whenever `VICTORY_UPLOAD_AHEAD` is enabled.
+pub(crate) const fn textures_switch() -> bool {
+    true
 }
 
 /// What a slot handed back to the lists by the texture pass beside them

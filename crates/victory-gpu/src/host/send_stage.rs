@@ -69,8 +69,18 @@ pub(super) fn on() -> bool {
     })
 }
 
+/// Deferred `card_before` sync work executed on `victory-send` before the
+/// submission's lists, avoiding a `send_stage::drain()` stall on `victory-submit`.
+pub(super) struct PreSync {
+    pub(super) up_wait: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>,
+    pub(super) sync: Option<ID3D12CommandList>,
+    pub(super) sent_as: u64,
+}
+
 /// What is left of a submission once it is prepared.
 pub(super) struct Job {
+    /// Deferred card-copy sync list + optional up-queue fence wait.
+    pub(super) pre_sync: Option<PreSync>,
     /// The round of the heaps' records the lists need; waited for first.
     pub(super) heaps: crate::descriptor::SyncedHeaps,
     /// `crate::port_journal::on()` when it was begun.
@@ -78,6 +88,9 @@ pub(super) struct Job {
     /// The textures made since the last submission, whose waiting slots are
     /// made before the lists run (`crate::descriptor::take_made_late`).
     pub(super) made: Vec<usize>,
+    /// Deferred prelude recordings `(index_in_lists, plan)` recorded on
+    /// `victory-send` in parallel with `heaps` before `ExecuteCommandLists`.
+    pub(super) preludes: Vec<(usize, super::PreludePlan)>,
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where a part begins in `lists`: each goes in a call of its own.
     pub(super) cuts: Vec<usize>,
@@ -86,6 +99,27 @@ pub(super) struct Job {
     /// For the timeline.
     #[cfg(feature = "diagnostics")]
     pub(super) stamp: Option<usize>,
+}
+
+/// Prefill upload buffers created while recording preludes on `victory-send`,
+/// kept alive until their submission finishes on the card.
+struct KeptPrefills(VecDeque<(u64, Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>)>);
+// SAFETY: D3D12 resources are free-threaded; guarded by mutex.
+unsafe impl Send for KeptPrefills {}
+
+static PRELUDE_KEPT: Mutex<KeptPrefills> = Mutex::new(KeptPrefills(VecDeque::new()));
+
+fn release_prefills() {
+    let finished = super::FINISHED.load(Ordering::Acquire);
+    let mut done = Vec::new();
+    let mut kept = PRELUDE_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    while kept.0.front().is_some_and(|(s, _)| *s <= finished) {
+        if let Some((_, res)) = kept.0.pop_front() {
+            done.push(res);
+        }
+    }
+    drop(kept);
+    drop(done);
 }
 
 // SAFETY: D3D12 lists (free-threaded), closed, which nothing records into
@@ -212,22 +246,59 @@ fn worker() {
         let landing = std::time::Instant::now();
         let _landing = crate::timeline::span("send stage: landed lists reset and given back");
         super::land();
+        release_prefills();
         STATS[4].fetch_add(landing.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
 fn send(host: &super::Host, job: Job) {
     let Job {
+        pre_sync,
         heaps,
         heaps_on,
         made,
-        lists,
+        preludes,
+        mut lists,
         cuts,
         value,
         #[cfg(feature = "diagnostics")]
         stamp,
     } = job;
     STATS[0].fetch_add(1, Ordering::Relaxed);
+    // Submit deferred `card_before` sync work first (previous submission is
+    // already on the queue) so the GPU starts shadow uploads + hashes while
+    // we record preludes and wait for `heaps`.
+    if let Some(pre) = pre_sync {
+        let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((fence, val)) = pre.up_wait {
+            // SAFETY: a fence of ours that the copy queue signals.
+            if let Err(e) = unsafe { host.queue.Wait(&fence, val) } {
+                tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
+                // SAFETY: as above; a null event waits until the value is reached.
+                let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
+            }
+        }
+        if let Some(sync) = pre.sync {
+            // SAFETY: closed sync list; live buffers held by the flight's CardPlan.
+            unsafe { host.queue.ExecuteCommandLists(&[Some(sync)]) };
+        }
+        if pre.sent_as > 0 {
+            *order = (*order).max(pre.sent_as);
+        }
+        drop(order);
+    }
+    // Record deferred preludes before waiting on `heaps` so D3D12 prelude
+    // recording overlaps with the heaps round.
+    if !preludes.is_empty() {
+        let _rec = crate::timeline::span("send stage: recording preludes");
+        let mut kept = Vec::new();
+        for (idx, plan) in preludes {
+            lists[idx] = Some(plan.record_pooled(host, value, &mut |r| kept.push(r.clone())));
+        }
+        if !kept.is_empty() {
+            PRELUDE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.push_back((value, kept));
+        }
+    }
     let mut stage = crate::timeline::span("send stage: waiting for the heaps' records");
     let began = std::time::Instant::now();
     drop(heaps);

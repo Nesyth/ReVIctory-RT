@@ -25,17 +25,15 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
 };
 
-/// Whether preludes come from the pool (`VICTORY_PRELUDE_POOL`; `0`: not).
-/// Read once: a list's prelude is from one place for the whole run.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+/// Preludes always come from the shared pool.
+pub(crate) const fn on() -> bool {
+    true
 }
 
 /// Allocators and lists of submissions, by the submission's number.

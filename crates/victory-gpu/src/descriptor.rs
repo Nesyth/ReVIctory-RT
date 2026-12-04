@@ -105,16 +105,18 @@ impl Heap {
 
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
+    #[inline]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        let shift = increment_shift(self.desc.kind)?;
+        (index < self.desc.count).then(|| self.start + (u64::from(index) << shift))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 }
@@ -181,8 +183,7 @@ fn sync_on() -> bool {
 /// them (what a draw reads through a table it made itself, when recorded).
 #[cfg(windows)]
 fn sync_aside() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| sync_on() && std::env::var_os("VICTORY_HEAP_SYNC_ASIDE").is_none_or(|v| v != "0"))
+    sync_on()
 }
 
 /// How long that thread waits for a submission before it makes a round of its
@@ -400,9 +401,11 @@ impl Drop for SyncedHeaps {
 /// slots a frame in the world of the title this fork works on, against a
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
-/// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+/// `VICTORY_HEAP_SYNC=0`: no pages are synced, as before; idle-view eviction
+/// still runs. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    maybe_sweep_idle_views();
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
@@ -571,7 +574,10 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if check && !crate::port_descriptors::was_taken_in_check(&taken_in_check, index) {
+                    if check
+                        && !crate::port_descriptors::was_taken_in_check(&taken_in_check, index)
+                        && !(word(0) == VIEW_TAG && (word(2) >> KIND_SHIFT) == CONSTANT)
+                    {
                         // Renderer port #2's fallback: what no mark told of.
                         crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
                     }
@@ -690,13 +696,8 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// against 13.3, the submitting thread's wait for it 2.0 ms against 2.2-2.6;
 /// the picture the same).
 #[cfg(windows)]
-fn sync_in_place() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SYNC_IN_PLACE") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_none_or(|v| v != "0"))
+const fn sync_in_place() -> bool {
+    true
 }
 
 /// Of [`sync_heaps`]'s page jobs since the last frame line, on all threads:
@@ -862,10 +863,6 @@ fn changed_slots(
 /// dropped, as before.
 #[cfg(windows)]
 pub(crate) fn lent_heap() -> Option<usize> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
-        return None;
-    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
@@ -1043,8 +1040,16 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth, and the console's unbounded samplers, sized as samplers).
+#[inline]
 fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128, 16].get(kind as usize).copied()
+}
+
+/// Log2 of [`increment`] so `Heap::index` / `Heap::handle` use 1-cycle shifts
+/// instead of runtime 64-bit integer division (~300k calls/frame).
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5u32, 4, 7, 7, 4].get(kind as usize).copied()
 }
 
 /// The console's heap type 4: samplers without a size limit (GDK gen9).
@@ -1160,7 +1165,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1195,6 +1200,36 @@ impl View {
     }
 }
 
+/// A single slot in [`Views::list`].
+struct ViewEntry {
+    view: View,
+    generation: u32,
+    /// Last frame this entry was written or looked up; updated atomically
+    /// under the read lock so hot lookups never contend for a write lock.
+    last_used: std::sync::atomic::AtomicU64,
+    /// False while the slot sits in [`Views::free`].
+    live: bool,
+}
+
+impl ViewEntry {
+    fn new(view: View, generation: u32, frame: u64) -> Self {
+        Self {
+            view,
+            generation,
+            last_used: std::sync::atomic::AtomicU64::new(frame),
+            live: true,
+        }
+    }
+
+    #[inline]
+    fn touch(&self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.last_used.load(Relaxed) != frame {
+            self.last_used.store(frame, Relaxed);
+        }
+    }
+}
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -1216,30 +1251,53 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
-/// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
+///
+/// Entries without a resource object that still reach the table (shapes
+/// past [`PLACED_SHAPE_CAP`], or constant views that do not fit inline)
+/// are retired after [`IDLE_EVICT_FRAMES`] unused frames, so the table is
+/// bounded as well.
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    /// Each entry's view, generation and last-used frame.
+    list: Vec<ViewEntry>,
+    index: std::collections::HashMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: std::collections::HashMap<Shape, u32>,
+    /// Maximum number of placed-view shapes kept inline before overflowing
+    /// into the evictable table.
+    shape_cap: usize,
+    /// Cursor for sliced idle-eviction sweeps across `list`.
+    sweep_cursor: usize,
+    /// Last frame a sweep slice ran.
+    last_sweep_frame: u64,
+}
+
+impl Views {
+    fn with_shape_cap(shape_cap: usize) -> Self {
+        Self {
+            list: Vec::new(),
+            index: std::collections::HashMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: std::collections::HashMap::new(),
+            shape_cap: shape_cap.min(SHAPES),
+            sweep_cursor: 0,
+            last_sweep_frame: 0,
+        }
+    }
 }
 
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+/// or shape), idle eviction, and a released resource take it alone.
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    let cap = if view_evict_on() { PLACED_SHAPE_CAP } else { SHAPES };
+    std::sync::RwLock::new(Views::with_shape_cap(cap))
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1260,6 +1318,20 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+/// Bounded cap on inline placed-view shapes so long sessions cannot grow
+/// `shapes` / `shape_index` without bound; shapes past this cap overflow
+/// into the evictable table.
+const PLACED_SHAPE_CAP: usize = 262_144;
+/// Idle frame age before a resource-less table entry (`View::Placed` or
+/// `View::Constant`) is retired and its slot recycled (~60 s at 30 FPS).
+const IDLE_EVICT_FRAMES: u64 = 1_800;
+/// Minimum table size before periodic or on-insert idle eviction runs.
+const EVICT_HIGH_WATER: usize = 65_536;
+/// Minimum/maximum table entries inspected per sliced idle-eviction sweep.
+const SWEEP_SLICE: usize = 4_096;
+const SWEEP_SLICE_MAX: usize = 32_768;
+/// Minimum frames between periodic background sweep slices in `sync_heaps`.
+const SWEEP_PERIOD_FRAMES: u64 = 4;
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -1267,11 +1339,18 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// Whether constant buffer views and views of placed memory are named whole
-/// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
-/// makes every view a table entry, as before.
-fn inline() -> bool {
+/// in their records ([`Views`]). Always enabled.
+const fn inline() -> bool {
+    true
+}
+
+/// Whether the bounded placed-view shape cap and idle eviction are active
+/// (`VICTORY_VIEW_EVICT=1`: enable; off by default because retiring static
+/// title slots can cause objects to flash/cull). Resource-backed views and
+/// samplers are never evicted.
+fn view_evict_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EVICT").is_some_and(|v| v == "1"))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1371,6 +1450,17 @@ fn constant_of(i: u32, generation: u32) -> View {
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+/// Fast-path inline decode of a constant buffer view's byte size from its 3
+/// record words without touching `VIEWS` (`None` if not an inline CBV record).
+pub(crate) fn inline_constant_size([tag, i, generation]: [u32; 3]) -> Option<u32> {
+    if tag != VIEW_TAG || (generation >> KIND_SHIFT) != CONSTANT {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+    Some(if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 })
 }
 
 /// A placed view's shape and its address.
@@ -1500,7 +1590,7 @@ impl Views {
         if let Some(&at) = self.shape_index.get(&shape) {
             return Some(at);
         }
-        if self.shapes.len() >= SHAPES {
+        if self.shapes.len() >= self.shape_cap {
             return None;
         }
         let at = self.shapes.len() as u32;
@@ -1511,30 +1601,101 @@ impl Views {
     }
 
     /// The record words of `view` as a table entry, if it has one.
-    fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
+    fn entry_of(&self, view: &View, now: u64) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
-        Some([i, self.list[i as usize].1])
+        let slot = &self.list[i as usize];
+        slot.touch(now);
+        Some([i, slot.generation])
+    }
+
+    /// Look up table entry `i` at `generation`, touching `last_used` on a
+    /// hit. `None` once the entry is idle-retired or given to another view.
+    fn lookup_entry(&self, i: u32, generation: u32, now: u64) -> Option<View> {
+        let slot = self.list.get(i as usize)?;
+        if slot.live && slot.generation == generation {
+            slot.touch(now);
+            return Some(slot.view.clone());
+        }
+        None
+    }
+
+    /// Retire up to `slice` idle resource-less entries (`View::Placed` or
+    /// `View::Constant`) whose `last_used` is at least `idle_frames` old.
+    /// The generation grows so any stale record still naming the slot
+    /// resolves to `None`; the lock-free generation check is told at once.
+    fn evict_idle_slice(&mut self, now: u64, idle_frames: u64, slice: usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let len = self.list.len();
+        if len == 0 || slice == 0 {
+            return 0;
+        }
+        if self.sweep_cursor >= len {
+            self.sweep_cursor = 0;
+        }
+        let steps = slice.min(len);
+        let mut evicted = 0usize;
+        for _ in 0..steps {
+            let idx = self.sweep_cursor;
+            self.sweep_cursor += 1;
+            if self.sweep_cursor >= len {
+                self.sweep_cursor = 0;
+            }
+            let slot = &mut self.list[idx];
+            if !slot.live || !slot.view.is_evictable() {
+                continue;
+            }
+            let age = now.saturating_sub(slot.last_used.load(Relaxed));
+            if age < idle_frames {
+                continue;
+            }
+            if self.index.get(&slot.view) == Some(&(idx as u32)) {
+                self.index.remove(&slot.view);
+            }
+            let old_gen = slot.generation;
+            slot.live = false;
+            slot.generation = ((old_gen + 1) & GENERATIONS).max(1);
+            // (Readers without the lock see no view, as `forget` leaves it.)
+            publish_generation(idx as u32, 0);
+            self.free.push(idx as u32);
+            evicted += 1;
+        }
+        evicted
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
-    fn entry(&mut self, view: View) -> [u32; 2] {
+    fn entry(&mut self, view: View, now: u64) -> [u32; 2] {
         let i = match self.index.get(&view) {
-            Some(&i) => i,
+            Some(&i) => {
+                self.list[i as usize].touch(now);
+                i
+            }
             None => {
+                if view_evict_on()
+                    && self.free.is_empty()
+                    && self.list.len() >= EVICT_HIGH_WATER
+                    && self.last_sweep_frame != now
+                {
+                    self.last_sweep_frame = now;
+                    let slice = (self.list.len() / 64).clamp(SWEEP_SLICE, SWEEP_SLICE_MAX);
+                    self.evict_idle_slice(now, IDLE_EVICT_FRAMES, slice);
+                }
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        let slot = &mut self.list[i as usize];
+                        slot.view = view.clone();
+                        slot.touch(now);
+                        slot.live = true;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push(ViewEntry::new(view.clone(), 1, now));
                         self.list.len() as u32 - 1
                     }
                 };
                 // Only now, with the view in place, may readers without the
                 // lock take (i, generation) for it ([`view_at`]).
-                publish_generation(i, self.list[i as usize].1);
+                publish_generation(i, self.list[i as usize].generation);
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
@@ -1542,7 +1703,40 @@ impl Views {
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        [i, self.list[i as usize].generation]
+    }
+}
+
+/// Periodically sweeps a bounded slice of [`VIEWS`] from [`sync_heaps`] so
+/// idle placed/constant entries are recycled even when no new table entries
+/// are being allocated. One thread a sweep; a frame at most.
+#[cfg(windows)]
+fn maybe_sweep_idle_views() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if !view_evict_on() {
+        return;
+    }
+    static LAST_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let prev = LAST_SWEEP_FRAME.load(Relaxed);
+    if now.saturating_sub(prev) < SWEEP_PERIOD_FRAMES {
+        return;
+    }
+    if LAST_SWEEP_FRAME
+        .compare_exchange(prev, now, Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let len = views_read().list.len();
+    if len < EVICT_HIGH_WATER {
+        return;
+    }
+    let slice = (len / 64).clamp(SWEEP_SLICE, SWEEP_SLICE_MAX);
+    let mut views = views_write();
+    if views.last_sweep_frame != now {
+        views.last_sweep_frame = now;
+        views.evict_idle_slice(now, IDLE_EVICT_FRAMES, slice);
     }
 }
 
@@ -1582,11 +1776,12 @@ fn words_for(mut view: View) -> [u32; 2] {
             _ => {}
         }
     }
+    let now = crate::frame::current();
     // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(&view) {
+    if let Some(words) = views_read().entry_of(&view, now) {
         return words;
     }
-    views_write().entry(view)
+    views_write().entry(view, now)
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -1602,18 +1797,21 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// estimate: an entry of the table, and one of the index with its share of
 /// a tree node; the shapes likewise); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
-/// record, or all of them with `VICTORY_VIEW_INLINE=0`), the shapes of
+/// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
 /// start: constant buffer views, views of placed memory.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
-    let each = size_of::<(View, u32)>() as u64;
+    let each = size_of::<ViewEntry>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
+    for entry in &views.list {
+        if !entry.live {
+            continue;
+        }
+        match &entry.view {
             View::Constant(..) => constants += 1,
             View::Placed(..) => placed += 1,
             _ => {}
@@ -1635,6 +1833,12 @@ pub(crate) fn views_kept() -> [u64; 8] {
 }
 
 impl View {
+    /// Whether this view has no owning resource object and may be retired by
+    /// idle eviction when stored in [`Views::list`].
+    fn is_evictable(&self) -> bool {
+        matches!(self, View::Placed(..) | View::Constant(..))
+    }
+
     /// The resource objects the view names.
     fn resources(&self) -> [usize; 2] {
         match *self {
@@ -1690,8 +1894,8 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64
 /// views are written once when they are made (most of them) stay as they
 /// were.
 #[cfg(windows)]
-fn waiting_again() -> bool {
-    crate::toggled!("VICTORY_WAITING_AGAIN")
+const fn waiting_again() -> bool {
+    true
 }
 
 /// Whether [`waiting_again`] also makes the host copy of a texture the host
@@ -1934,15 +2138,23 @@ pub(crate) fn forget(resource: usize) {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let slot = &views.list[i as usize];
+        // Idle eviction may have freed it since, for another view.
+        if !slot.live {
+            continue;
+        }
+        let view = slot.view.clone();
+        let generation = slot.generation;
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
+        let slot = &mut views.list[i as usize];
+        slot.live = false;
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        slot.generation = ((generation + 1) & GENERATIONS).max(1);
         // Kept views of it stop being taken ([`view_at`]); the entry is
         // published again when it holds a view once more.
         publish_generation(i, 0);
@@ -1968,15 +2180,18 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         0 => {
             let key = u64::from(i) << 32 | u64::from(generation);
             let current = || generation_of(i) == Some(generation);
-            if let Some(view) = kept_view(key, current) {
+            if let Some(view) = kept_view(key, current)
+                && !view.is_evictable()
+            {
                 return Some(view);
             }
-            let view = {
-                let views = views_read();
-                let (view, current) = views.list.get(i as usize)?;
-                (*current == generation).then(|| view.clone())?
-            };
-            keep_view(key, &view);
+            // An evictable view is never taken from the cache: a cached hit
+            // would not refresh its entry's `last_used`, so idle eviction
+            // could retire a view still being read. ([`lookup_entry`] touches.)
+            let view = views_read().lookup_entry(i, generation, crate::frame::current())?;
+            if !view.is_evictable() {
+                keep_view(key, &view);
+            }
             Some(view)
         }
         CONSTANT => Some(constant_of(i, generation)),
@@ -2733,7 +2948,7 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
+        let entries = || VIEWS.read().unwrap().list.iter().filter(|e| e.live && mine(&e.view)).count();
         let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
@@ -2874,5 +3089,101 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// Inline placed-view shapes are bounded: once the cap is reached, new
+    /// shapes overflow into the evictable table instead of growing the shape
+    /// list and its index for the rest of the run.
+    #[test]
+    fn placed_shapes_are_bounded() {
+        let mut views = Views::with_shape_cap(4);
+        let mut overflowed = Vec::new();
+        for n in 0..10u32 {
+            let mut resource = [0u32; 14];
+            resource[0] = n;
+            let mut desc = [0u32; 16];
+            let address = 0x1_0000_0000u64 + u64::from(n) * 0x1000;
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            let (shape, _) = shape_of(false, &resource, &desc);
+            let view = View::Placed(false, resource, desc);
+            match views.shape(shape) {
+                Some(at) => assert!(at < 4, "an inline shape below the cap"),
+                None => {
+                    let words = views.entry(view.clone(), 1);
+                    overflowed.push((words[0], words[1], view));
+                }
+            }
+        }
+        assert_eq!(views.shapes.len(), 4, "shapes capped at 4");
+        assert_eq!(views.list.len(), 6, "the other 6 overflowed into the table");
+        for (i, generation, expected) in overflowed {
+            assert_eq!(views.lookup_entry(i, generation, 2), Some(expected));
+        }
+    }
+
+    /// Idle placed/constant entries are retired a slice at a time, and their
+    /// slots reused; stale records of a retired entry resolve to nothing,
+    /// never to the view that took its slot.
+    #[test]
+    fn idle_eviction_retires_stale_views_and_reuses_slots() {
+        let mut views = Views::with_shape_cap(0);
+        let mut handles = Vec::new();
+        for n in 0..100u32 {
+            let mut resource = [0u32; 14];
+            resource[0] = 0x1000 + n;
+            let mut desc = [0u32; 16];
+            desc[0] = n;
+            let view = View::Placed(false, resource, desc);
+            let words = views.entry(view.clone(), 10);
+            handles.push((words, view));
+        }
+        assert_eq!(views.list.len(), 100);
+        // Keep the first 10 entries active at the idle horizon.
+        for ([i, generation], expected) in &handles[..10] {
+            assert_eq!(views.lookup_entry(*i, *generation, 1_800), Some(expected.clone()));
+        }
+        // Two 64-entry slices cover all 100 entries at frame 1_810.
+        let evicted = views.evict_idle_slice(1_810, IDLE_EVICT_FRAMES, 64)
+            + views.evict_idle_slice(1_810, IDLE_EVICT_FRAMES, 64);
+        assert_eq!(evicted, 90);
+        assert_eq!(views.free.len(), 90);
+        for ([i, generation], expected) in &handles[..10] {
+            assert_eq!(views.lookup_entry(*i, *generation, 1_811), Some(expected.clone()));
+        }
+        for ([i, generation], _) in &handles[10..] {
+            assert_eq!(views.lookup_entry(*i, *generation, 1_811), None, "a retired entry names nothing");
+        }
+        // Fresh views reuse the 90 freed slots without growing the table.
+        for n in 0..90u32 {
+            let mut resource = [0u32; 14];
+            resource[0] = 0x2000 + n;
+            let view = View::Placed(true, resource, [n; 16]);
+            let [i, generation] = views.entry(view.clone(), 1_812);
+            assert_eq!(views.lookup_entry(i, generation, 1_812), Some(view));
+        }
+        assert_eq!(views.list.len(), 100, "the table did not grow");
+        assert_eq!(views.free.len(), 0);
+        for ([i, generation], _) in &handles[10..] {
+            assert_eq!(views.lookup_entry(*i, *generation, 1_813), None, "stale after reuse");
+        }
+    }
+
+    /// Eviction only retires views without an owning resource: buffers,
+    /// textures, unordered access and samplers stay for the run.
+    #[test]
+    fn idle_eviction_never_retires_resource_views_or_samplers() {
+        let mut views = Views::with_shape_cap(0);
+        let srv = views.entry(View::Shader(0xdead_beef, None), 1);
+        let uav = views.entry(View::Unordered(0xdead_beef, 0, None), 1);
+        let sampler = views.entry(View::Sampler([1; 13]), 1);
+        let console_sampler = views.entry(View::ConsoleSampler([2; 27]), 1);
+        let constant = views.entry(View::Constant(0x1000, 256), 1);
+        let evicted = views.evict_idle_slice(10_000, IDLE_EVICT_FRAMES, 64);
+        assert_eq!(evicted, 1, "only the resource-less constant entry retired");
+        assert!(views.lookup_entry(srv[0], srv[1], 10_001).is_some());
+        assert!(views.lookup_entry(uav[0], uav[1], 10_001).is_some());
+        assert!(views.lookup_entry(sampler[0], sampler[1], 10_001).is_some());
+        assert!(views.lookup_entry(console_sampler[0], console_sampler[1], 10_001).is_some());
+        assert_eq!(views.lookup_entry(constant[0], constant[1], 10_001), None);
     }
 }

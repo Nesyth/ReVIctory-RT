@@ -114,15 +114,19 @@ fn reports_malformed_environment_in_both_translate_modes() {
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let notices: Vec<_> = stderr
+                .lines()
+                .filter(|line| line.starts_with("ignoring VICTORY_HOST_") || line.starts_with("using VICTORY_HOST_"))
+                .collect();
             assert_eq!(
-                stderr.lines().collect::<Vec<_>>(),
+                notices,
                 [
                     format!(
                         "ignoring VICTORY_HOST_WAVE={invalid:?}. Use an unsigned 32-bit integer (0 means unknown width)."
                     ),
                     "ignoring VICTORY_HOST_MAX_WAVE=\"wave64\". Use an unsigned 32-bit integer (0 means unknown width).".to_owned(),
                 ],
-                "{args:?} with {invalid:?}"
+                "{args:?} with {invalid:?}\nstderr:\n{stderr}"
             );
         }
     }

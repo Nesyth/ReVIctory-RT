@@ -46,6 +46,58 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
         "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
     ),
+    (
+        "bin/streamline/sl.interposer.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline interposer (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.common.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline common runtime (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.dlss.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Super Resolution plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.dlss_d.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Ray Reconstruction plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.dlss_g.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Frame Generation plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.nis.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NIS plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.pcl.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA PC Latency plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/sl.reflex.dll",
+        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA Reflex plugin (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/nvngx_dlss.dll",
+        "NVIDIA's signed NGX DLSS Super Resolution redistributable, not from the game (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/nvngx_dlssd.dll",
+        "NVIDIA's signed NGX DLSS Ray Reconstruction redistributable, not from the game (owner's decision, 2026-12-02)",
+    ),
+    (
+        "bin/streamline/nvngx_dlssg.dll",
+        "NVIDIA's signed NGX DLSS Frame Generation redistributable, not from the game (owner's decision, 2026-12-02)",
+    ),
+    (
+        "apps/victory/assets/background.jpg",
+        "Launcher UI background artwork, not from the game (owner's decision, 2026-12-04)",
+    ),
+    (
+        "apps/victory/assets/logo.png",
+        "Launcher UI emblem graphic, not from the game (owner's decision, 2026-12-04)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

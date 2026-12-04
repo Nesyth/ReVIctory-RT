@@ -52,9 +52,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// every vectored handler, and no lighter a wait for it: the emulation does no more than
 /// `pause` either, and the loop looks at its value again after it. On by default;
 /// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
-fn patches_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
+const fn patches_waits() -> bool {
+    true
 }
 
 /// What replaces the 3 bytes of a wait instruction.
@@ -71,13 +70,12 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
 /// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
 /// some kilobytes each; ten times what the wait instructions raised. On by default;
 /// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.
-fn patches_clzero() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
+const fn patches_clzero() -> bool {
+    true
 }
 
 /// `jmp rel32` at `at` to `to`, if it reaches.
-pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
+pub fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
     Some([0xe9, a, b, c, d])
@@ -111,10 +109,10 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
 
 /// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
-pub(crate) const STUBS_LEN: usize = 64 << 10;
+pub const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
-pub(crate) fn near(at: usize) -> Option<usize> {
+pub fn near(at: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
     let at = at & !0xffff;
     (0x10_0000..0x7000_0000).step_by(0x10_0000).flat_map(|d| [at.checked_sub(d), at.checked_add(d)]).flatten().find_map(|place| {

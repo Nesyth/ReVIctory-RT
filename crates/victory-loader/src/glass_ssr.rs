@@ -133,7 +133,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn patch_verifies_bytes_and_flips_mask_byte_only() {
-        let mut buf = vec![0x90u8; 64];
+        let mut buf = [0x90u8; 64];
         let at = 16usize;
         buf[at..at + EXPECTED.len()].copy_from_slice(&EXPECTED);
         assert_eq!(unsafe { apply(buf.as_ptr() as usize, buf.len()) }, Patched::Failed("outside the image"));

@@ -59,6 +59,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    super::samplers::use_folder(dir.clone());
     let _ = DIR.set(dir);
 }
 
@@ -268,24 +269,86 @@ enum Blob {
     Mapped(Mapped),
 }
 
+/// Whether a persisted host pipeline library blob was loaded at startup.
+pub(crate) fn has_loaded_blob() -> bool {
+    BLOB.load(Ordering::Relaxed) > 0
+}
+
+/// Filenames for `(library, next, slow)` in the pipeline cache directory.
+/// When `VICTORY_NVIDIA` is active, keys files by PCI `(vendor, device)` so
+/// switching between AMD and NVIDIA adapters never rejects or overwrites the
+/// other adapter's pipeline library. When `VICTORY_NVIDIA` is off, preserves
+/// the legacy shared filenames unchanged.
+fn library_names(nvidia_mode: bool, adapter_ids: Option<(u32, u32)>) -> (String, String, String) {
+    if !nvidia_mode {
+        return (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned());
+    }
+    match adapter_ids {
+        Some((vendor, device)) => (
+            format!("host-pipelines-{vendor:04x}-{device:04x}.bin"),
+            format!("host-pipelines-{vendor:04x}-{device:04x}.next"),
+            format!("slow-pipelines-{vendor:04x}-{device:04x}.txt"),
+        ),
+        None => (
+            "host-pipelines-nvidia.bin".to_owned(),
+            "host-pipelines-nvidia.next".to_owned(),
+            "slow-pipelines-nvidia.txt".to_owned(),
+        ),
+    }
+}
+
+fn current_adapter_ids() -> Option<(u32, u32)> {
+    let adapter = crate::host::host()?.adapter.as_ref()?;
+    // SAFETY: plain read-only DXGI adapter descriptor query.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    Some((desc.VendorId, desc.DeviceId))
+}
+
+fn active_names() -> &'static (String, String, String) {
+    static NAMES: OnceLock<(String, String, String)> = OnceLock::new();
+    NAMES.get_or_init(|| library_names(victory_shader::emit::nvidia_mode(), current_adapter_ids()))
+}
+
 impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
+    #[cfg(test)]
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        Self::of_names(dir, LIBRARY_FILE, NEXT_FILE, false).0
+    }
+
+    /// Loads `(file, next)` in `dir`; when `fallback_legacy` is true and the
+    /// adapter-keyed file does not exist yet, tries reading legacy
+    /// [`LIBRARY_FILE`] once (returning `migrated = true` so the next save
+    /// writes the adapter-keyed file without recompiling).
+    fn of_names(dir: &std::path::Path, file_name: &str, next_name: &str, fallback_legacy: bool) -> (Blob, bool) {
+        let path = dir.join(file_name);
+        let next = dir.join(next_name);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
-        if mapped()
-            && let Some(file) = Mapped::open(&path)
-        {
-            return Blob::Mapped(file);
+        let open_one = |p: &std::path::Path| -> Blob {
+            if mapped()
+                && let Some(file) = Mapped::open(p)
+            {
+                return Blob::Mapped(file);
+            }
+            match std::fs::read(p) {
+                Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+                _ => Blob::None,
+            }
+        };
+        let blob = open_one(&path);
+        if !blob.bytes().is_empty() {
+            return (blob, false);
         }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
+        if fallback_legacy && file_name != LIBRARY_FILE {
+            let legacy = open_one(&dir.join(LIBRARY_FILE));
+            if !legacy.bytes().is_empty() {
+                return (legacy, true);
+            }
         }
+        (Blob::None, false)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -325,6 +388,57 @@ pub(crate) fn call_of(thread: u32) -> Option<&'static str> {
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread is making under `VICTORY_NVIDIA` has
+    /// unprimed static samplers and must skip the pipeline library for this run.
+    static SKIP_STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Primed static sampler table indices baked into the NVIDIA library key.
+    static SAMPLER_PLACES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn static_sampler_policy(
+    nvidia_mode: bool,
+    samplers: bool,
+    places: Option<&[u32]>,
+    kept_override: Option<bool>,
+) -> (bool, String) {
+    if !nvidia_mode || !samplers {
+        return (false, String::new());
+    }
+    let kept = kept_override.unwrap_or(places.is_some());
+    let text = match places.filter(|_| kept) {
+        Some(places) => format!("static samplers at {places:?}"),
+        None => String::new(),
+    };
+    (!kept, text)
+}
+
+fn static_samplers_kept() -> Option<bool> {
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_STATIC_SAMPLERS").ok().map(|v| v.trim() == "1")
+    })
+}
+
+/// Guards a pipeline creation on the current thread with its static sampler
+/// priming state under `VICTORY_NVIDIA`. When `VICTORY_NVIDIA` is off, this is
+/// a no-op so non-NVIDIA library names and caching stay untouched.
+pub(crate) fn with_static_samplers(samplers: bool, places: Option<&[u32]>) -> StaticSamplers {
+    let (skip, text) = static_sampler_policy(
+        victory_shader::emit::nvidia_mode(),
+        samplers,
+        places,
+        static_samplers_kept(),
+    );
+    StaticSamplers(SKIP_STATIC_SAMPLERS.replace(skip), SAMPLER_PLACES.replace(text))
+}
+
+pub(crate) struct StaticSamplers(bool, String);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        SKIP_STATIC_SAMPLERS.set(self.0);
+        SAMPLER_PLACES.replace(std::mem::take(&mut self.1));
+    }
 }
 
 /// Names the pipeline this thread makes next.
@@ -467,13 +581,28 @@ pub(crate) fn trim() {
     }
 }
 
+/// Derives the delta library `(file, next)` filenames beside `base_file`
+/// (e.g. `host-pipelines.bin` -> `host-pipelines-delta.bin` / `.next`).
+fn delta_names(base_file: &str) -> (String, String) {
+    let stem = base_file.strip_suffix(".bin").unwrap_or(base_file);
+    (format!("{stem}-delta.bin"), format!("{stem}-delta.next"))
+}
+
 struct Library {
-    library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
-    _blob: Blob,
-    /// Pipelines stored since the last save.
+    /// Pre-existing library loaded read-only from `host-pipelines*.bin` (never
+    /// re-serialized during gameplay, avoiding 800 MB – 1.35 GB periodic saves).
+    base: Option<ID3D12PipelineLibrary1>,
+    /// Backing blob for `base`: must outlive `base`.
+    _base_blob: Blob,
+    /// Writable delta library (`host-pipelines*-delta.bin`, or `host-pipelines*.bin`
+    /// when `base` is `None`): receives newly compiled PSOs so saves only write
+    /// megabytes of recent additions instead of the whole monolithic library.
+    delta: ID3D12PipelineLibrary1,
+    /// Backing blob for `delta`: must outlive `delta`.
+    _delta_blob: Blob,
+    /// Pipelines stored into `delta` since the last save.
     added: AtomicU64,
-    /// Stores share it and a save takes it alone: the size the library
+    /// Stores into `delta` share it and a save takes it alone: the size `delta`
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
 }
@@ -501,6 +630,50 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
     static CALLING: Mutex<()> = Mutex::new(());
     ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
         .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Concurrency cap for `ID3D12PipelineLibrary1::Load*Pipeline` under
+/// `VICTORY_NVIDIA` (default `2`, override with `VICTORY_NVIDIA_LIBRARY_LOADS`).
+/// NVIDIA's `nvwgf2umx.dll` serializes library loads on an internal driver
+/// mutex; letting 16 worker threads hammer it simultaneously inflated total
+/// CPU load-wait from 90 s to 230 s with 663 calls stalling >100 ms. Keeping
+/// at most 2 threads inside `Load*Pipeline` eliminates mutex contention while
+/// leaving the remaining workers free for shader translation and fresh compiles.
+/// Returns `None` when `VICTORY_NVIDIA` is off.
+fn nvidia_load_limit(nvidia_mode: bool, env: Option<&str>) -> Option<usize> {
+    if !nvidia_mode {
+        return None;
+    }
+    let n = env.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2);
+    (n > 0).then_some(n.min(64))
+}
+
+struct NvidiaLoadPermit;
+
+static NV_LOAD_GATE: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+impl Drop for NvidiaLoadPermit {
+    fn drop(&mut self) {
+        let mut active = NV_LOAD_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        NV_LOAD_GATE.1.notify_one();
+    }
+}
+
+fn nvidia_load_permit() -> Option<NvidiaLoadPermit> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    let limit = (*LIMIT.get_or_init(|| {
+        nvidia_load_limit(
+            victory_shader::emit::nvidia_mode(),
+            std::env::var("VICTORY_NVIDIA_LIBRARY_LOADS").ok().as_deref(),
+        )
+    }))?;
+    let mut active = NV_LOAD_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *active >= limit {
+        active = NV_LOAD_GATE.1.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    *active += 1;
+    Some(NvidiaLoadPermit)
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -531,8 +704,23 @@ fn library() -> Option<&'static Library> {
                     tracing::info!(others, "other processes of this executable running (AMD's driver keeps the cache of 10)");
                 }
             }
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
+            let (file_name, next_name, _) = active_names();
+            let (delta_file, delta_next) = delta_names(file_name);
+            let fallback_legacy = victory_shader::emit::nvidia_mode();
+            let (base_blob, migrated) = DIR
+                .get()
+                .map_or((Blob::None, false), |d| Blob::of_names(d, file_name, next_name, fallback_legacy));
+            let delta_blob = DIR
+                .get()
+                .map_or(Blob::None, |d| Blob::of_names(d, &delta_file, &delta_next, false).0);
+            let library = open(&device, base_blob, delta_blob, migrated);
+            if let Some(lib) = &library
+                && migrated
+                && BLOB.load(Ordering::Relaxed) > 0
+            {
+                // Persist the migrated blob under the adapter-keyed filename on the next save.
+                lib.added.fetch_add(1, Ordering::Relaxed);
+            }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -541,45 +729,90 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+/// Opens the two-tier `(base, delta)` pipeline libraries. `base` stays
+/// read-only so periodic saves only serialize the small `delta` library.
+/// When `base_blob` is absent/rejected (or being migrated from a legacy name),
+/// `delta` holds the primary library and saves directly to `file_name`.
+fn open(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob, migrated: bool) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
             device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
         }
     };
-    if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
-            Ok(library) => {
-                let bytes = blob.bytes().len();
+
+    // If migrating from legacy shared filename, load it as writable `delta` with
+    // `base: None` so the next save writes it out under the adapter-keyed name.
+    if migrated && !base_blob.bytes().is_empty() {
+        match make(base_blob.bytes()) {
+            Ok(delta) => {
+                let bytes = base_blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
+                tracing::info!(bytes, mapped = matches!(base_blob, Blob::Mapped(_)), "host pipeline library loaded (migrating)");
+                if let Blob::Mapped(file) = &base_blob {
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
                 return Some(Library {
-                    library,
-                    _blob: blob,
+                    base: None,
+                    _base_blob: Blob::None,
+                    delta,
+                    _delta_blob: base_blob,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => tracing::info!(error = %e, "legacy host pipeline library rejected; starting an empty one"),
+        }
+    }
+
+    let (base, base_blob, base_bytes) = if !base_blob.bytes().is_empty() {
+        match make(base_blob.bytes()) {
+            Ok(lib) => {
+                let bytes = base_blob.bytes().len();
+                tracing::info!(bytes, mapped = matches!(base_blob, Blob::Mapped(_)), "host pipeline library loaded");
+                if let Blob::Mapped(file) = &base_blob {
+                    VIEW[1].store(file.len, Ordering::Relaxed);
+                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+                }
+                (Some(lib), base_blob, bytes)
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "host pipeline library rejected; starting an empty one");
+                drop(base_blob);
+                (None, Blob::None, 0)
+            }
         }
     } else {
         tracing::info!("no host pipeline library yet; starting an empty one");
-    }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = make(&[]).ok()?;
+        (None, Blob::None, 0)
+    };
+
+    let (delta, delta_blob, delta_bytes) = if !delta_blob.bytes().is_empty() {
+        match make(delta_blob.bytes()) {
+            Ok(lib) => {
+                let bytes = delta_blob.bytes().len();
+                tracing::info!(bytes, mapped = matches!(delta_blob, Blob::Mapped(_)), "host pipeline delta library loaded");
+                (lib, delta_blob, bytes)
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "host pipeline delta library rejected; starting an empty delta");
+                drop(delta_blob);
+                (make(&[]).ok()?, Blob::None, 0)
+            }
+        }
+    } else {
+        (make(&[]).ok()?, Blob::None, 0)
+    };
+
+    BLOB.store((base_bytes + delta_bytes) as u64, Ordering::Relaxed);
     Some(Library {
-        library,
-        _blob: Blob::None,
+        base,
+        _base_blob: base_blob,
+        delta,
+        _delta_blob: delta_blob,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
@@ -593,14 +826,21 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
+    SAMPLER_PLACES.with(|p| {
+        let p = p.borrow();
+        if !p.is_empty() {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+    });
     h.finalize().to_hex()[..32].to_owned()
 }
 
-/// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored.
+/// The pipeline named `name`: loaded from `base` or `delta` by `load` if it is
+/// there with the same description, else made by `create` and stored into `delta`.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    mut load: impl FnMut(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let create = || {
@@ -612,6 +852,10 @@ pub(crate) fn pipeline(
         }
         made
     };
+    if SKIP_STATIC_SAMPLERS.get() {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        return create();
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
@@ -621,11 +865,16 @@ pub(crate) fn pipeline(
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
         let _all = one_call();
+        let _nv_load = if _all.is_none() { nvidia_load_permit() } else { None };
         let _one = same_name(name);
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
         let loading = std::time::Instant::now();
-        let loaded = load(&library.library, PCWSTR(wide.as_ptr()));
+        let w = PCWSTR(wide.as_ptr());
+        let loaded = match &library.base {
+            Some(base) => load(base, w).or_else(|_| load(&library.delta, w)),
+            None => load(&library.delta, w),
+        };
         if loaded.is_ok() {
             note_path(FROM_LIBRARY, LIBRARY_COMPILED, loading.elapsed());
         }
@@ -665,7 +914,7 @@ pub(crate) fn pipeline(
     storing.next("pipeline: store a PSO in the driver library");
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { library.delta.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
@@ -675,7 +924,10 @@ pub(crate) fn pipeline(
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    // Every minute instead of every 20 s: serialising a ~1 GB library and
+    // rewriting early/slow lists contends with streaming I/O, and shutdown
+    // always flushes everything (`save(true)`).
+    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -689,11 +941,16 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
+    let (base_file, base_next, slow_name) = active_names();
+    let (delta_file, delta_next) = delta_names(base_file);
+    // When `base` is loaded, only serialize the small `delta` library instead
+    // of rewriting the entire 800 MB – 1.35 GB `base` file every minute.
+    let (save_file, save_next): (&str, &str) = if library.base.is_some() {
+        (&delta_file, &delta_next)
+    } else {
+        (base_file.as_str(), base_next.as_str())
+    };
+    let tmp = dir.join(save_file).with_extension("tmp");
     let bytes = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
@@ -706,10 +963,10 @@ pub(crate) fn save(now: bool) {
             0
         } else {
             // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
+            let size = unsafe { library.delta.GetSerializedSize() };
+            let _call = call("serialise", save_file);
             let _writing = crate::timeline::span("pipeline: serialize the library to disk");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
+            if let Err(e) = serialise(&library.delta, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
@@ -722,24 +979,24 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    let library_written = if bytes > 0 { replace_library_names(dir, &tmp, save_file, save_next) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
+        let in_place = !dir.join(save_next).exists();
+        if in_place && library.base.is_none() && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
         }
         crate::host::trail(|| {
             format!(
-                "pipeline library: saved {bytes} bytes, {}",
+                "pipeline library: saved {save_file} ({bytes} bytes), {}",
                 if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
             )
         });
     }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+        .and_then(|()| write_atomically(&dir.join(slow_name), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
@@ -780,18 +1037,40 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
+fn replace_library_names(dir: &std::path::Path, tmp: &std::path::Path, file_name: &str, next_name: &str) -> std::io::Result<()> {
+    std::fs::rename(tmp, dir.join(file_name)).or_else(|_| std::fs::rename(tmp, dir.join(next_name)))
+}
+
+#[cfg(test)]
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    replace_library_names(dir, tmp, LIBRARY_FILE, NEXT_FILE)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
+/// Skipped when the file holds `bytes` already.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = *blake3::hash(bytes).as_bytes();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let written = written.get_or_insert_default();
+        let before = written
+            .get(path)
+            .copied()
+            .filter(|_| path.exists())
+            .or_else(|| std::fs::read(path).ok().map(|old| *blake3::hash(&old).as_bytes()));
+        if before == Some(hash) {
+            written.insert(path.to_owned(), hash);
+            return Ok(());
+        }
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
@@ -799,6 +1078,12 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .insert(path.to_owned(), hash);
     }
     res
 }
@@ -813,7 +1098,8 @@ static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
-        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
+        let slow_name = &active_names().2;
+        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(slow_name)).ok()).unwrap_or_default();
         *slow = Some(
             listed
                 .lines()
@@ -903,14 +1189,61 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_pipeline_library_names_are_adapter_keyed_and_amd_keeps_legacy() {
+        assert_eq!(
+            library_names(false, Some((0x1002, 0x7550))),
+            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned())
+        );
+        assert_eq!(
+            library_names(false, Some((0x10de, 0x2783))),
+            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned())
+        );
+        assert_eq!(
+            library_names(true, Some((0x10de, 0x2783))),
+            (
+                "host-pipelines-10de-2783.bin".to_owned(),
+                "host-pipelines-10de-2783.next".to_owned(),
+                "slow-pipelines-10de-2783.txt".to_owned(),
+            )
+        );
+        assert_eq!(
+            library_names(true, None),
+            (
+                "host-pipelines-nvidia.bin".to_owned(),
+                "host-pipelines-nvidia.next".to_owned(),
+                "slow-pipelines-nvidia.txt".to_owned(),
+            )
+        );
+        assert_eq!(nvidia_load_limit(false, None), None);
+        assert_eq!(nvidia_load_limit(false, Some("4")), None);
+        assert_eq!(nvidia_load_limit(true, None), Some(2));
+        assert_eq!(nvidia_load_limit(true, Some("4")), Some(4));
+        assert_eq!(nvidia_load_limit(true, Some("0")), None);
+    }
+
+    #[test]
     fn a_rejected_blob_gives_an_empty_library() {
+        assert_eq!(
+            delta_names("host-pipelines.bin"),
+            ("host-pipelines-delta.bin".to_owned(), "host-pipelines-delta.next".to_owned())
+        );
+        assert_eq!(
+            delta_names("host-pipelines-10de-2783.bin"),
+            (
+                "host-pipelines-10de-2783-delta.bin".to_owned(),
+                "host-pipelines-10de-2783-delta.next".to_owned()
+            )
+        );
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16)), Blob::None, false)
+            .expect("an empty library");
         // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        assert!(unsafe { library.delta.GetSerializedSize() } > 0);
+        assert!(library.base.is_none());
+        assert!(matches!(library._base_blob, Blob::None));
+        assert!(matches!(library._delta_blob, Blob::None));
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
@@ -1036,5 +1369,40 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn write_atomically_skips_unchanged_and_recovers_if_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("early-pipelines.txt");
+        write_atomically(&target, b"alpha\nbeta").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alpha\nbeta");
+        // Second identical write is a no-op and preserves content.
+        write_atomically(&target, b"alpha\nbeta").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alpha\nbeta");
+        // If deleted externally, identical bytes are written again.
+        std::fs::remove_file(&target).unwrap();
+        write_atomically(&target, b"alpha\nbeta").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alpha\nbeta");
+        // Changed bytes replace the file.
+        write_atomically(&target, b"gamma").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"gamma");
+    }
+
+    #[test]
+    fn static_sampler_policy_keys_only_under_nvidia_mode() {
+        assert_eq!(static_sampler_policy(false, true, Some(&[0, 3]), None), (false, String::new()));
+        assert_eq!(static_sampler_policy(false, true, None, None), (false, String::new()));
+        assert_eq!(static_sampler_policy(true, false, None, None), (false, String::new()));
+        assert_eq!(static_sampler_policy(true, true, None, None), (true, String::new()));
+        assert_eq!(
+            static_sampler_policy(true, true, Some(&[0, 3]), None),
+            (false, "static samplers at [0, 3]".to_owned())
+        );
+        assert_eq!(static_sampler_policy(true, true, Some(&[0, 3]), Some(false)), (true, String::new()));
+        assert_eq!(
+            static_sampler_policy(true, true, Some(&[0, 3]), Some(true)),
+            (false, "static samplers at [0, 3]".to_owned())
+        );
     }
 }

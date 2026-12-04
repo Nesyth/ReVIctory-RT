@@ -332,6 +332,7 @@ mod pace {
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
             tracing::info!(
+                target: victory_core::logging::STATS_TARGET,
                 frames = s.n,
                 mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
                 max_ms = format_args!("{:.1}", s.max_ms),

@@ -359,14 +359,17 @@ fn parse_asked(variable: Option<&str>, saved: Option<&str>) -> bool {
     }
 }
 
-/// Whether this run asks for frame generation (read once).
+/// Whether this run asks for frame generation (read once): either NVIDIA DLSS
+/// Frame Generation (`VICTORY_DLSS_FRAMEGEN=1`) or AMD FSR Frame Generation
+/// (`VICTORY_FSR_FRAMEGEN=1` or saved `fsr_framegen`).
 pub fn asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        parse_asked(
-            std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
-            crate::overlay::saved("fsr_framegen").as_deref(),
-        )
+        crate::dlss::fg_requested()
+            || parse_asked(
+                std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
+                crate::overlay::saved("fsr_framegen").as_deref(),
+            )
     })
 }
 
@@ -1457,19 +1460,40 @@ impl Swap {
         at: Option<(u32, u32)>,
         buffer: (u32, u32),
         format: DXGI_FORMAT,
+        base: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
     ) -> Resource {
-        if CAPTURES.swap(0, Relaxed) == 0 || !hudless_on() {
+        let captured = CAPTURES.swap(0, Relaxed) != 0;
+        if !hudless_on() {
             return Resource::EMPTY;
         }
         let Some(ffx_format) = surface_format(format) else {
             return Resource::EMPTY;
         };
-        let title = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // (Without a place in the buffer the picture is the buffer.)
-        let Some((title, size, _)) =
-            title.filter(|(_, size, _)| *size == picture && (at.is_some() || picture == buffer))
-        else {
-            return Resource::EMPTY;
+        let fits = |size: (u32, u32)| size == picture && (at.is_some() || picture == buffer);
+        // Series S lays its UI on a display plane of its own over the
+        // picture (the presenter composes the two): the base plane is the
+        // picture without the UI, every frame. Otherwise, the copy taken
+        // before the title's UI composite ([`capture_hudless`]).
+        let base = base.filter(|(t, _)| {
+            // SAFETY: a plain query of a live texture.
+            let d = unsafe { t.GetDesc() };
+            fits((d.Width as u32, d.Height))
+                && family(d.Format.0).is_some()
+                && family(d.Format.0) == family(format.0)
+        });
+        let (title, size, from_state) = if let Some((t, state)) = base {
+            once!(info, ?picture, "FidelityFX frame generation: the HUD-less picture is the base display plane (the UI is on the overlay plane)");
+            (t.clone(), picture, state)
+        } else {
+            if !captured {
+                return Resource::EMPTY;
+            }
+            let title = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some((title, size, _)) = title.filter(|(_, size, _)| fits(*size)) else {
+                return Resource::EMPTY;
+            };
+            (title, size, D3D12_RESOURCE_STATE_COMMON)
         };
         if self
             .hudless_full
@@ -1489,11 +1513,13 @@ impl Swap {
         // SAFETY: an open list; our two textures, the title's copy kept in
         // the common state between uses and ours in `read`.
         unsafe {
-            l.ResourceBarrier(&[crate::host::transition(
-                &title,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            if from_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &title,
+                    from_state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
             match at {
                 Some((x, y)) => {
                     // Black around the picture, as the buffer has it.
@@ -1537,14 +1563,14 @@ impl Swap {
                     l.CopyResource(full, &title);
                 }
             }
-            l.ResourceBarrier(&[
-                crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read),
-                crate::host::transition(
+            l.ResourceBarrier(&[crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            if from_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                l.ResourceBarrier(&[crate::host::transition(
                     &title,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-            ]);
+                    from_state,
+                )]);
+            }
         }
         once!(info, picture = ?size, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
         Resource {
@@ -1578,10 +1604,10 @@ impl Swap {
 pub(crate) fn hudless_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let possible = asked() || API.get().is_some();
+        let possible = asked() || API.get().is_some() || crate::dlss::fg_requested() || crate::dlss::fg_ready();
         let on = possible && hudless_switch(std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref());
         if possible {
-            tracing::info!(on, "FidelityFX frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS)");
+            tracing::info!(on, "frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS)");
         }
         on
     })
@@ -1659,6 +1685,16 @@ pub(crate) fn submitted_hudless() {
     CAPTURES.fetch_add(1, Relaxed);
 }
 
+/// Consumes this present's captured HUD-less texture (if a UI composite copy
+/// ran since the last present) for backends other than AMD FFX (e.g. NVIDIA
+/// DLSS Frame Generation).
+pub(crate) fn take_hudless_resource() -> Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)> {
+    if CAPTURES.swap(0, Relaxed) == 0 || !hudless_on() {
+        return None;
+    }
+    HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Before the title's UI composite on `list`, whose first target is
 /// `resource` (host texture `texture`, in the render target state): copies
 /// it, once a frame, if it is the presented picture and frames are being
@@ -1669,7 +1705,7 @@ pub(crate) fn capture_hudless(
     resource: crate::object::This,
     texture: &ID3D12Resource,
 ) {
-    if !crate::live::FRAMEGEN.get() || status() != Status::Ready {
+    if !crate::live::FRAMEGEN.get() || (status() != Status::Ready && !crate::dlss::fg_ready()) {
         return;
     }
     // SAFETY: a plain query of a live texture.
@@ -1804,6 +1840,9 @@ fn wait_for_presents(api: &Api, state: &mut State) {
 
 /// A line for the menu: what frame generation is this run.
 pub(crate) fn status_line() -> (String, bool) {
+    if let Some(dlss_line) = crate::dlss::fg_status_line() {
+        return dlss_line;
+    }
     match status() {
         Status::Off => ("Not started with it: applies on restart.".to_owned(), false),
         Status::NoUpscaler => (

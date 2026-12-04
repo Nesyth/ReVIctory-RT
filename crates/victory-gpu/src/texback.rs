@@ -57,8 +57,70 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    if kinds.is_empty() {
+        return false;
+    }
+    let linear_rt = crate::resource::is_linear_2d_capture_rt(resource);
+    if !linear_rt && !crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)) {
+        return false;
+    }
+    // Surgical recomp [mem]: skip readback when the title explicitly allocated
+    // this texture with `(cpu_access & 2) == 0` (no CPU read). Water sim
+    // textures (`cpu_access=3`), 64x64 readback accessors (`cpu_access=2`),
+    // linear 2D capture render targets (`cpu_access=2`, e.g. phone photos /
+    // selfies), and any unregistered textures stay enabled.
+    if let Some((ptr, _)) = crate::resource::texture_memory(resource)
+        && crate::recomp_mem::skip_texture_readback(ptr as u64)
+    {
+        return false;
+    }
+    true
+}
+
+/// For a single-mip, single-slice uncompressed linear 2D texture, returns its
+/// tightly-packed byte size (`width * height * element_bytes`).
+fn packed_linear_size(layout: &victory_formats::texture::Layout) -> Option<usize> {
+    if layout.desc.swizzle != victory_formats::texture::Swizzle::LINEAR
+        || layout.desc.mips != 1
+        || layout.slices != 1
+        || layout.desc.block != 1
+    {
+        return None;
+    }
+    let row = (layout.desc.width as usize).checked_mul(layout.desc.element_bytes as usize)?;
+    row.checked_mul(layout.desc.height as usize)
+}
+
+/// Copies rows from a D3D12 pitched readback buffer (`src_pitch`) into a
+/// tightly-packed linear destination (`width * element_bytes` per row).
+pub(super) fn pack_linear_rows(
+    layout: &victory_formats::texture::Layout,
+    linear: &[u8],
+    src_pitch: usize,
+    dst: &mut [u8],
+) -> bool {
+    let Some(row_bytes) = (layout.desc.width as usize).checked_mul(layout.desc.element_bytes as usize) else {
+        return false;
+    };
+    let height = layout.desc.height as usize;
+    if row_bytes == 0 || src_pitch < row_bytes {
+        return false;
+    }
+    for y in 0..height {
+        let dst_off = y * row_bytes;
+        if dst_off >= dst.len() {
+            break;
+        }
+        let copy_len = row_bytes.min(dst.len() - dst_off);
+        let Some(src_off) = y.checked_mul(src_pitch) else {
+            return false;
+        };
+        let Some(src_row) = linear.get(src_off..src_off + copy_len) else {
+            return false;
+        };
+        dst[dst_off..dst_off + copy_len].copy_from_slice(src_row);
+    }
+    true
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -191,20 +253,30 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    packed_linear: bool,
 }
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        let linear_capture = crate::resource::is_linear_2d_capture_rt(resource);
         // On the streaming path of 11:55 (`legacy`): the change of mapping
         // under way is waited for, and held while the ticket is taken.
         if crate::soft::streaming_1155() {
             let _mapping = crate::watch::title_memory_reading();
             let (layout, at, size) = crate::resource::title_texture(resource)?;
-            let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+            let (write_size, packed_linear) = if linear_capture {
+                match packed_linear_size(&layout) {
+                    Some(tight) => (tight, true),
+                    None => (size, false),
+                }
+            } else {
+                (size, false)
+            };
+            let end = at.checked_add(write_size).filter(|&end| at != 0 && end > at)?;
             let ticket = legacy::track(resource as usize, at, end);
-            return Some(Self { copy, layout, ticket });
+            return Some(Self { copy, layout, ticket, packed_linear });
         }
         // The change of mapping under way, if any, is not waited for
         // (`VICTORY_TEXBACK_NOWAIT`, on; 0: waited for, as before). The
@@ -229,12 +301,81 @@ impl Target {
             })
         });
         let (layout, at, size) = crate::resource::title_texture(resource)?;
-        let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        let (write_size, packed_linear) = if linear_capture {
+            match packed_linear_size(&layout) {
+                Some(tight) => (tight, true),
+                None => (size, false),
+            }
+        } else {
+            (size, false)
+        };
+        let end = at.checked_add(write_size).filter(|&end| at != 0 && end > at)?;
         let ticket = track_by_at(resource as usize, at, end);
         if reading.is_none() && (changes % 2 == 1 || crate::watch::changes() != changes) {
             AMID_CHANGE.fetch_add(1, Ordering::Relaxed);
         }
-        Some(Self { copy, layout, ticket })
+        if linear_capture {
+            static LINEAR_COUNT: AtomicU64 = AtomicU64::new(0);
+            let n = LINEAR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    width = layout.desc.width,
+                    height = layout.desc.height,
+                    element_bytes = layout.desc.element_bytes,
+                    at = format_args!("{at:#x}"),
+                    bytes = write_size,
+                    packed_linear,
+                    "linear 2D texture readback scheduled"
+                );
+            }
+        }
+        Some(Self { copy, layout, ticket, packed_linear })
+    }
+
+    /// Readback of `copy` into an explicit title destination buffer `[dst, dst + len)`
+    /// (for `CopyMemoryToMemoryX` copying a GPU-rendered texture into CPU memory).
+    pub(crate) fn new_to(
+        copy: Arc<crate::resource::HostTexture>,
+        layout: victory_formats::texture::Layout,
+        is_rt: bool,
+        dst: usize,
+        len: usize,
+    ) -> Option<Self> {
+        if dst == 0 || len == 0 {
+            return None;
+        }
+        let packed = packed_linear_size(&layout)
+            .filter(|&tight| is_rt || len == tight || tight == layout.size as usize);
+        let (full_size, packed_linear) = match packed {
+            Some(tight) => (tight, true),
+            None => (layout.size as usize, false),
+        };
+        let write_len = len.min(full_size);
+        let end = dst.checked_add(write_len).filter(|&end| end > dst)?;
+        // `owner = 0` so releasing the source texture resource after
+        // `CopyMemoryToMemoryX` does not invalidate landing into `dst`.
+        let ticket = if crate::soft::streaming_1155() {
+            let _mapping = crate::watch::title_memory_reading();
+            legacy::track(0, dst, end)
+        } else {
+            track_by_at(0, dst, end)
+        };
+        static COPY_MEM_COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COPY_MEM_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                width = layout.desc.width,
+                height = layout.desc.height,
+                element_bytes = layout.desc.element_bytes,
+                dst = format_args!("{dst:#x}"),
+                bytes = write_len,
+                packed_linear,
+                "CopyMemoryToMemoryX GPU texture readback scheduled"
+            );
+        }
+        Some(Self { copy, layout, ticket, packed_linear })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -248,11 +389,16 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    packed_linear: bool,
 }
 
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    pub(crate) fn is_packed_linear(&self) -> bool {
+        self.packed_linear
     }
 }
 
@@ -311,7 +457,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer,
+        footprints,
+        rows,
+        mips,
+        layout: target.layout,
+        ticket: target.ticket,
+        packed_linear: target.packed_linear,
+    })
 }
 
 /// What a texture copied back needs to be tiled into title memory, taken out
@@ -324,6 +478,7 @@ struct Landing {
     mips: u32,
     /// The read-back buffer's bytes, as far as the footprints reach.
     linear: Vec<u8>,
+    packed_linear: bool,
 }
 
 /// A texture copied back, tiled into a copy of its title bytes without any
@@ -340,6 +495,8 @@ struct Tiled {
     bytes: Option<Vec<u8>>,
     /// What tiling under the lock needs ([`tile_first`] off).
     landing: Option<Landing>,
+    packed_linear: bool,
+    dims: (u32, u32),
 }
 
 
@@ -378,7 +535,9 @@ pub(crate) fn land(back: &Back) {
         return legacy::land(back);
     }
     let Some(landing) = take(back).and_then(tile) else { return };
-    if !aside() {
+    // One-shot linear RT captures (e.g. phone photos / selfies) must land
+    // immediately so the CPU encoder doesn't read stale zeros 2 frames later.
+    if !aside() || landing.packed_linear {
         let asking = std::time::Instant::now();
         let mapping = crate::watch::title_memory_reading();
         crate::land::count(crate::land::stat::TEXBACK_WAIT_US, asking.elapsed().as_micros() as u64);
@@ -397,8 +556,8 @@ pub(crate) fn land(back: &Back) {
     // changed meanwhile go. (They piled up behind a mapping lock the page
     // copier takes again and again, each holding its ticket and its texels.)
     waiting.retain(|w| w.ticket.valid.load(Ordering::Relaxed));
-    let owner = landing.ticket.owner;
-    match waiting.iter_mut().find(|w| w.ticket.owner == owner) {
+    let key = (landing.ticket.owner, landing.ticket.at);
+    match waiting.iter_mut().find(|w| (w.ticket.owner, w.ticket.at) == key) {
         Some(older) => {
             *older = landing;
             SUPERSEDED.fetch_add(1, Ordering::Relaxed);
@@ -465,6 +624,7 @@ fn take(back: &Back) -> Option<Landing> {
         rows: back.rows.clone(),
         mips: back.mips,
         linear,
+        packed_linear: back.packed_linear,
     })
 }
 
@@ -492,11 +652,13 @@ fn tile(landing: Landing) -> Option<Tiled> {
         return None;
     }
     let ticket = landing.ticket.clone();
+    let packed_linear = landing.packed_linear;
+    let dims = (landing.layout.desc.width, landing.layout.desc.height);
     if !tile_first() {
-        return Some(Tiled { ticket, bytes: None, landing: Some(landing) });
+        return Some(Tiled { ticket, bytes: None, landing: Some(landing), packed_linear, dims });
     }
     let bytes = tile_bytes(&landing)?;
-    Some(Tiled { ticket, bytes: Some(bytes), landing: None })
+    Some(Tiled { ticket, bytes: Some(bytes), landing: None, packed_linear, dims })
 }
 
 /// Reads the title bytes the subresources do not cover and tiles the
@@ -505,8 +667,23 @@ fn tile(landing: Landing) -> Option<Tiled> {
 /// the write.)
 fn tile_bytes(landing: &Landing) -> Option<Vec<u8>> {
     let (at, end) = (landing.ticket.at, landing.ticket.end);
-    let mut tiled = vec![0u8; end - at];
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    let dst_len = end - at;
+    if landing.packed_linear {
+        let mut out = vec![0u8; dst_len];
+        let footprint = landing.footprints.first()?;
+        let &rows = landing.rows.first()?;
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * rows as usize * f.Depth as usize;
+        let linear = landing.linear.get(footprint.Offset as usize..footprint.Offset as usize + len)?;
+        if !pack_linear_rows(&landing.layout, linear, pitch, &mut out) {
+            return None;
+        }
+        return Some(out);
+    }
+    let full_size = (landing.layout.size as usize).max(dst_len);
+    let mut tiled = vec![0u8; full_size];
+    if !crate::host::read_into(at as *const u8, &mut tiled[..dst_len]) {
         return None;
     }
     for (i, (footprint, &rows)) in landing.footprints.iter().zip(&landing.rows).enumerate() {
@@ -521,6 +698,7 @@ fn tile_bytes(landing: &Landing) -> Option<Vec<u8>> {
             return None;
         }
     }
+    tiled.truncate(dst_len);
     Some(tiled)
 }
 
@@ -548,7 +726,32 @@ fn land_now(tiled: &Tiled, _mapping: crate::watch::Reading) {
         drop(ticket_guard);
         return stale();
     }
-    crate::host::copy_mapped(at as *mut u8, bytes.as_ptr(), bytes.len(), true);
+    // Use `write_mapped` (not `copy_mapped`) so writes into soft-paged GPU-alias
+    // addresses (e.g. `VICTORY_SOFT_PAGES=1` tiled-pool textures like phone
+    // photo render targets) route through `crate::soft::through` into the
+    // shared physical pages.
+    crate::watch::writing(at, bytes.len());
+    crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), bytes.len());
+    if tiled.packed_linear {
+        let non_zero = bytes.iter().filter(|&&b| b != 0).count();
+        let center_off = (bytes.len() / 2) & !3;
+        let center_rgba = bytes.get(center_off..center_off + 4).unwrap_or(&[]);
+        let mut check = [0u8; 16];
+        let verify_len = bytes.len().min(check.len());
+        let verify_ok = verify_len > 0
+            && crate::host::read_into((at + center_off.min(bytes.len() - verify_len)) as *const u8, &mut check[..verify_len])
+            && check[..verify_len] == bytes[center_off.min(bytes.len() - verify_len)..center_off.min(bytes.len() - verify_len) + verify_len];
+        tracing::info!(
+            width = tiled.dims.0,
+            height = tiled.dims.1,
+            at = format_args!("{at:#x}"),
+            bytes = bytes.len(),
+            non_zero,
+            center_rgba = ?center_rgba,
+            verify_ok,
+            "linear RT texture readback landed"
+        );
+    }
     drop(ticket_guard);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
@@ -593,5 +796,98 @@ mod tests {
         drop(other);
         remapped_by_at(0x95_0000, 0x1000);
         assert!(TICKETS.lock().unwrap().by_at.range((0x95_0000, 0)..=(0x95_0000, u64::MAX)).next().is_none());
+    }
+
+    #[test]
+    fn packed_linear_size_matches_single_subresource_uncompressed_linear_only() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+        let make = |width, height, mips, depth_or_array, format, swizzle| {
+            Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth_or_array,
+                mips,
+                format,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap()
+            .planes
+            .into_iter()
+            .next()
+            .unwrap()
+            .layout
+        };
+
+        // 16:9 phone photo RT (960x536 R8G8B8A8_UNORM, linear)
+        let photo_16_9 = make(960, 536, 1, 1, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&photo_16_9), Some(960 * 536 * 4));
+        assert_eq!(photo_16_9.size as usize, 960 * 536 * 4);
+
+        // 16:10 phone photo RT (864x536 R8G8B8A8_UNORM, linear): tightly packed
+        // is smaller than the 256-byte row-aligned console surface size.
+        let photo_16_10 = make(864, 536, 1, 1, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&photo_16_10), Some(864 * 536 * 4));
+        assert!(photo_16_10.size as usize > 864 * 536 * 4);
+
+        // Tiled, multi-mip, array, and BC-compressed textures are NOT packed linear.
+        let tiled = make(256, 256, 1, 1, 41, Swizzle::SW_64KB_S_X);
+        assert_eq!(packed_linear_size(&tiled), None);
+        let mipped = make(64, 64, 2, 1, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&mipped), None);
+        let array = make(64, 64, 1, 2, 28, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&array), None);
+        let bc1 = make(64, 64, 1, 1, 71, Swizzle::LINEAR);
+        assert_eq!(packed_linear_size(&bc1), None);
+    }
+
+    #[test]
+    fn pack_linear_rows_strips_d3d12_row_pitch_padding() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+        let layout = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 6,
+            height: 3,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28, // R8G8B8A8_UNORM (4 Bpp -> 24 bytes/row)
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap()
+        .planes
+        .into_iter()
+        .next()
+        .unwrap()
+        .layout;
+
+        let src_pitch = 256usize;
+        let mut src = vec![0xEEu8; src_pitch * 3];
+        for y in 0..3usize {
+            for x in 0..24usize {
+                src[y * src_pitch + x] = (y as u8) * 32 + (x as u8);
+            }
+        }
+
+        let mut dst = vec![0u8; 6 * 3 * 4];
+        assert!(pack_linear_rows(&layout, &src, src_pitch, &mut dst));
+        for y in 0..3usize {
+            for x in 0..24usize {
+                assert_eq!(dst[y * 24 + x], (y as u8) * 32 + (x as u8));
+            }
+        }
+
+        // Clamps cleanly when destination buffer is shorter than full height.
+        let mut short = vec![0u8; 30];
+        assert!(pack_linear_rows(&layout, &src, src_pitch, &mut short));
+        assert_eq!(&short[..24], &dst[..24]);
+        assert_eq!(&short[24..30], &dst[24..30]);
+
+        // Rejects pitch smaller than row_bytes or truncated source.
+        assert!(!pack_linear_rows(&layout, &src, 16, &mut dst));
+        assert!(!pack_linear_rows(&layout, &src[..src_pitch], src_pitch, &mut dst));
     }
 }

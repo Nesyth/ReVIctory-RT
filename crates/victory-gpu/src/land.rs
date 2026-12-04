@@ -51,10 +51,7 @@ pub fn set_landed_hook(hook: fn(usize, usize)) {
 
 /// See the file.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LAND").is_none_or(|v| v != "0") && crate::safecopy::on() && crate::shadow::exact_back()
-    })
+    crate::safecopy::on()
 }
 
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
@@ -539,9 +536,8 @@ impl Had {
 /// there), so the change is one of other memory, or one the title makes of
 /// memory its shaders are writing at that moment, which it may not (its
 /// fences are signalled after the landing).
-fn anytime() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
+const fn anytime() -> bool {
+    true
 }
 
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
@@ -575,9 +571,8 @@ unsafe impl Send for Notes {}
 /// after the block's last noted write and no write was to be noted (the
 /// block's bit, `crate::watch::block_published`), and the landing put the
 /// same bytes into both. Only where one copy alone landed in the block.
-fn taken() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKEN").is_none_or(|v| v != "0"))
+const fn taken() -> bool {
+    true
 }
 
 /// Since the last frame-rate line: blocks landed in beside the guards, and

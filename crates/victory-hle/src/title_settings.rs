@@ -179,8 +179,12 @@ pub extern "system" fn update_hook(manager: *mut u8) {
         UPDATE_THREAD.store(thread, Relaxed);
         tracing::info!(thread, "title settings: the game's settings update runs (its first call seen)");
     }
-    // The Cheats tab's waiting clicks: this is the game's update thread.
-    crate::title_cheats::update_point();
+    // The Cheats tab's waiting clicks and automated benchmark ops: this is the game's update thread.
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::title_cheats::update_point();
+        crate::bench::update_point();
+    }
     if !victory_gpu::overlay::feed::title_settings_pending() {
         return;
     }
@@ -201,12 +205,12 @@ fn title_thread_point() {
     let thread = UPDATE_THREAD.load(Relaxed);
     let since_update = now_ms().saturating_sub(UPDATE_LAST_MS.load(Relaxed));
     let waited = victory_gpu::overlay::feed::title_settings_request_age().unwrap_or_default();
-    // The menu's "Force apply": on whichever of the title's threads calls
-    // first (its frame wait or input reading), as long as the update is not
-    // running right now (it ran at least a second ago).
+    // The menu's "Apply" / "Force apply": on whichever of the title's threads
+    // calls first (its frame wait or input reading), as long as the update is
+    // not actively running right now.
     let forced = victory_gpu::overlay::feed::title_settings_forced();
     if forced {
-        if thread == 0 || since_update < 1000 {
+        if thread == 0 || since_update < 200 {
             return;
         }
     } else if thread == 0 || thread != thread_id() || since_update < 1000 || waited < Duration::from_millis(1500) {
@@ -238,15 +242,15 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
     // (A panic must not unwind into the title's code.)
     let done = std::panic::catch_unwind(|| {
         let (what, changed) = request(base, manager, changes)?;
-        if changed && path == Path::Fallback {
-            apply_requested(base, manager)?;
+        if path == Path::Fallback {
+            apply_requested(base, manager, !changed)?;
         }
         Ok::<_, String>((what, changed))
     })
     .unwrap_or_else(|_| Err("a panic in our code".to_owned()));
     let by = match path {
         Path::Update => "the game's settings update",
-        Path::Fallback => "our fallback (the game's settings update had stopped running)",
+        Path::Fallback => "our forced apply",
     };
     match done {
         Ok((what, true)) => {
@@ -256,8 +260,8 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
             title_settings_outcome(Outcome::Waiting, format!("Taken by {by}: {what}; reading the levels back."));
         }
         Ok((what, false)) => {
-            tracing::info!(levels = %what, by, "menu: the title's settings request saw no change");
-            title_settings_outcome(Outcome::Refused, format!("The game saw no change ({what})."));
+            tracing::info!(levels = %what, by, "menu: the title's settings request saw no change (forced apply ran)");
+            title_settings_outcome(Outcome::Applied, format!("Applied ({what})."));
         }
         Err(why) => {
             tracing::warn!(why, by, "title settings: the menu's levels not asked of the title");
@@ -267,11 +271,12 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
 }
 
 /// What the update does with +0x2488 set: apply +0xf40 (unless a deferred
-/// apply waits), then clear the flag.
-fn apply_requested(base: usize, manager: *mut u8) -> Result<(), String> {
+/// apply waits), then clear the flag. When `force_now` is true (user clicked
+/// Apply with no new delta), still invokes the apply routine directly.
+fn apply_requested(base: usize, manager: *mut u8, force_now: bool) -> Result<(), String> {
     // SAFETY: the manager's flags, on the thread its update runs on.
     let flagged = unsafe { manager.add(settings_hook::APPLY_FLAG).read() } != 0;
-    if !flagged {
+    if !flagged && !force_now {
         // A change that waits for the deferred apply: the game's own.
         return Ok(());
     }
@@ -442,10 +447,12 @@ mod tests {
             assert_eq!(m.add(0x10).cast::<u32>().read(), 1);
             assert_eq!((flag.read(), m.add(0x20).cast::<u32>().read()), (0, 0x5a));
             // A change the request leaves for the deferred apply (no flag):
-            // not applied by us.
+            // not applied unless `force_now` is true.
             m.add(0x20).cast::<u32>().write(0);
-            assert!(apply_requested(base, m).is_ok());
+            assert!(apply_requested(base, m, false).is_ok());
             assert_eq!(m.add(0x20).cast::<u32>().read(), 0);
+            assert!(apply_requested(base, m, true).is_ok());
+            assert_eq!(m.add(0x20).cast::<u32>().read(), 0x5a);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
     }

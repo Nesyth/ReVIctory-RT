@@ -22,9 +22,8 @@
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+pub(super) const fn own() -> bool {
+    true
 }
 
 /// Runs up to this many bytes go as pairs.
@@ -38,26 +37,13 @@ fn short(at: usize, len: usize) -> bool {
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
 /// is no copy command of its own, but pairs of one dispatch.
 pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
-    own() && short(at, len)
+    short(at, len)
 }
 
-/// Whether the title's bytes that go in under flights' writes
-/// (`Shadow::merge_under_writes`) go in by whole words
-/// (`VICTORY_UNDER_WORDS=0`: by the bytes that changed, as before).
-///
-/// By bytes nearly every run (a float's three low bytes) was a copy command
-/// of its own, and a submission with more than 4,096 of them stood until the
-/// flights had landed: 4 to 14 ms of a steady frame (session play-1125-0203:
-/// "more changed runs than a submission sends up"), for some 20 KB. Whole
-/// words are pairs of one dispatch, and are not counted.
-///
-/// A word is taken to be the title's or the shaders', not shared: where the
-/// title changed a byte of a word of which a flight's shader writes another
-/// byte, that byte is as it was before the flight. The landing rests on the
-/// same ([`crate::shadow::exact_back`]).
-pub(crate) fn words_under() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
+/// Title bytes merged under flights' writes (`Shadow::merge_under_writes`) go
+/// in by whole words so they dispatch as pairs instead of single-byte copies.
+pub(crate) const fn words_under() -> bool {
+    true
 }
 
 const SCATTER: &str = r#"
@@ -327,7 +313,7 @@ impl Own {
                 state = Some(write);
             }
             if let Some(was) = state
-                && hashed
+                && (hashed || has_pairs)
             {
                 last.push(transition(buffer, was, read));
             }

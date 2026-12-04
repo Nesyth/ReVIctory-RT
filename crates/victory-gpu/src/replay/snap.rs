@@ -479,17 +479,28 @@ impl Capture {
                 continue;
             }
             if res.is_buffer() {
-                let mut at = 0;
-                while at < res.desc.width {
-                    let len = PIECE.min(res.desc.width - at);
-                    pieces.push(Piece {
-                        res: res.clone(),
-                        first: at,
-                        count: 1,
-                        len,
-                        at: 0,
-                    });
-                    at += len;
+                // Of a reserved buffer only what has tiles: the arenas' pool
+                // is 2 GB of addresses with a part of it mapped.
+                let ranges = match &res.place {
+                    Place::Reserved { .. } => {
+                        let regions = lock(&r.tiles).get(&res.id).cloned().unwrap_or_default();
+                        mapped_ranges(&regions, res.desc.width)
+                    }
+                    _ => vec![(0, res.desc.width)],
+                };
+                for (begin, length) in ranges {
+                    let mut at = begin;
+                    while at < begin + length {
+                        let len = PIECE.min(begin + length - at);
+                        pieces.push(Piece {
+                            res: res.clone(),
+                            first: at,
+                            count: 1,
+                            len,
+                            at: 0,
+                        });
+                        at += len;
+                    }
                 }
                 continue;
             }
@@ -925,15 +936,23 @@ impl Capture {
         let mut resources: Vec<wire::Resource> = Vec::new();
         {
             let names = lock(&r.names);
+            let tiles = lock(&r.tiles);
             for res in read(&r.resources).values() {
                 let state = match (res.is_buffer(), res.late) {
                     (true, _) => vec![COMMON],
                     (_, true) => vec![res.made_in as u32],
                     _ => self.states.get(res.id).unwrap_or(vec![COMMON]),
                 };
+                // A reserved resource with the tiles mapped into it by now.
+                let place = match &res.place {
+                    Place::Reserved { .. } => Place::Reserved {
+                        regions: tiles.get(&res.id).cloned().unwrap_or_default(),
+                    },
+                    other => other.clone(),
+                };
                 resources.push(wire::Resource {
                     id: res.id,
-                    place: res.place.clone(),
+                    place,
                     desc: res.desc.clone(),
                     made_in: res.made_in,
                     clear: res.clear,
@@ -1291,9 +1310,62 @@ unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize
     runs
 }
 
+/// The byte ranges `(start, length)` of a reserved buffer of `width` bytes
+/// that have tiles, by its regions (`Place::Reserved`) taken in order: a
+/// buffer's region is a run of tiles from tile `x`; a later one maps or
+/// unmaps over an earlier one. Runs that touch are one range.
+pub(super) fn mapped_ranges(regions: &[[u32; 10]], width: u64) -> Vec<(u64, u64)> {
+    const TILE: u64 = 65536;
+    let tiles = width.div_ceil(TILE) as usize;
+    let mut held = vec![false; tiles];
+    for region in regions {
+        let (x, count, unmapped) = (region[1] as usize, region[4] as usize, region[9] != 0);
+        for tile in held.iter_mut().skip(x).take(count) {
+            *tile = !unmapped;
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    while at < tiles {
+        if !held[at] {
+            at += 1;
+            continue;
+        }
+        let first = at;
+        while at < tiles && held[at] {
+            at += 1;
+        }
+        let start = first as u64 * TILE;
+        ranges.push((start, (at as u64 * TILE).min(width) - start));
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_ranges_follow_the_regions_in_order() {
+        const TILE: u64 = 65536;
+        let region = |x: u32, n: u32, unmapped: u32| [0, x, 0, 0, n, 0, 0, 0, 0, unmapped];
+        assert!(mapped_ranges(&[], 8 * TILE).is_empty());
+        // Two runs that touch are one; an unmapped tile splits one; tiles
+        // past the end are left out, and so is a last tile's room past it.
+        let regions = [
+            region(0, 2, 0),
+            region(2, 3, 0),
+            region(3, 1, 1),
+            region(6, 4, 0),
+        ];
+        assert_eq!(
+            mapped_ranges(&regions, 7 * TILE + 100),
+            [(0, 3 * TILE), (4 * TILE, TILE), (6 * TILE, TILE + 100)]
+        );
+        // Mapped again after it was unmapped.
+        let regions = [region(0, 4, 0), region(0, 4, 1), region(1, 1, 0)];
+        assert_eq!(mapped_ranges(&regions, 4 * TILE), [(TILE, TILE)]);
+    }
 
     #[test]
     fn changes_are_found_by_page() {

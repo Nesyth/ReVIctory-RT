@@ -186,7 +186,7 @@ pub enum Patched {
 /// # Safety
 /// `at..at + code.len()` is mapped code no thread runs yet.
 #[cfg(windows)]
-pub(crate) unsafe fn write_code(at: usize, code: &[u8]) -> Result<(), &'static str> {
+pub unsafe fn write_code(at: usize, code: &[u8]) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -208,7 +208,7 @@ pub(crate) unsafe fn write_code(at: usize, code: &[u8]) -> Result<(), &'static s
 /// # Safety
 /// The image of `size` bytes at `base` is mapped.
 #[cfg(windows)]
-pub(crate) unsafe fn matches(base: usize, size: usize, offset: usize, bytes: &[u8]) -> Result<bool, &'static str> {
+pub unsafe fn matches(base: usize, size: usize, offset: usize, bytes: &[u8]) -> Result<bool, &'static str> {
     if offset.checked_add(bytes.len()).is_none_or(|end| end > size) {
         return Err("outside the image");
     }
@@ -306,6 +306,16 @@ fn log(what: &str, offset: usize, done: Patched) {
     }
 }
 
+/// Reads `VICTORY_TITLE_CBV_ALIGN` and returns the minimum alignment the
+/// ring entries (`+0x4d9f3e0`, `+0x4e32420`) must enforce (`256` for `all`,
+/// `1` otherwise).
+pub fn asked_entry_min_align() -> u32 {
+    std::env::var("VICTORY_TITLE_CBV_ALIGN")
+        .ok()
+        .and_then(|s| parse_align(&s))
+        .map_or(1, |a| if a == Align::All { CBV_ALIGN } else { 1 })
+}
+
 /// Reads the switches and applies what they ask for, saying what was done.
 ///
 /// # Safety
@@ -313,6 +323,23 @@ fn log(what: &str, offset: usize, done: Patched) {
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
+    // SAFETY: delegated to caller.
+    unsafe { apply_asked_inner(base, size, true) };
+}
+
+/// Like [`apply_asked`], but skips patching the two allocation entries
+/// (`+0x4d9f3e0`, `+0x4e32420`) when [`crate::recomp::ring`] already owns them.
+///
+/// # Safety
+/// Same requirements as [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_asked_without_entries(base: usize, size: usize) {
+    // SAFETY: delegated to caller.
+    unsafe { apply_asked_inner(base, size, false) };
+}
+
+#[cfg(windows)]
+unsafe fn apply_asked_inner(base: usize, size: usize, patch_entries: bool) {
     let count = |done: &[Patched]| done.iter().filter(|d| **d == Patched::Done).count();
     if let Ok(spec) = std::env::var("VICTORY_TITLE_CBV_ALIGN") {
         match parse_align(&spec) {
@@ -321,7 +348,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             Some(align) => {
                 // SAFETY: as the caller says.
                 let views = unsafe { apply_immediates(base, size, &VIEWS, CBV_ALIGN, "per-draw constant buffer allocation (16 -> 256 bytes)") };
-                let entries = if align == Align::All {
+                let entries = if align == Align::All && patch_entries {
                     // SAFETY: as the caller says.
                     unsafe { apply_entries(base, size, &ENTRIES) }
                 } else {
@@ -331,9 +358,15 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                 println!(
                     "constant ring: constant buffers on {CBV_ALIGN} bytes: {v} of {} per-draw places{}",
                     VIEWS.len(),
-                    if align == Align::All { format!(", {e} of {} allocation entries", ENTRIES.len()) } else { String::new() }
+                    if align == Align::All && patch_entries {
+                        format!(", {e} of {} allocation entries", ENTRIES.len())
+                    } else if align == Align::All {
+                        ", allocation entries owned by surgical recomp".to_string()
+                    } else {
+                        String::new()
+                    }
                 );
-                tracing::info!(views = v, entries = e, ?align, "constant ring: the title's constant buffers on 256 bytes (VICTORY_TITLE_CBV_ALIGN)");
+                tracing::info!(views = v, entries = e, ?align, patch_entries, "constant ring: the title's constant buffers on 256 bytes (VICTORY_TITLE_CBV_ALIGN)");
             }
         }
     }

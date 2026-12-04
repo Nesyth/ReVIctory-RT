@@ -408,6 +408,7 @@ pub(crate) enum Plan {
 /// compute work before them (argument clamps, expansions) and indirect ones
 /// host copies; copies, resolves and clears may be done by host shaders.
 /// Anything not known is everything.
+#[allow(dead_code)]
 pub(crate) fn widen(scope: u32) -> u32 {
     use sync::*;
     if scope == NONE {
@@ -419,6 +420,50 @@ pub(crate) fn widen(scope: u32) -> u32 {
     let mut out = scope;
     if scope & (DRAW | INDEX_INPUT | VERTEX_SHADING | PIXEL_SHADING | DEPTH_STENCIL | RENDER_TARGET | EXECUTE_INDIRECT) != 0
     {
+        out |= COMPUTE_SHADING;
+    }
+    if scope & EXECUTE_INDIRECT != 0 {
+        out |= COPY;
+    }
+    if scope & (COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW) != 0 {
+        out |= ALL_SHADING | COPY;
+    }
+    out
+}
+
+/// Asymmetric host sync scope for `SyncBefore`: host argument clamps and
+/// vertex/index expansions write private host scratch (not title outputs),
+/// so only `COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW` need widening to
+/// `ALL_SHADING | COPY`.
+pub(crate) fn widen_before(scope: u32) -> u32 {
+    use sync::*;
+    if scope == NONE {
+        return NONE;
+    }
+    if scope & ALL != 0 || scope & !KNOWN != 0 {
+        return ALL;
+    }
+    let mut out = scope;
+    if scope & (COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW) != 0 {
+        out |= ALL_SHADING | COPY;
+    }
+    out
+}
+
+/// Asymmetric host sync scope for `SyncAfter`: only draw/indirect/vertex/index
+/// inputs may have host compute clamps or expansions ahead of them (pure
+/// `PIXEL_SHADING` / `DEPTH_STENCIL` / `RENDER_TARGET` waits do not stall
+/// subsequent compute dispatches).
+pub(crate) fn widen_after(scope: u32) -> u32 {
+    use sync::*;
+    if scope == NONE {
+        return NONE;
+    }
+    if scope & ALL != 0 || scope & !KNOWN != 0 {
+        return ALL;
+    }
+    let mut out = scope;
+    if scope & (DRAW | INDEX_INPUT | VERTEX_SHADING | EXECUTE_INDIRECT) != 0 {
         out |= COMPUTE_SHADING;
     }
     if scope & EXECUTE_INDIRECT != 0 {
@@ -581,7 +626,7 @@ pub(crate) fn valid(s: Scopes) -> Option<Scopes> {
         // A side without access: nothing to order.
         return None;
     }
-    if ab == access::COMMON || aa == access::COMMON {
+    if ab == access::COMMON {
         (sb, ab, sa, aa) = (sync::ALL, access::COMMON, sync::ALL, access::COMMON);
     }
     let v = Scopes { sync_before: sb, sync_after: sa, access_before: ab, access_after: aa };
@@ -632,12 +677,16 @@ fn needs(s: &Scopes, texture: bool, targets: bool) -> Result<Option<(Side, Side)
         && s.access_before & access::NO_ACCESS == 0
         && s.access_before & access::TARGET_WRITES != 0
     {
+        // Nothing after (a discard or texture-only access like
+        // `DEPTH_STENCIL_READ` handled by `ensure_state`): nothing to order.
+        if after == Side::No {
+            return Ok(None);
+        }
         if !targets || s.access_before & access::DEPTH_STENCIL_WRITE != 0 {
             return Err(Why::Target);
         }
-        // Nothing after (a discard): nothing to order.
         let written = s.access_before & (access::BUFFER | access::RENDER_TARGET | access::RESOLVE_DEST);
-        return Ok((after != Side::No).then_some((Side::Targets(written), after)));
+        return Ok(Some((Side::Targets(written), after)));
     }
     let hazard = match (before, after) {
         (Side::No, _) | (_, Side::No) => false,
@@ -663,19 +712,20 @@ struct Joined {
 }
 
 impl Joined {
-    fn add(&mut self, title_sync: u32, side: Side) {
+    fn add(&mut self, title_sync: u32, side: Side, is_before: bool) {
+        let widen_side = if is_before { widen_before } else { widen_after };
         match side {
             Side::Every => self.every = true,
             Side::Some(a) => {
-                self.sync |= widen(title_sync);
+                self.sync |= widen_side(title_sync);
                 self.access |= widen_access(a);
             }
             Side::Targets(a) => {
                 // The target writes' own sync (a resolve may be a host
-                // shader's: `widen` adds that), the title's other bits.
+                // shader's: `widen_side` adds that), the title's other bits.
                 let own = if a & access::RENDER_TARGET != 0 { sync::RENDER_TARGET } else { 0 }
                     | if a & access::RESOLVE_DEST != 0 { sync::RESOLVE } else { 0 };
-                self.sync |= widen(title_sync | own);
+                self.sync |= widen_side(title_sync | own);
                 self.access |= widen_access(a);
             }
             Side::No => {}
@@ -696,8 +746,20 @@ pub(crate) fn plan(items: &[Item], enhanced: bool, texture: impl Fn(This) -> Tex
 
 /// [`plan`], and with `targets` ([`targets`]; enhanced barriers only) a
 /// texture's target writes before go into the global barrier.
+#[allow(dead_code)]
 pub(crate) fn plan_with(items: &[Item], enhanced: bool, targets: bool, texture: impl Fn(This) -> Texture) -> Plan {
-    let (mut before, mut after, mut any) = (Joined::default(), Joined::default(), false);
+    plan_with_info(items, enhanced, targets, texture).0
+}
+
+/// Like [`plan_with`], also returning whether any item used target-write
+/// folding (`Side::Targets`), avoiding a second `plan()` pass for stats.
+pub(crate) fn plan_with_info(
+    items: &[Item],
+    enhanced: bool,
+    targets: bool,
+    texture: impl Fn(This) -> Texture,
+) -> (Plan, bool) {
+    let (mut before, mut after, mut any, mut used_targets) = (Joined::default(), Joined::default(), false, false);
     let mut uav: Vec<This> = Vec::new();
     for item in items {
         let (scopes, is_texture) = match item {
@@ -708,22 +770,25 @@ pub(crate) fn plan_with(items: &[Item], enhanced: bool, targets: bool, texture: 
         let need = match needs(scopes, is_texture, targets && enhanced) {
             Ok(Some(need)) => need,
             Ok(None) => continue,
-            Err(why) => return Plan::Drain(why),
+            Err(why) => return (Plan::Drain(why), false),
         };
         if enhanced {
-            before.add(scopes.sync_before, need.0);
-            after.add(scopes.sync_after, need.1);
+            if matches!(need.0, Side::Targets(_)) {
+                used_targets = true;
+            }
+            before.add(scopes.sync_before, need.0, true);
+            after.add(scopes.sync_after, need.1, false);
             any = true;
             continue;
         }
         let Item::Texture(t) = item else {
-            return Plan::Drain(if matches!(item, Item::Global(_)) { Why::Global } else { Why::Buffer });
+            return (Plan::Drain(if matches!(item, Item::Global(_)) { Why::Global } else { Why::Buffer }), false);
         };
         // Without enhanced barriers: shader writes before, and nothing else
         // to order, are an unordered access barrier on the texture.
         let uav_only = matches!(need.0, Side::Some(b) if b & access::WRITES == access::UNORDERED_ACCESS);
         if !uav_only {
-            return Plan::Drain(Why::Texture);
+            return (Plan::Drain(Why::Texture), false);
         }
         match texture(t.resource) {
             Texture::Plain => {
@@ -731,12 +796,12 @@ pub(crate) fn plan_with(items: &[Item], enhanced: bool, targets: bool, texture: 
                     uav.push(t.resource);
                 }
             }
-            Texture::Twin => return Plan::Drain(Why::Twin),
-            Texture::Alias => return Plan::Drain(Why::Alias),
-            Texture::Missing => return Plan::Drain(Why::Unresolved),
+            Texture::Twin => return (Plan::Drain(Why::Twin), false),
+            Texture::Alias => return (Plan::Drain(Why::Alias), false),
+            Texture::Missing => return (Plan::Drain(Why::Unresolved), false),
         }
     }
-    if any {
+    let plan = if any {
         let ((sync_before, access_before), (sync_after, access_after)) = (before.get(), after.get());
         match valid(Scopes { sync_before, sync_after, access_before, access_after }) {
             Some(s) => Plan::Global(s),
@@ -746,7 +811,8 @@ pub(crate) fn plan_with(items: &[Item], enhanced: bool, targets: bool, texture: 
         Plan::Uav(uav)
     } else {
         Plan::Nothing
-    }
+    };
+    (plan, used_targets)
 }
 
 /// Since the last barrier line: groups made precise (no barrier, a global
@@ -1236,12 +1302,11 @@ mod tests {
             }
         }
         // The title's depth-and-shader-read state on a buffer: the depth
-        // sync goes with the depth read, which a global barrier leaves out
-        // (the compute sync the depth stage widened to stays).
+        // sync goes with the depth read, which a global barrier leaves out.
         let read = Item::Buffer(buffer(scopes(sync::ALL_SHADING | sync::DEPTH_STENCIL, access::DEPTH_STENCIL_READ | SRV, sync::ALL_SHADING, UAV), 1));
         assert_eq!(
             plan(&[read], true, |_| Texture::Plain),
-            Plan::Global(scopes(sync::ALL_SHADING | sync::COMPUTE_SHADING, SRV, sync::ALL_SHADING, UAV))
+            Plan::Global(scopes(sync::ALL_SHADING, SRV, sync::ALL_SHADING, UAV))
         );
     }
 }

@@ -248,6 +248,48 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Priority order when choosing a pipeline's primary shader for grouping:
+/// heavier stages (pixel, compute, mesh) dominate DXIL -> ISA compile time,
+/// so grouping state variants by their primary shader lets the first variant
+/// warm the driver's per-shader ISA cache for every variant after it.
+fn stage_group_rank(stage_idx: u8) -> u8 {
+    match stage_idx {
+        1 => 6, // pixel
+        5 => 5, // compute
+        7 => 4, // mesh
+        4 => 3, // geometry
+        6 => 2, // amplification
+        0 => 1, // vertex
+        _ => 0,
+    }
+}
+
+/// Returns `(key_hex, primary_shader_hash)` for every pipeline known in `dir`.
+pub fn keys_with_groups(dir: &Path) -> Vec<(String, [u8; 32])> {
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, e| {
+        let key: String = e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        let mut best_hash = [0u8; 32];
+        let mut best_rank = 0u8;
+        if let Some(mut rest) = e.get(16..)
+            && let Some((&count, after)) = rest.split_first()
+        {
+            rest = after;
+            for i in 0..count {
+                let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
+                rest = after;
+                let rank = stage_group_rank(head[0]);
+                if i == 0 || rank > best_rank {
+                    best_rank = rank;
+                    best_hash.copy_from_slice(&head[1..]);
+                }
+            }
+        }
+        all.push((key, best_hash));
+    });
+    all
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -320,9 +362,56 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// not used unless [`use_library`] is also called).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// Enables `ID3D12PipelineLibrary1` persistence in a warm worker so compiled
+/// PSOs are written directly into `host-pipelines*.bin` (used on NVIDIA where
+/// the library stores compiled SASS directly).
+pub fn use_library(dir: PathBuf) {
+    super::library::use_pipeline_cache(dir);
+}
+
+/// Whether a live host D3D12 device is available (false if `VICTORY_D3D12_ADAPTER`
+/// matched no installed GPU or D3D12 initialization failed).
+pub fn has_host_device() -> bool {
+    crate::host::host().is_some()
+}
+
+/// Pre-populates `static-samplers.txt` from all shaders currently in
+/// `shaders-pack.bin` (NVIDIA `VICTORY_SAMPLER_ORDER` only) before warm
+/// workers launch so their very first `samplers::prime()` primes every static
+/// sampler in deterministic order and every PSO can be stored in the library.
+pub fn seed_static_samplers() {
+    if !super::samplers::on() {
+        return;
+    }
+    let list = crate::shader_cache::collect_packed_static_samplers();
+    if !list.is_empty() {
+        super::samplers::know(&list);
+    }
+}
+
+/// Flushes the pipeline library if enabled via [`use_library`].
+pub fn save_library() {
+    super::library::save(true);
+}
+
+/// Current process working-set size in bytes (0 if unavailable). Used by
+/// persistent warm workers to recycle cleanly before compiler memory grows
+/// unbounded across tens of thousands of pipelines.
+pub fn process_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: valid struct with `cb` initialized, querying current process.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok != 0 { pmc.WorkingSetSize as u64 } else { 0 }
 }
 
 /// The parts AMD's driver (RX 9070 XT, 32.0.32029) keeps its disk cache of
@@ -382,6 +471,125 @@ pub fn others_of_this_executable() -> usize {
     count
 }
 
+/// Long-lived in-process warm session: indexes `known-shaders.bin` and
+/// `known-pipelines.bin` ONCE and keeps translated DXIL shaders + root
+/// signatures warm in RAM across all batches, eliminating per-batch process
+/// respawns, full-file rescans, and 400 ms driver cache open stalls.
+pub struct WarmWorker {
+    places: HashMap<[u8; 32], (u8, u64, u32)>,
+    shader_file: std::fs::File,
+    pipelines: Vec<Vec<u8>>,
+    shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>>,
+    warmed: std::sync::atomic::AtomicBool,
+}
+
+impl WarmWorker {
+    pub fn open(dir: &Path) -> Option<Self> {
+        fault_log::start();
+        let mut places = HashMap::new();
+        walk_shaders(dir, |stage, hash, at, len| {
+            let _ = places.insert(hash, (stage, at, len));
+        });
+        let shader_file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+        let mut pipelines = Vec::new();
+        walk_pipelines(dir, |_, bytes| {
+            pipelines.push(bytes.to_vec());
+        });
+        Some(Self {
+            places,
+            shader_file,
+            pipelines,
+            shaders: Mutex::new(HashMap::new()),
+            warmed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn load_shader(&self, stage: &'static str, hash: &[u8; 32]) -> Option<Arc<Shader>> {
+        use std::os::windows::fs::FileExt;
+        if let Some(s) = self.shaders.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
+            return Some(s.clone());
+        }
+        let &(_, at, len) = self.places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        let mut done = 0;
+        while done < bytes.len() {
+            match self.shader_file.seek_read(&mut bytes[done..], at + done as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => done += n,
+            }
+        }
+        let s = super::shader(stage, &bytes);
+        self.shaders.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
+        Some(s)
+    }
+
+    /// Compiles `which` on `threads` threads using the shared in-memory shader
+    /// and pipeline tables. Returns indices refused by the host driver mid-batch.
+    pub fn make_batch(
+        &self,
+        which: &[usize],
+        threads: usize,
+        each: impl FnMut(usize, Option<(f64, bool)>) + Send,
+    ) -> Vec<usize> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let each = Mutex::new(each);
+        let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let refused = Mutex::new(Vec::new());
+        let shader_fn = |stage: &'static str, hash: &[u8; 32]| self.load_shader(stage, hash);
+        let work = |one: bool| {
+            while !stop.load(Ordering::Relaxed) {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&n) = which.get(at) else { return };
+                let Some(entry) = self.pipelines.get(n) else { continue };
+                tell(n, None);
+                fault_log::making(n);
+                let began = std::time::Instant::now();
+                let parsed = parse(entry, &shader_fn);
+                let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
+                if !made {
+                    // Only treat failures as a driver refusal (which tears down the
+                    // busy worker and isolates the pipeline) when every shader actually
+                    // translated — untranslatable shaders should never kill a persistent worker.
+                    let all_translated = parsed
+                        .as_ref()
+                        .is_some_and(|(shaders, _)| shaders.iter().all(|s| s.translated().is_some()));
+                    if all_translated {
+                        fault_log::refused(n);
+                        if at + 1 < which.len() || threads > 1 {
+                            stop.store(true, Ordering::Relaxed);
+                            refused.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                            return;
+                        }
+                    }
+                }
+                tell(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                if one {
+                    return;
+                }
+            }
+        };
+        let threads = threads.clamp(1, which.len().max(1));
+        if threads == 1 {
+            work(false);
+        } else {
+            // Only the very first pipeline of this worker process opens the
+            // driver cache (~400 ms); subsequent batches go straight to full
+            // multithreading with zero startup stall.
+            if !self.warmed.swap(true, Ordering::Relaxed) {
+                work(true);
+            }
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| work(false));
+                }
+            });
+        }
+        refused.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) on
 /// `threads` threads, and lets each go again: the driver's cache on disk
 /// keeps them. `each` is told the number before, and what came of it after:
@@ -402,83 +610,10 @@ pub fn make(
     threads: usize,
     each: impl FnMut(usize, Option<(f64, bool)>) + Send,
 ) -> Vec<usize> {
-    use std::os::windows::fs::FileExt;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    fault_log::start();
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
-    // A shader several pipelines share is read and translated once.
-    let shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>> = Mutex::new(HashMap::new());
-    let shader = |stage: &'static str, hash: &[u8; 32]| -> Option<Arc<Shader>> {
-        if let Some(s) = shaders.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
-            return Some(s.clone());
-        }
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        let mut done = 0;
-        while done < bytes.len() {
-            match file.seek_read(&mut bytes[done..], at + done as u64) {
-                Ok(0) | Err(_) => return None,
-                Ok(n) => done += n,
-            }
-        }
-        let s = super::shader(stage, &bytes);
-        shaders.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
-        Some(s)
+    let Some(worker) = WarmWorker::open(dir) else {
+        return Vec::new();
     };
-    let each = Mutex::new(each);
-    let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let refused = Mutex::new(Vec::new());
-    // one: returns after one pipeline.
-    let work = |one: bool| {
-        while !stop.load(Ordering::Relaxed) {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            let Some(&n) = which.get(at) else { return };
-            let Some(entry) = entries.get(&n) else { continue };
-            tell(n, None);
-            fault_log::making(n);
-            let began = std::time::Instant::now();
-            let parsed = parse(entry, &shader);
-            let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
-            if !made {
-                fault_log::refused(n);
-                // Others still to come, here or on another thread.
-                if parsed.is_some() && (at + 1 < which.len() || threads > 1) {
-                    stop.store(true, Ordering::Relaxed);
-                    refused.lock().unwrap_or_else(|e| e.into_inner()).push(n);
-                    return;
-                }
-            }
-            tell(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
-            if one {
-                return;
-            }
-        }
-    };
-    let threads = threads.clamp(1, which.len().max(1));
-    if threads == 1 {
-        work(false);
-    } else {
-        // The first alone: the driver opens its cache with it (some 400 ms,
-        // in which the other threads would wait for it, and each count as slow).
-        work(true);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| work(false));
-            }
-        });
-    }
-    refused.into_inner().unwrap_or_else(|e| e.into_inner())
+    worker.make_batch(which, threads, each)
 }
 
 #[allow(clippy::type_complexity)]

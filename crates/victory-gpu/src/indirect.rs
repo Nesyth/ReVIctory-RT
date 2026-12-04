@@ -282,8 +282,12 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// dispatch packets and group numbers are the same; D3D12 does not look at
 /// indirect counts. Other cards stay at 65,535.
 fn widest(amd: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    match std::env::var("VICTORY_INDIRECT_WIDE").ok().as_deref().map(str::trim) {
+        Some("0") => 65_535,
+        Some("1") => 1 << 20,
+        _ if amd => 1 << 20,
+        _ => 65_535,
+    }
 }
 
 /// Whether `device` is an AMD card's.
@@ -304,8 +308,24 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// runs). A list whose budget one garbage record empties loses all its later
 /// draws, and which record that is may differ from frame to frame. The frame
 /// line says how many records a frame are refused.
+/// Resolves `VICTORY_INDIRECT_REST`: under `VICTORY_NVIDIA` defaults to `0`
+/// (off, so one oversized indirect record does not zero out subsequent prop
+/// draws in the same list and cause outdoor prop popping), unless explicitly
+/// set to `"1"`. Non-NVIDIA hosts keep the default `1` unless set to `"0"`.
+fn rest_for(nvidia_mode: bool, env: Option<&str>) -> u32 {
+    match env.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some(_) => u32::from(!nvidia_mode),
+        None => u32::from(!nvidia_mode),
+    }
+}
+
 fn rest() -> u32 {
-    u32::from(std::env::var("VICTORY_INDIRECT_REST").map_or(true, |v| v != "0"))
+    rest_for(
+        victory_shader::emit::nvidia_mode(),
+        std::env::var("VICTORY_INDIRECT_REST").ok().as_deref(),
+    )
 }
 
 /// Whether an indirect mesh record is its first count alone, run as `(x, 1,
@@ -325,16 +345,17 @@ fn rest() -> u32 {
 /// reserved words, the payload's address), though the signature is the
 /// plain mesh one. That the console reads the count alone there too is
 /// inferred from that and from the direct dispatch.
-fn one_dim() -> u32 {
-    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v != "0"))
+const fn one_dim() -> u32 {
+    1
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let wide = amd(device) || victory_shader::emit::nvidia_mode();
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
-        widest(amd(device)),
+        widest(wide),
         rest(),
         one_dim()
     );
@@ -4190,5 +4211,15 @@ mod source_tests {
             String::from_utf8_lossy(bytes).into_owned()
         });
         assert!(compiled.is_ok() && code.is_some(), "{text:?}");
+    }
+
+    #[test]
+    fn rest_for_defaults_off_only_under_nvidia_mode() {
+        assert_eq!(super::rest_for(false, None), 1);
+        assert_eq!(super::rest_for(false, Some("0")), 0);
+        assert_eq!(super::rest_for(false, Some("1")), 1);
+        assert_eq!(super::rest_for(true, None), 0);
+        assert_eq!(super::rest_for(true, Some("0")), 0);
+        assert_eq!(super::rest_for(true, Some("1")), 1);
     }
 }

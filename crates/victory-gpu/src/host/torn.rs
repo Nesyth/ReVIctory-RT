@@ -27,9 +27,10 @@ use std::sync::atomic::AtomicU8;
 
 use super::*;
 
-/// `VICTORY_FETCH_CHECK=1`; off by default until a run has shown how often a
-/// piece is caught (the frame-rate line says so) and what the hashes cost
-/// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
+/// `VICTORY_FETCH_CHECK=1`; off by default (`VICTORY_FETCH_CHECK=1` enables).
+/// Only active when `VICTORY_RELAY_COPY=1` fetches card buffers on the async
+/// copy queue concurrently with Direct-queue writes; expands partial fetches to
+/// whole 64 KiB pieces and hashes them on `victory-land` threads before merge.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))

@@ -175,6 +175,13 @@ pub(super) struct Unlanded {
     seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
 }
 
+impl Unlanded {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+}
+
 /// The copies at their place of flights in the air. (Title memory has what it
 /// took of them, so their declared writes are none that anything reads early.)
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -261,7 +268,7 @@ fn reads_any(writes: &[(usize, usize, usize)], runs: &[&HostList], steps: bool) 
     let mut all = Vec::new();
     join_ranges(&mut all, writes.iter().map(|w| (w.0, w.1)));
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        list.deferred_read().copies.iter().any(|step| match step {
             &Step::Host(_, (from, to)) => steps && touches(&all, from, to),
             Step::Refresh(shadow, at, len) if touches(&all, *at, *at + *len) && !shadow.in_place() => {
                 let own = Arc::as_ptr(shadow) as usize;

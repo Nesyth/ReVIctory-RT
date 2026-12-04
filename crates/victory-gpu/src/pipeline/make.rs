@@ -60,15 +60,27 @@ impl Pending {
             if let Some(tag) = crate::shader_cache::rt_native_tag(&s.hash) {
                 key.update(tag.as_bytes());
             }
+            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
+            // apart (the plain key stays as it was).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
+
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let made = OnceLock::new();
+        if let Some(why) = left_out(&shaders) {
+            tracing::info!(shaders = ?shaders, why, "host pipeline left out");
+            let _ = made.set(None);
+        }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            made: OnceLock::new(),
+            made,
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -414,10 +426,57 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
+}
+
+/// Shader hashes whose pipelines are left out in every build
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; unset/empty on AMD, set under
+/// `-Nvidia` to skip face relocation `02384a60fda6f2d0` and heat-haze
+/// `731a39171b568298` which produces dark/warped silhouette blocks with DLSS).
+fn parse_leave_out(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| parse_leave_out(&std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default()))
+}
+
+/// Tiled volumetric water lighting (`water_shading:CS_TransmissionVolumetrics_Tiled`
+/// and `_Tiled_LocalLights`): single-wave64 compute shaders that only lower
+/// via wave-wide fallback on 32-lane NVIDIA hosts, leaving dark rectangular
+/// tile blocks along shores, around boats, and under bridges while costing
+/// significant GPU time. Left out under `VICTORY_NVIDIA` on Wave32 hosts
+/// unless `VICTORY_WATER_LIGHT=1` is explicitly set; AMD is untouched.
+const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+
+fn water_light_left_out_for(nvidia_mode: bool, max_wave: u32, force_on: bool, hash: &str) -> bool {
+    nvidia_mode && max_wave == 32 && !force_on && WATER_LIGHT.contains(&hash)
+}
+
+fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static FORCE_ON: OnceLock<bool> = OnceLock::new();
+    let force_on = *FORCE_ON.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"));
+    let nvidia = victory_shader::emit::nvidia_mode();
+    let max_wave = victory_shader::emit::host_settings()[0];
+    shaders.iter().any(|s| water_light_left_out_for(nvidia, max_wave, force_on, s.hash.as_str()))
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    let listed = leave_out();
+    if !listed.is_empty() && shaders.iter().any(|s| listed.contains(&s.hash)) {
+        return Some("named in VICTORY_LEAVE_OUT");
+    }
+    if water_light_left_out(shaders) {
+        return Some("water tiled light on NVIDIA wave32 (dark tile blocks; VICTORY_WATER_LIGHT=1 runs it)");
+    }
+    None
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -431,6 +490,23 @@ pub(crate) fn early(p: &Arc<Pending>) {
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+}
+
+/// Claims what remains of `frame`'s wait `budget` from `spent`.
+/// A stale frame number (`frame < spent.0`) gets nothing instead of resetting
+/// the newer frame's budget to be spent again.
+fn take_frame_budget(spent: &mut (u64, Duration), frame: u64, budget: Duration, shared: bool) -> Duration {
+    if spent.0 != u64::MAX && frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    if shared {
+        spent.1 += left;
+    }
+    left
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -447,14 +523,7 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        take_frame_budget(&mut spent, frame, budget, shared)
     };
     if left.is_zero() {
         return;
@@ -621,10 +690,25 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// Effective concurrency limit for `slow` early pipelines. On NVIDIA
+/// (`VICTORY_NVIDIA`), once a persisted pipeline library blob is loaded,
+/// entries in `slow-pipelines.txt` are cached library loads rather than cold
+/// multi-second compiles, so lifting the quarter-worker cap once `early` is
+/// empty lets all workers finish startup 4x faster instead of idling 75% of
+/// the pool. Unchanged when `VICTORY_NVIDIA` is off or on a cold cache.
+fn effective_slow_limit(base_limit: usize, nvidia_mode: bool, has_loaded_blob: bool) -> usize {
+    if nvidia_mode && has_loaded_blob { usize::MAX } else { base_limit }
+}
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let limit = effective_slow_limit(
+            slow_limit(),
+            victory_shader::emit::nvidia_mode(),
+            super::library::has_loaded_blob(),
+        );
+        if let Some(p) = queue.pop(screens_only, limit) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -841,5 +925,42 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn stale_frame_does_not_reset_wait_budget() {
+        let budget = Duration::from_millis(500);
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert_eq!(take_frame_budget(&mut spent, 10, budget, true), budget);
+        assert_eq!(spent, (10, budget));
+        // An older frame arriving late gets nothing and leaves frame 10 intact.
+        assert_eq!(take_frame_budget(&mut spent, 9, budget, true), Duration::ZERO);
+        assert_eq!(spent, (10, budget));
+        assert_eq!(take_frame_budget(&mut spent, 10, budget, true), Duration::ZERO);
+        // Advancing to frame 11 grants a fresh budget.
+        assert_eq!(take_frame_budget(&mut spent, 11, budget, true), budget);
+        assert_eq!(spent, (11, budget));
+    }
+
+    #[test]
+    fn nvidia_loaded_blob_lifts_slow_worker_cap_only_under_nvidia_mode() {
+        assert_eq!(effective_slow_limit(4, false, true), 4);
+        assert_eq!(effective_slow_limit(4, false, false), 4);
+        assert_eq!(effective_slow_limit(4, true, false), 4);
+        assert_eq!(effective_slow_limit(4, true, true), usize::MAX);
+    }
+
+    #[test]
+    fn water_light_and_leave_out_stay_gated_to_nvidia_wave32() {
+        assert!(!water_light_left_out_for(false, 32, false, "5dc3b25986622949"));
+        assert!(!water_light_left_out_for(true, 64, false, "5dc3b25986622949"));
+        assert!(!water_light_left_out_for(true, 32, true, "5dc3b25986622949"));
+        assert!(water_light_left_out_for(true, 32, false, "5dc3b25986622949"));
+        assert!(water_light_left_out_for(true, 32, false, "6f225b641c5b0708"));
+        assert!(!water_light_left_out_for(true, 32, false, "731a39171b568298"));
+        assert_eq!(
+            parse_leave_out("02384a60fda6f2d0, 731A39171B568298, invalid, short"),
+            vec!["02384a60fda6f2d0".to_owned(), "731a39171b568298".to_owned()]
+        );
     }
 }

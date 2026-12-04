@@ -35,7 +35,7 @@
 //! until the fallback looks at its page; nothing reads such a slot as a
 //! descriptor (the title wrote no descriptor there).
 
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}, fence};
 
 /// Whether renderer port #2 is on.
 pub fn on() -> bool {
@@ -194,17 +194,36 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         // Cleared before its slots are read: a mark set meanwhile sets it again.
         chunk.swap(0, AcqRel);
         let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
-            if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
+        let slice = &a.slots[first..(first + CHUNK).min(a.count)];
+        // Producers only ever store 1 (after writing the descriptor and before
+        // marking the chunk), and `take` is the sole clearer. Plain relaxed
+        // stores + one trailing `SeqCst` fence replace ~100k per-slot `LOCK
+        // XCHG` instructions per frame while keeping the exact visibility
+        // invariant: any store of 1 ordered before our store of 0 has its
+        // preceding descriptor write visible after the fence; any store of 1
+        // ordered after leaves the slot set and re-marks the chunk.
+        let mut i = 0usize;
+        while i < slice.len() {
+            if slice[i].load(Relaxed) == 0 {
+                i += 1;
                 continue;
             }
-            let index = (first + i) as u32;
-            n += 1;
+            let run_start = i;
+            while i < slice.len() && slice[i].load(Relaxed) != 0 {
+                slice[i].store(0, Relaxed);
+                i += 1;
+            }
+            let run_len = (i - run_start) as u32;
+            let index = (first + run_start) as u32;
+            n += u64::from(run_len);
             match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
+                Some((at, len)) if *at + *len == index => *len += run_len,
+                _ => runs.push((index, run_len)),
             }
         }
+    }
+    if n > 0 {
+        fence(SeqCst);
     }
     TAKEN[0].fetch_add(n, Relaxed);
     TAKEN[1].fetch_add(1, Relaxed);

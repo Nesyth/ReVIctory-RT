@@ -474,6 +474,13 @@ wire_enum! {
         1 Placed { heap: u32, offset: u64 },
         /// A swap chain's buffer.
         2 BackBuffer {},
+        /// A reserved resource (`CreateReservedResource`): no memory of its
+        /// own, only tiles of heaps mapped into it. The regions mapped by
+        /// the time the frame was written, in the order `UpdateTileMappings`
+        /// took them, each `[subresource, x, y, z, tiles, use_box, width,
+        /// height, depth, unmapped]`; the replay maps them to heaps of its
+        /// own, so the card reads the same tiles through the same layout.
+        3 Reserved { regions: Vec<[u32; 10]> },
     }
 }
 

@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Object;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Whether objects are noted (`VICTORY_VRAM_LEDGER`; `0`: none).
-pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_VRAM_LEDGER")
+pub(crate) const fn on() -> bool {
+    true
 }
 
 /// Makers noted apart; the last slot takes every maker past those.

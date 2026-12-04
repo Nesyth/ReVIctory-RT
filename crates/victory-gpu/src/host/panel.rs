@@ -368,6 +368,8 @@ impl StartupState {
 
 /// The panel of a presenter.
 pub(super) struct Panel {
+    log_hitches: bool,
+    previous_present: Option<(Instant, Counters)>,
     began: Instant,
     since: Instant,
     frames: u32,
@@ -387,7 +389,7 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool),
+    drawn_for: (f32, (u32, u32), bool, bool, bool),
     menu: MenuState,
     actions: Vec<Action>,
     /// The startup card's state, while it is shown (`None` once gone).
@@ -422,8 +424,11 @@ impl Panel {
         if self.startup.as_ref().is_some_and(|s| !s.shown()) {
             self.startup = None;
         }
-        let shown =
-            overlay::menu_open() || overlay::hud_shown() || self.startup.is_some() || rec_mark().is_some();
+        let shown = overlay::menu_open()
+            || overlay::picker::is_open()
+            || overlay::hud_shown()
+            || self.startup.is_some()
+            || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
         }
@@ -437,6 +442,8 @@ impl Panel {
             since: now,
             frames: 0,
             last: now,
+            log_hitches: crate::switch::on("VICTORY_PANEL_LOG"),
+            previous_present: None,
             worst: 0.0,
             before: Counters::default(),
             history: VecDeque::new(),
@@ -449,7 +456,7 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false),
+            drawn_for: (0.0, (0, 0), false, false, false),
             menu: MenuState::default(),
             actions: Vec::new(),
             startup: overlay::startup_card().then(|| StartupState::new(now)),
@@ -466,6 +473,9 @@ impl Panel {
     /// this call.
     pub(super) fn frame(&mut self, line: bool) {
         input::poll();
+        if self.log_hitches {
+            self.log_present();
+        }
         self.line_frames += 1;
         let line_frames = self.line_frames;
         if line {
@@ -509,6 +519,29 @@ impl Panel {
         }
         let Some(host) = super::host() else { return };
         self.sample(host, now, elapsed);
+    }
+
+    fn log_present(&mut self) {
+        let now = Instant::now();
+        let frame = crate::frame::current();
+        if input::performance_mark() {
+            tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
+        }
+        let counters = Counters::now();
+        if let Some((before, previous)) = self.previous_present.replace((now, counters))
+            && now.duration_since(before) >= Duration::from_millis(150)
+        {
+            let delta = counters.since(previous, 1.0);
+            tracing::info!(
+                target: "victory_gpu::perf",
+                frame,
+                interval_ms = now.duration_since(before).as_secs_f64() * 1e3,
+                submit_work_ms = delta[0] / 1e3,
+                gpu_idle_ms = delta[1] / 1e3,
+                dropped_draws = delta[4] as u64,
+                "SLOW_PRESENT"
+            );
+        }
     }
 
     /// Takes the numbers: `elapsed` since the last time, over `self.frames`.
@@ -644,6 +677,7 @@ impl Panel {
         size: (u32, u32),
         pixels_per_point: f32,
         menu: bool,
+        picker: bool,
         hud: bool,
         startup: Option<Startup>,
     ) {
@@ -652,8 +686,10 @@ impl Panel {
             ui::apply_style(&ctx);
             ctx
         });
+        let interactive = menu || picker;
         let points = egui::vec2(size.0 as f32 / pixels_per_point, size.1 as f32 / pixels_per_point);
-        let (events, modifiers) = if menu { Self::events(points) } else { (Vec::new(), egui::Modifiers::default()) };
+        let (events, modifiers) =
+            if interactive { Self::events(points) } else { (Vec::new(), egui::Modifiers::default()) };
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(self.began.elapsed().as_secs_f64()),
@@ -683,14 +719,17 @@ impl Panel {
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
             }
-            if menu && !ui::menu(ctx, stats, state, ambient_on, actions) {
+            if menu && !picker && !ui::menu(ctx, stats, state, ambient_on, actions) {
                 closed = true;
+            }
+            if picker {
+                overlay::picker::draw(ctx);
             }
         });
         if closed {
             overlay::set_menu(false);
         }
-        ui::set_wants_keyboard(menu && ctx.wants_keyboard_input());
+        ui::set_wants_keyboard(interactive && ctx.wants_keyboard_input());
         input::set_cursor(match output.platform_output.cursor_icon {
             egui::CursorIcon::Text => input::Cursor::Text,
             egui::CursorIcon::PointingHand => input::Cursor::Hand,
@@ -740,7 +779,7 @@ impl Panel {
     ) -> bool {
         let back = target;
         self.last_size = (width, height);
-        let (menu, hud) = (overlay::menu_open(), overlay::hud_shown());
+        let (menu, picker, hud) = (overlay::menu_open(), overlay::picker::is_open(), overlay::hud_shown());
         if !self.showing() {
             return false;
         }
@@ -762,7 +801,7 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, startup);
+        let drawn_for = (pixels_per_point, (width, height), menu, picker, startup);
         // The startup card's bar moves: egui runs for it 15 times a second.
         let animate = self
             .startup
@@ -770,13 +809,13 @@ impl Panel {
             .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
         let mark = rec_mark();
         let marked = self.mark != mark;
-        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+        if menu || picker || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
             self.mark = mark;
             let card = self.startup.as_mut().map(|s| {
                 s.last_run = Some(Instant::now());
                 s.now()
             });
-            self.run(host, list, (width, height), pixels_per_point, menu, hud, card);
+            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud, card);
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {

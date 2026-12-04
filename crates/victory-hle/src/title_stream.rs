@@ -313,6 +313,7 @@ impl Window {
         let share = |n: u64| n as f64 * 100.0 / self.looks.max(1) as f64;
         let mean = |sum: u64| sum as f64 / self.looks.max(1) as f64;
         tracing::info!(
+            target: "victory::stats",
             "title streaming (VICTORY_TITLE_STREAM_PROBE): {:.1} title frames/s; texture level pool {} MB in use (most {}, peak {}) of {} MB, \
              over-limit mark set at {:.0}% of looks, within 2% of the limit at {:.0}%; batch ring {:.1} batches begun/s and {:.1} retired/s, \
              at most {} in flight, at most {} MB in flight or reserved (limit 512); job lists: {:.1} waiting (most {}), {:.1} issued (most {}), \
@@ -389,7 +390,7 @@ fn run(base: usize) {
             if now.begun != start.begun || now.waiting.is_some_and(|n| n > 0) {
                 window.line(&start, &now, seconds);
                 if let Some(pump) = crate::title_pump::line() {
-                    tracing::info!("title pump (VICTORY_TITLE_PUMP_POLL, VICTORY_TITLE_PUMP_WHY): {pump}");
+                    tracing::info!(target: "victory::stats", "title pump (VICTORY_TITLE_PUMP_POLL, VICTORY_TITLE_PUMP_WHY): {pump}");
                 }
             }
             start = now;

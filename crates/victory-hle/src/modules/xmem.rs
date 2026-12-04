@@ -65,6 +65,88 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// Console GPU page-protection bits in `XMemVirtualAlloc`'s `protect` argument.
+/// Regions carrying a read-only GPU protection bit without either writable bit
+/// cannot be written by shaders on console hardware.
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 =
+    PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+const HOST_PAGE: usize = 4096;
+
+fn page_aligned_range(at: usize, size: usize) -> Option<(usize, usize)> {
+    if at == 0 || size == 0 {
+        return None;
+    }
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.checked_add(size)?.checked_next_multiple_of(HOST_PAGE)?;
+    Some((start, end - start))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    ReadOnly,
+    Clear,
+    Keep,
+}
+
+fn classify_gpu_protection(asked: u32) -> GpuProtection {
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0
+        || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0
+    {
+        GpuProtection::Clear
+    } else {
+        GpuProtection::Keep
+    }
+}
+
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    let Some((at, size)) = page_aligned_range(at, size) else {
+        return;
+    };
+    match classify_gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(at, size),
+        GpuProtection::Clear => victory_gpu::title_memory_gpu_writable(at, size),
+        GpuProtection::Keep => {}
+    }
+}
+
+/// `VICTORY_NONCOHERENT_NO_BACK=1` (off by default, enabled under `-Nvidia`):
+/// graphics memory without `PAGE_GRAPHICS_COHERENT` (`0x20000`) is noted like
+/// write-combined memory (`VICTORY_WC_NO_BACK`), so shader writes into
+/// non-coherent graphics pools (such as the 32-bit graphics heap's culling and
+/// indirect buffers) stay on the card without 3+ ms compare/fetch/merge, while
+/// coherent CPU-readback blocks (`0x22004`) continue to read back normally.
+fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
+    const COHERENT: u64 = 0x2_0000;
+    const GPU_ACCESS: u64 = (PAGE_GRAPHICS_RO_MASK | PAGE_GRAPHICS_RW_MASK) as u64;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_NONCOHERENT_NO_BACK").is_some_and(|v| v == "1"));
+    if !on
+        || at == 0
+        || size == 0
+        || flags & GRAPHICS != GRAPHICS
+        || protect & COHERENT != 0
+        || protect & GPU_ACCESS == 0
+    {
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        size = format_args!("{size:#x}"),
+        protect = format_args!("{protect:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "graphics memory not kept coherent: shader writes stay on the card (VICTORY_NONCOHERENT_NO_BACK)"
+    );
+    victory_gpu::title_memory_write_combined(at, size);
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -120,7 +202,16 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Still note
+            // its console GPU page-protection bits (e.g. EXECUTE_READ vs
+            // READWRITE on split sub-regions of the 32-bit graphics heap).
+            if !base.is_null() {
+                if asked & WRITE_COMBINED != 0 {
+                    victory_gpu::title_memory_write_combined(base as usize, size);
+                }
+                note_gpu_protection(base as usize, size, asked);
+                noncoherent_no_back(asked as u64, flags, base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -230,6 +321,15 @@ pub extern "system" fn XMemVirtualAlloc(
         if !placeholder {
             wcreads::asked(at as usize, size);
         }
+    }
+    if !at.is_null() {
+        if kind & MEM_RESERVE != 0
+            && let Some((page_at, page_size)) = page_aligned_range(at as usize, size)
+        {
+            victory_gpu::title_memory_gpu_writable(page_at, page_size);
+        }
+        note_gpu_protection(at as usize, size, asked);
+        noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -390,6 +490,62 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// The least size of a block [`XMemAllocDefault`] takes from write-watched
+/// virtual memory below 2^40 instead of the host heap, in bytes
+/// (`VICTORY_ALLOC_WATCHED_KB`; unset or 0: none, every block from the host
+/// heap as before).
+///
+/// The host heap's memory is not write-watched, so a title buffer in it is
+/// compared whole wherever a refresh looks for what the CPU wrote. The
+/// title's committed resources take their memory here (its allocation hook
+/// calls this for the graphics allocator): one buffer of 21 MB at
+/// 0x1caa1020000 was looked at 2.1 times a frame, 44 MB and 11.7 ms of the
+/// refreshing threads, for 0.15 MB that had changed, and was the longest
+/// refresh of the flushes the submitting thread waits for (13.5 of 16.4 ms;
+/// play-20261201-212630, a Xeon E5-2680 v4).
+fn watched_from() -> usize {
+    static FROM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("VICTORY_ALLOC_WATCHED_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    })
+}
+
+/// The blocks [`XMemAllocDefault`] took from virtual memory ([`watched_from`]).
+static WATCHED_BLOCKS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Allocates a single write-watched block below 2^40 and tracks it in [`WATCHED_BLOCKS`].
+fn alloc_watched(size: usize, align: usize) -> *mut c_void {
+    let pages = if align > PAGE { PAGES_2M } else { 0 };
+    let at = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        size,
+        MEM_RESERVE | MEM_COMMIT | pages,
+        GRAPHICS,
+        PAGE_READWRITE,
+    );
+    if !at.is_null() {
+        WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+    }
+    at
+}
+
+/// Releases `address` if it was tracked in [`WATCHED_BLOCKS`].
+fn free_watched(address: *mut c_void) -> bool {
+    if !(address as usize).is_multiple_of(PAGE) {
+        return false;
+    }
+    if WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
+        title_virtual_free(address, 0, MEM_RELEASE);
+        return true;
+    }
+    false
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -404,6 +560,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // A big block from write-watched memory below 2^40 (`watched_from`).
+    let from = watched_from();
+    let align = layout.align();
+    if from != 0 && size >= from && align <= 2 * MIB {
+        let at = alloc_watched(size, align);
+        if !at.is_null() {
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -437,6 +602,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
+        if watched_from() != 0 && free_watched(address) {
+            return;
+        }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         dealloc(
@@ -453,8 +621,9 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 // Physical pages: on the console, 64 KiB frames a title maps into its own
 // reservations, at more than one address if it likes. Here each allocation
-// is a pagefile-backed section, its pages are 64 KiB slices of it, and a
-// mapping is a view of consecutive slices in place of a host placeholder.
+// is a pagefile-backed section (a large one several, `section_pages_most`),
+// its pages are 64 KiB slices of it, and a mapping is a view of consecutive
+// slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
 
@@ -749,6 +918,83 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Allocations of at most this many pages are one section: the 32-bit graphics
+/// heap (185 MB, taken in one call) has to be one stretch of one ([`arrange`]).
+const ONE_SECTION: usize = 256 * MIB / PAGE;
+
+/// Most pages of a section of a larger allocation (`VICTORY_SECTION_MB`, 64
+/// unless set; 0: an allocation is one section, whatever its size).
+///
+/// The host keeps the views of a section in one list under one lock. When it
+/// moves pages about to put large ones together again, it walks that list for
+/// each shared page it takes, and whoever maps or unmaps a view of the section
+/// waits: 1 to 4 ms a page with a pool's views, a hundred thousand of one page
+/// each, all of one section. In one profile the title's thread that copies
+/// page mappings waited for that walk 225 times in a row, 342 ms of 367
+/// without a frame. A section of 64 MB has some thousand views at most.
+fn section_pages_most() -> usize {
+    static MOST: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_SECTION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .saturating_mul(MIB / PAGE)
+    });
+    *MOST
+}
+
+/// How many pages each section of an allocation of `n` has, in order.
+fn section_lengths(n: usize, whole: bool, most: usize) -> Vec<usize> {
+    if whole || most == 0 || n <= most {
+        return vec![n];
+    }
+    let mut lengths = vec![most; n / most];
+    if !n.is_multiple_of(most) {
+        lengths.push(n % most);
+    }
+    lengths
+}
+
+/// The pagefile-backed sections of an allocation of `size` bytes, in order:
+/// handle and pages. Their pages are committed when first mapped or written
+/// (`commit`): the title asks for 6.1 GiB at once, which a busy host often
+/// cannot commit (error 1450). `None` (with the host's last error): not all of
+/// them could be made, and none is left.
+fn make_sections(size: usize) -> Option<Vec<(HANDLE, usize)>> {
+    let n = size / PAGE;
+    let mut made: Vec<(HANDLE, usize)> = Vec::new();
+    for pages in section_lengths(n, on_wine() || n <= ONE_SECTION, section_pages_most()) {
+        let bytes = (pages * PAGE) as u64;
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                // Under Wine a committed section is a sparse file, free until
+                // touched, and committing a reserved one page by page costs a
+                // wineserver request each that scans every range committed so
+                // far: commit it whole there.
+                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                (bytes >> 32) as u32,
+                bytes as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            for (handle, _) in made {
+                // SAFETY: made above, nothing else has it.
+                unsafe { CloseHandle(handle) };
+            }
+            // SAFETY: a plain call; closing may have changed the last error.
+            unsafe { windows_sys::Win32::Foundation::SetLastError(error.raw_os_error().unwrap_or(0) as u32) };
+            return None;
+        }
+        made.push((handle, pages));
+    }
+    Some(made)
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -766,54 +1012,46 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if pool_commit() && !on_wine() {
         return allocate_committed(flags, n, count, pages);
     }
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
+    let Some(sections) = make_sections(size) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
+    };
+    if sections.len() > 1 {
+        tracing::info!(
+            mb = size / MIB,
+            sections = sections.len(),
+            "title pages in several sections, so that none has too many views (VICTORY_SECTION_MB)"
+        );
     }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        sections = sections.len(),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+    let sections = sections.into_iter().map(|(handle, pages)| {
+        // For the GPU side's in-place census: only a committed section can be
+        // opened as a host heap.
+        victory_gpu::title_memory_section(handle as usize, (pages * PAGE) as u64, on_wine());
+        Arc::new(Section {
+            handle,
+            pages,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        })
     });
+    let sections: Vec<Arc<Section>> = sections.collect();
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let slices = sections
+        .iter()
+        .flat_map(|section| (0..section.pages).map(|index| Slice { section: section.clone(), index }));
+    for (k, slice) in slices.enumerate() {
+        table.pages.insert(first + k * FRAMES, slice);
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -1331,9 +1569,8 @@ impl Drop for Costed {
 /// could be mapped. A page took up to four calls (unmap, split, map,
 /// commit), twice: the title maps a page into its pool and then has the GPU
 /// map it into its tiled heap.
-fn lean() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_LEAN").is_none_or(|v| v != "0"));
-    *ON
+const fn lean() -> bool {
+    true
 }
 
 /// The title's streaming thread runs below normal priority, as do sixteen
@@ -1345,11 +1582,6 @@ pub(crate) fn lift_thread() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
-    if !*ON {
-        return;
-    }
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
@@ -3400,7 +3632,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0
+        && kind & MEM_COALESCE_PLACEHOLDERS != 0
+        && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
+    {
+        victory_gpu::title_memory_gpu_writable(page_at, page_size);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -4280,6 +4519,69 @@ mod tests {
         pages
     }
 
+    #[test]
+    fn a_large_allocation_is_cut_into_sections_and_a_small_one_is_not() {
+        assert_eq!(section_lengths(5, false, 2), vec![2, 2, 1]);
+        assert_eq!(section_lengths(4, false, 2), vec![2, 2]);
+        assert_eq!(section_lengths(2, false, 2), vec![2]);
+        assert_eq!(section_lengths(1, false, 2), vec![1]);
+        // One heap, or asked to stay whole.
+        assert_eq!(section_lengths(5, true, 2), vec![5]);
+        assert_eq!(section_lengths(5, false, 0), vec![5]);
+        // The 32-bit heap's 185 MB stay in one section.
+        let pages = allocate(185 * MIB / PAGE);
+        let sections: std::collections::HashSet<usize> =
+            pages.iter().map(|p| Arc::as_ptr(&page_table().pages[p].section) as usize).collect();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    /// The host walks all views of a section under its lock, so no section of
+    /// a large pool may have them all. What the title sees stays the same.
+    #[test]
+    fn pages_of_a_large_pool_lie_in_many_sections_and_map_across_them() {
+        let _alone = copier_tests();
+        let most = section_pages_most();
+        let n = ONE_SECTION + most + 3;
+        let pages = allocate(n);
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + FRAMES), "numbers follow on as before");
+        let mut held: HashMap<usize, usize> = HashMap::new();
+        for page in &pages {
+            let slice = page_table().pages.get(page).cloned().expect("known page");
+            assert!(slice.index < slice.section.pages);
+            *held.entry(Arc::as_ptr(&slice.section) as usize).or_default() += 1;
+        }
+        assert!(held.values().all(|&pages| pages <= most), "{:?}", held.values().max());
+        assert_eq!(held.values().sum::<usize>(), n);
+
+        // Four pages, two on each side of a cut, at two places.
+        let across = &pages[most - 2..most + 2];
+        let reserve =
+            || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 4, across.as_ptr()), a);
+        assert!(map_aliases(&[(b as u64, a as u64, 4 * PAGE as u64)]));
+        for (k, &page) in across.iter().enumerate() {
+            let value = 0x100 + k as u64;
+            // SAFETY: mapped read-write at both.
+            unsafe {
+                a.wrapping_byte_add(k * PAGE).cast::<u64>().write(value);
+                assert_eq!(b.wrapping_byte_add(k * PAGE).cast::<u64>().read(), value);
+            }
+            assert_eq!(page_bytes(page)[..8], value.to_le_bytes());
+        }
+        assert_eq!(
+            runs(across, 0, 4 * PAGE).map(|r| r.iter().map(|&(_, n)| n).collect::<Vec<_>>()),
+            Some(vec![2, 2])
+        );
+        for at in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
+        assert!(!page_table().pages.contains_key(&pages[0]) && !page_table().pages.contains_key(&pages[n - 1]));
+    }
+
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = page_table().pages.get(&page).cloned().expect("known page");
@@ -4411,5 +4713,22 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn watched_default_blocks_alloc_below_40bit_and_free() {
+        let at = alloc_watched(2 * PAGE, PAGE);
+        assert!(!at.is_null());
+        assert_eq!(at as usize % PAGE, 0);
+        assert!((at as usize) < (1usize << 40));
+        // SAFETY: `alloc_watched` committed `2 * PAGE` readable/writable bytes.
+        unsafe {
+            std::ptr::write_bytes(at.cast::<u8>(), 0xAB, 2 * PAGE);
+            assert_eq!(*at.cast::<u8>(), 0xAB);
+        }
+        assert!(free_watched(at));
+        assert!(!free_watched(at));
+        // Unaligned addresses bypass the lock and return false.
+        assert!(!free_watched((at as usize + 16) as *mut c_void));
     }
 }

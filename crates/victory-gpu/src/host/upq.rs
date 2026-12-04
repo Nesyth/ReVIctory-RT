@@ -207,21 +207,24 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
 pub(super) type Range<'a> = (&'a ID3D12Resource, u64, &'a ID3D12Resource, u64);
 
 /// Sends `ranges` (card side, offset, CPU side, bytes; the same offset on
-/// both sides) up on the copy queue into our buffer and makes the drawing
-/// queue wait for that; then `record` gets, for each range, our buffer and
-/// the range's offset in it, to copy from there on the drawing queue.
-/// `None`: nothing was sent (too many bytes, or nothing could be made); the
-/// caller copies as before.
+/// both sides) up on the copy queue into our buffer and, when `drawing` is
+/// `Some`, makes the drawing queue wait for that (when `None`, returns the
+/// `(fence, value)` for the caller to wait on before executing the recorded
+/// list); then `record` gets, for each range, our buffer and the range's
+/// offset in it, to copy from there on the drawing queue. `None`: nothing
+/// was sent (too many bytes, or nothing could be made); the caller copies
+/// as before.
 ///
 /// # Safety
 /// Live buffers, the ranges lie in them; the CPU's sides hold the bytes to
-/// send; `drawing` is the queue the lists that read the card sides go to.
-pub(super) unsafe fn send(
+/// send; `drawing` (or the caller's queue) is the queue the lists that read
+/// the card sides go to.
+pub(super) unsafe fn send_with_wait(
     host: &super::Host,
-    drawing: &ID3D12CommandQueue,
+    drawing: Option<&ID3D12CommandQueue>,
     ranges: &[Range<'_>],
     mut record: impl FnMut(usize, &ID3D12Resource, u64),
-) -> Option<Slot> {
+) -> Option<(Slot, Option<(ID3D12Fence, u64)>)> {
     let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(256)).sum();
     if total == 0 || total > MOST {
         STATS[3].fetch_add(1, Relaxed);
@@ -315,14 +318,19 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     }
-    // SAFETY: a fence of ours that the copy queue signals.
-    if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
-        // The drawing queue cannot be made to wait: wait here, so that
-        // what follows still finds the bytes.
-        tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
-        // SAFETY: as above; a null event waits until the value is reached.
-        let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
-    }
+    let wait = if let Some(drawing) = drawing {
+        // SAFETY: a fence of ours that the copy queue signals.
+        if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
+            // The drawing queue cannot be made to wait: wait here, so that
+            // what follows still finds the bytes.
+            tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
+            // SAFETY: as above; a null event waits until the value is reached.
+            let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
+        }
+        None
+    } else {
+        Some((q.fence.clone(), q.sent))
+    };
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
         record(i, &bounce, at);
@@ -331,7 +339,7 @@ pub(super) unsafe fn send(
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(ranges.iter().map(|r| r.3).sum::<u64>(), Relaxed);
     STATS[2].fetch_add(ranges.len() as u64, Relaxed);
-    Some(slot)
+    Some((slot, wait))
 }
 
 /// A plan's slot, back once its submission has run.

@@ -624,7 +624,7 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
-        let (pads, keys, mouse) = {
+        let (mut pads, keys, mut mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] =
                 std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
@@ -633,6 +633,22 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active && !captured);
             (pads, keys, mouse)
         };
+        if let Some(bench) = crate::bench::pad_state() {
+            let synth = PadState {
+                buttons: bench.buttons,
+                left_trigger: bench.left_trigger,
+                right_trigger: bench.right_trigger,
+                left_x: bench.left_x,
+                left_y: bench.left_y,
+                right_x: bench.right_x,
+                right_y: bench.right_y,
+            };
+            mouse = merged(mouse, synth);
+            if !self.one_pad
+                && let Some(pad) = pads.iter_mut().flatten().next() {
+                    *pad = merged(*pad, synth);
+                }
+        }
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);

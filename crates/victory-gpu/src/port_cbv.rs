@@ -38,12 +38,14 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether a table's constant buffer in title memory in place is given to the
-/// card where it is (on with the port; `VICTORY_PORT_CBV_PLACE=0`: copied as
-/// before, and read through the raw twin all the same). With
-/// `VICTORY_AB=<s>,VICTORY_PORT_CBV_PLACE` (diagnostics builds) on and off
-/// while the title runs: both sides measured in one run.
+/// card where it is (on with the port when the host heap holds raw twins;
+/// `VICTORY_PORT_CBV_PLACE=0`: copied as before, and read through the raw twin
+/// all the same). On hosts capped at 1,000,000 views (NVIDIA), `raw_views()`
+/// is 0 and shaders emit standard CBV reads for tabled CBVs, so this returns
+/// `false` to prevent placing a raw SRV in a CBV slot and to let
+/// `constants_direct` keep 256-byte-aligned CBV tables in place.
 pub(crate) fn in_place_on() -> bool {
-    on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
+    on() && victory_shader::emit::raw_views() != 0 && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
 /// Whether a draw's table whose constant buffers are all in title memory in

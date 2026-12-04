@@ -186,11 +186,15 @@ pub const USER_MESH_SPLIT: u32 = 0x107;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// Minimum-precision (`half`/`i16`) types present (`m_bLowPrecisionPresent`).
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// `ForceEarlyDepthStencil` (HLSL's `[earlydepthstencil]`): no feature bit.
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// Native 16-bit floating-point/integer operations (SM 6.2+, `SFI0` bit 18).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const ROVS: u64 = 1 << 18;
@@ -352,6 +356,17 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    /// Returns the native SM 6.2 `half` type and sets `MIN_PRECISION | NATIVE_LOW_PRECISION`.
+    pub fn f16_ty(&mut self) -> Ty {
+        self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.m.half()
+    }
+
+    /// Returns the `i16` type (for `half <-> i16` bitcasts).
+    pub fn i16_ty(&mut self) -> Ty {
+        self.m.int(16)
+    }
+
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         let void = m.void();
@@ -715,6 +730,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.fast_math = super::fast_math();
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
@@ -725,6 +741,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1073,6 +1090,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.f32_denorm = super::f32_denorm();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1108,6 +1126,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
@@ -1203,4 +1224,31 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// `RootType::Other` code of a user-data dword the host sets at a draw with a pixel program
+/// translated for the console's sample mask ([`super::with_pixel_mask`]): bit `i` is set when
+/// pixel `i` of each 2x2 quad is drawn, `i` = `x & 1 | (y & 1) << 1` in render-target pixels
+/// ([`quad_place`]). The console's `OMSetSampleMaskX` gives each pixel of the quad 16 sample bits;
+/// a host target of one sample keeps the pixel whose sample 0 bit is set ([`quad_pixels`]). The
+/// metadata's `slot` and `dword` are 0. (0x108 in trustno1-coder/VIctory-NVIDIA, where it was
+/// free; here it is [`USER_PACK_Y`].)
+pub const USER_PIXEL_MASK: u32 = 0x10a;
+
+/// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
+/// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits
+/// `16 * i` to `16 * i + 15` (as RDNA's `PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1` hold them, in
+/// that order: the fork's reading, not checked against a capture of the title). `None` when it
+/// keeps all four pixels: a draw without a mask, for the host. Pure.
+pub fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0u32, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
+/// The place in its 2x2 quad of the pixel at render-target pixel `(x, y)`, as the masked pixel
+/// program finds it from `SV_Position` (whose x and y are the pixel's centre, `x + 0.5`): the
+/// bit of [`USER_PIXEL_MASK`] that keeps it. Pure: what the translated program computes, for
+/// testing.
+pub fn quad_place(x: f32, y: f32) -> u32 {
+    (x as u32 & 1) | (y as u32 & 1) << 1
 }

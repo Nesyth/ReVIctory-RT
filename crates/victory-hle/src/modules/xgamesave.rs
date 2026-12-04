@@ -657,12 +657,12 @@ static SUBMIT: u8 = 0;
 
 extern "system" fn initialize_async(
     _: This,
-    _user: *const c_void,
+    user: *const c_void,
     config: *const c_char,
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let saves = runtime::title().saves();
+    let saves = xuser::saves_dir_for(user).unwrap_or_else(|| runtime::title().saves());
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {

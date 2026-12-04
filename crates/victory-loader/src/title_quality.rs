@@ -57,11 +57,13 @@ pub const KNOBS: &[Knob] = &[
     Knob { name: "mirrorQuality", offset: 0x6c, max: 7 },
     Knob { name: "particleQuality", offset: 0x70, max: 7 },
     Knob { name: "reflectionQuality", offset: 0x74, max: 7 },
+    Knob { name: "taa", offset: 0x7c, max: 2 },
     Knob { name: "tessellation", offset: 0x80, max: 7 },
     Knob { name: "textureQuality", offset: 0x84, max: 7 },
     Knob { name: "volumetricsQuality", offset: 0x88, max: 7 },
     Knob { name: "waterQuality", offset: 0x8c, max: 7 },
     Knob { name: "decalQuality", offset: 0xb0, max: 7 },
+    Knob { name: "computeScratchQuality", offset: 0xcc, max: 3 },
     Knob { name: "particleLightingQuality", offset: 0x128, max: 7 },
     Knob { name: "scatteringVolumeQuality", offset: 0x148, max: 7 },
     Knob { name: "terrainQuality", offset: 0x16c, max: 7 },
@@ -69,6 +71,7 @@ pub const KNOBS: &[Knob] = &[
     Knob { name: "treeQuality", offset: 0x178, max: 7 },
     Knob { name: "imposterQuality", offset: 0x180, max: 7 },
     Knob { name: "volumetricsLightingQuality", offset: 0x190, max: 7 },
+    Knob { name: "volumetricsRaymarchQuality", offset: 0x194, max: 3 },
     Knob { name: "waterLightingQuality", offset: 0x19c, max: 7 },
     Knob { name: "waterReflectionQuality", offset: 0x1ac, max: 7 },
     Knob { name: "waterRefractionQuality", offset: 0x1b0, max: 7 },
@@ -316,6 +319,9 @@ mod tests {
         assert!(parse("lodScale=1").is_err(), "not an enum: settings.xml holds it");
         assert!(parse("").is_err());
         assert!(parse("taa").is_err());
+        assert_eq!(parse("taa=0").unwrap(), vec![Store { offset: 0x7c, value: 0 }]);
+        assert_eq!(parse("taa=2").unwrap(), vec![Store { offset: 0x7c, value: 2 }]);
+        assert!(parse("taa=3").is_err());
     }
 
     #[test]

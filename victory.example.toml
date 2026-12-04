@@ -13,6 +13,12 @@ game_dir = 'D:\victory-data\game'
 # For -FrameGen it also holds amd_fidelityfx_framegeneration_dx12.dll from there.
 # fidelityfx_dir = 'C:\victory-data\fidelityfx-2.4.0'
 
+# NVIDIA Streamline SDK DLLs for -Dlss / -DlssFrameGen on GeForce RTX GPUs:
+# the folder holding sl.interposer.dll, sl.common.dll, sl.dlss.dll, nvngx_dlss.dll
+# (and sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll for Frame Gen).
+# env: VICTORY_STREAMLINE_DIR
+# streamline_dir = 'C:\victory-data\streamline'
+
 # Derived data. Default: %LOCALAPPDATA%\revictory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 

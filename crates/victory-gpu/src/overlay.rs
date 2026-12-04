@@ -4,8 +4,9 @@
 //! presented (`crate::host` presenter, `host/panel.rs`).
 //!
 //! `VICTORY_OVERLAY` (on unless `0`): with it off neither shows, and F1/F3
-//! do nothing. On, both start hidden:
-//! - F3 shows and hides the HUD (`VICTORY_PANEL=1`: shown from the start).
+//! do nothing.
+//! - F3 shows and hides the HUD, and remembers its open/closed state across
+//!   restarts in `overlay.txt` (`VICTORY_PANEL=1` or `0` overrides it).
 //! - F1 opens and closes the menu (Esc closes it too). While it is open it
 //!   has the keyboard and the mouse: the title gets neither (the window's
 //!   input messages stop at our window procedure, [`input::message`], and
@@ -20,6 +21,7 @@
 pub mod feed;
 pub mod input;
 pub(crate) mod paint;
+pub mod picker;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
 pub(crate) mod ui;
@@ -31,6 +33,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_OVERLAY").is_none_or(|v| v != "0"))
+}
+
+/// Public check for whether the overlay is enabled (used by `XUser` to decide
+/// whether the in-game Account Picker modal can be shown).
+pub fn is_enabled() -> bool {
+    enabled()
 }
 
 /// Whether a card says what the start is doing, from the first present
@@ -81,10 +89,22 @@ static HUD: AtomicBool = AtomicBool::new(false);
 /// The menu is open (and has the input).
 static MENU: AtomicBool = AtomicBool::new(false);
 
+/// Resolves whether the F3 HUD starts shown: explicit `VICTORY_PANEL` env var
+/// wins; otherwise falls back to the persisted `hud_shown` setting in
+/// `overlay.txt` (default off on first run).
+fn hud_initial_state(env_panel: Option<&std::ffi::OsStr>, saved_shown: Option<&str>) -> bool {
+    if let Some(v) = env_panel {
+        return !matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false");
+    }
+    saved_shown.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
 fn hud_at_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if crate::switch::on("VICTORY_PANEL") {
+        let env = std::env::var_os("VICTORY_PANEL");
+        let saved_val = saved("hud_shown");
+        if hud_initial_state(env.as_deref(), saved_val.as_deref()) {
             HUD.store(true, Relaxed);
         }
     });
@@ -101,15 +121,26 @@ pub(crate) fn menu_open() -> bool {
     enabled() && MENU.load(Relaxed)
 }
 
-/// Whether the menu has the keyboard and the mouse: the title must not get
-/// them (its window's input messages and the emulated GameInput's readings).
+/// Whether the menu or in-game Account Picker has the keyboard and the mouse:
+/// the title must not get them (its window's input messages and the emulated
+/// GameInput's readings).
 pub fn captured() -> bool {
-    MENU.load(Relaxed)
+    MENU.load(Relaxed) || picker::is_open()
+}
+
+/// Sets the F3 HUD visibility and persists it to `overlay.txt` across restarts.
+pub(crate) fn set_hud(shown: bool) {
+    hud_at_start();
+    if HUD.swap(shown, Relaxed) != shown {
+        save("hud_shown", if shown { "1" } else { "0" });
+        tracing::info!(shown, "overlay: the HUD (F3)");
+    }
 }
 
 pub(crate) fn toggle_hud() {
     hud_at_start();
     let shown = !HUD.fetch_xor(true, Relaxed);
+    save("hud_shown", if shown { "1" } else { "0" });
     tracing::info!(shown, "overlay: the HUD (F3)");
 }
 
@@ -181,5 +212,15 @@ mod tests {
         assert_eq!(pixels_per_point(2160, 1.0), 2.0);
         assert_eq!(pixels_per_point(720, 1.0), 0.75);
         assert_eq!(pixels_per_point(1440, 1.5), 2.0);
+    }
+
+    #[test]
+    fn hud_visibility_persists_with_env_override() {
+        use std::ffi::OsStr;
+        assert!(!hud_initial_state(None, None));
+        assert!(!hud_initial_state(None, Some("0")));
+        assert!(hud_initial_state(None, Some("1")));
+        assert!(hud_initial_state(Some(OsStr::new("1")), Some("0")));
+        assert!(!hud_initial_state(Some(OsStr::new("0")), Some("1")));
     }
 }

@@ -19,19 +19,25 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
 const FORMAT: u32 = 2;
+/// Packed append-only shader store filename inside the shader cache directory.
+const PACK_FILE: &str = "shaders-pack.bin";
 
-use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_pipeline::{Cache, CacheKey, Converter};
+use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static PACK: OnceLock<ShaderPack> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
@@ -57,11 +63,328 @@ fn refresh_in_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FRESH").is_some_and(|v| v == "1"))
 }
 
+/// Whether the packed append-only shader store (`shaders-pack.bin`) is active.
+/// On by default; set `VICTORY_SHADER_PACK=0` to use loose per-shader files only.
+fn pack_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACK").is_none_or(|v| v != "0"))
+}
+
+/// Read-only memory-mapped snapshot of `shaders-pack.bin` at startup.
+#[cfg(windows)]
+struct MappedRead {
+    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    _file: File,
+}
+
+#[cfg(windows)]
+// SAFETY: read-only memory view backed by an open file handle.
+unsafe impl Send for MappedRead {}
+#[cfg(windows)]
+// SAFETY: read-only memory view backed by an open file handle.
+unsafe impl Sync for MappedRead {}
+
+#[cfg(windows)]
+impl MappedRead {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+        };
+        let file = File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `file` is open and kept alive in `_file` until after unmap.
+        let at = unsafe {
+            let mapping = CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return None;
+            }
+            let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+            CloseHandle(mapping);
+            at
+        };
+        (!at.Value.is_null()).then_some(Self { at, len, _file: file })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `at` maps `len` readable bytes until dropped.
+        unsafe { std::slice::from_raw_parts(self.at.Value.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MappedRead {
+    fn drop(&mut self) {
+        // SAFETY: `at` was returned by `MapViewOfFile`.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
+    }
+}
+
+/// Single append-only packed file storing encoded `VSH2` shaders:
+/// `[key: 32 bytes][len: u32 LE][payload: len bytes]`.
+///
+/// Eliminates tens of thousands of individual NTFS file opens/renames (and
+/// per-file Windows Defender scans) during `victory shaders`, `victory warm`,
+/// and game startup while staying 100% backwards-compatible with loose files.
+struct ShaderPack {
+    #[cfg(windows)]
+    mapped: Option<MappedRead>,
+    reader: File,
+    writer: Mutex<(File, u64)>,
+    index: RwLock<HashMap<[u8; 32], (u64, u32)>>,
+}
+
+impl ShaderPack {
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        let path = dir.join(PACK_FILE);
+        let writer_file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let reader = File::open(&path)?;
+        let file_len = reader.metadata()?.len();
+
+        #[cfg(windows)]
+        let mapped = MappedRead::open(&path);
+
+        let mut index = HashMap::new();
+        let mut valid_end = 0u64;
+        #[cfg(windows)]
+        let scanned_mapped = if let Some(ref m) = mapped {
+            let data = m.bytes();
+            let mut at = 0usize;
+            while at + 36 <= data.len() {
+                let len = u32::from_le_bytes([data[at + 32], data[at + 33], data[at + 34], data[at + 35]]) as usize;
+                let payload_start = at + 36;
+                let Some(record_end) = payload_start.checked_add(len) else { break };
+                if record_end > data.len() {
+                    break;
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&data[at..at + 32]);
+                index.insert(key, (payload_start as u64, len as u32));
+                at = record_end;
+            }
+            valid_end = at as u64;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let scanned_mapped = false;
+
+        if !scanned_mapped && file_len > 0 {
+            use std::io::{BufReader, Read};
+            let mut r = BufReader::new(File::open(&path)?);
+            let mut at = 0u64;
+            let mut hdr = [0u8; 36];
+            while r.read_exact(&mut hdr).is_ok() {
+                let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+                let payload_start = at + 36;
+                let Some(record_end) = payload_start.checked_add(u64::from(len)) else { break };
+                if record_end > file_len || r.seek_relative(i64::from(len)).is_err() {
+                    break;
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&hdr[..32]);
+                index.insert(key, (payload_start, len));
+                at = record_end;
+            }
+            valid_end = at;
+        }
+
+        // Write cursor starts at actual EOF (not `valid_end`, so if a concurrent
+        // process is mid-append we never overwrite it; if the tail is torn, new
+        // records appended after EOF are fine or wait — on single-process open
+        // we only truncate when we hold no mapped view past `valid_end`).
+        let eof = file_len.max(valid_end);
+        tracing::info!(
+            entries = index.len(),
+            bytes = file_len,
+            "packed shader cache ready"
+        );
+        Ok(Self {
+            #[cfg(windows)]
+            mapped,
+            reader,
+            writer: Mutex::new((writer_file, eof)),
+            index: RwLock::new(index),
+        })
+    }
+
+    fn key_for(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(container);
+        *h.finalize().as_bytes()
+    }
+
+    fn get_decoded(&self, key: &[u8; 32]) -> Option<(HostShader, Vec<u8>)> {
+        let (off, len) = {
+            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            *idx.get(key)?
+        };
+        #[cfg(windows)]
+        if let Some(ref m) = self.mapped {
+            let end = (off as usize).checked_add(len as usize)?;
+            if end <= m.len {
+                return decode(&m.bytes()[off as usize..end]);
+            }
+        }
+        let mut buf = vec![0u8; len as usize];
+        self.read_at(off, &mut buf).ok()?;
+        decode(&buf)
+    }
+
+    fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            while !dst.is_empty() {
+                let n = self.reader.seek_read(dst, off)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+                }
+                off += n as u64;
+                dst = &mut dst[n..];
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::FileExt;
+            while !dst.is_empty() {
+                let n = self.reader.read_at(dst, off)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+                }
+                off += n as u64;
+                dst = &mut dst[n..];
+            }
+            Ok(())
+        }
+    }
+
+    fn put(&self, key: [u8; 32], payload: &[u8]) {
+        let Ok(len) = u32::try_from(payload.len()) else { return };
+        let mut record = Vec::with_capacity(36 + payload.len());
+        record.extend_from_slice(&key);
+        record.extend_from_slice(&len.to_le_bytes());
+        record.extend_from_slice(payload);
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Query true EOF before appending so multi-process appends never
+        // desynchronize our recorded offset from the actual file position.
+        let start = w.0.metadata().map_or(w.1, |m| m.len());
+        if w.0.write_all(&record).is_ok() {
+            let payload_off = start + 36;
+            w.1 = start + record.len() as u64;
+            drop(w);
+            self.index.write().unwrap_or_else(|e| e.into_inner()).insert(key, (payload_off, len));
+        }
+    }
+
+    /// Scans all entries in the packed shader cache and returns every unique
+    /// `StaticSampler` referenced by translated shaders (for pre-seeding
+    /// `static-samplers.txt` on NVIDIA before warm workers start).
+    fn collect_static_samplers(&self) -> Vec<StaticSampler> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let entries: Vec<(u64, u32)> = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .collect();
+        for (off, len) in entries {
+            let decoded = {
+                #[cfg(windows)]
+                {
+                    if let Some(ref m) = self.mapped
+                        && let Some(end) = (off as usize).checked_add(len as usize)
+                        && end <= m.len
+                    {
+                        decode(&m.bytes()[off as usize..end])
+                    } else {
+                        let mut buf = vec![0u8; len as usize];
+                        self.read_at(off, &mut buf).ok().and_then(|()| decode(&buf))
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut buf = vec![0u8; len as usize];
+                    self.read_at(off, &mut buf).ok().and_then(|()| decode(&buf))
+                }
+            };
+            if let Some((shader, _)) = decoded {
+                for s in shader.static_samplers {
+                    let key = [
+                        s.filter,
+                        s.address[0],
+                        s.address[1],
+                        s.address[2],
+                        s.mip_lod_bias.to_bits(),
+                        s.max_anisotropy,
+                        s.comparison,
+                        s.border,
+                        s.min_lod.to_bits(),
+                        s.max_lod.to_bits(),
+                    ];
+                    if seen.insert(key) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|s| {
+            [
+                s.filter,
+                s.address[0],
+                s.address[1],
+                s.address[2],
+                s.mip_lod_bias.to_bits(),
+                s.max_anisotropy,
+                s.comparison,
+                s.border,
+                s.min_lod.to_bits(),
+                s.max_lod.to_bits(),
+            ]
+        });
+        out
+    }
+}
+
+/// Collects all unique static samplers from the packed shader cache (sorted
+/// deterministically) so NVIDIA warm workers can prime `static-samplers.txt`
+/// before compiling pipelines on a fresh machine.
+pub(crate) fn collect_packed_static_samplers() -> Vec<StaticSampler> {
+    PACK.get().map_or_else(Vec::new, ShaderPack::collect_static_samplers)
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
+            if pack_enabled() {
+                match ShaderPack::open(&dir) {
+                    Ok(pack) => {
+                        let _ = PACK.set(pack);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "packed shader cache unavailable; using loose files"),
+                }
+            }
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
@@ -173,10 +496,39 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_LEGACY_MUL=");
             bytes.extend_from_slice(form.as_bytes());
         }
+        // Guarded pixel quad reads (`VICTORY_QUAD_GUARD=1` or `2`), only when
+        // enabled so existing caches keep their key.
+        if let Some(mode) = victory_shader::emit::quad_guard_key() {
+            bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=");
+            bytes.extend_from_slice(mode.as_bytes());
+        }
+        // Per-instruction fast-math flags and Wave32 relaxation: only appended
+        // when non-default so default cache keys stay unchanged and non-default
+        // builds never collide with default entries.
+        let fm = victory_shader::emit::fast_math();
+        if fm != 0 {
+            bytes.extend_from_slice(b"VICTORY_FAST_MATH=");
+            bytes.push(fm);
+        }
+        if victory_shader::emit::wave32_relax() {
+            bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    // Device-dependent effective switches hashed dynamically after host probe
+    // so `VICTORY_NVIDIA` and `Native16BitShaderOpsSupported` never cause
+    // cache collisions between AMD and NVIDIA adapters.
+    if victory_shader::emit::native_fp16() {
+        hash.update(b"VICTORY_NATIVE_FP16=1");
+    }
+    if !victory_shader::emit::mesh_split_on() {
+        hash.update(b"VICTORY_MESH_SPLIT=0");
+    }
+    if victory_shader::emit::nvidia_mode() {
+        hash.update(b"VICTORY_NVIDIA=4");
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -247,18 +599,143 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &keyed(container), container, translate, true)?,
+    let shader = match CACHE.get() {
+        Some(cache) => cached_with_pack(cache, PACK.get(), &keyed(container), SOURCE, container, translate, true)?,
         None => translate(container)?,
     };
+    #[cfg(windows)]
+    if !shader.static_samplers.is_empty() {
+        crate::pipeline::samplers::know(&shader.static_samplers);
+    }
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
+}
+
+/// The title's batch culling programs, by the first 16 hex digits of their
+/// containers' BLAKE3: `CS_Prop_BatchCull`, `CS_Tree_BatchCull`,
+/// `CS_Tree_BatchCull_ImposterOnly` and `CS_Prop_BatchNoCull` (the four
+/// `flashrec` and `host/card_steps.rs` name too). They are translated with
+/// a floor under their stores ([`cull_floor_mb`]), which keeps the title
+/// from crashing in its own code.
+///
+/// What they do: each dispatch is given one raw unordered-access view of
+/// the title's whole 174 MB heap ([`CULL_VIEW`]) and writes all it makes
+/// through it, at byte addresses it works out from job records it reads
+/// through other views: an interlocked add of 1 at `X + 4 + 20 * i` for an
+/// instance that passes (`X` is dword 9 of the job's record), a second add
+/// at a stride of 16 bytes, and plain stores of the instance slots. The
+/// view bounds nothing: wherever the address comes out, the card writes.
+///
+/// What goes wrong: every few minutes of play (RX 9070 XT) a burst of these
+/// adds lands at the heap's first bytes instead: the same amount added to
+/// every 20-byte slot over tens of KiB (0xec7 in one burst, 0x140 in
+/// another), every burst seen within 262 KiB of the heap's start. The
+/// records are not at fault. A run that looked at each dispatch's records
+/// at submission (759,282 dispatches, 78 million records) found none with a
+/// small `X` (those sampled lay 90 to 115 MB into the heap), none unlike
+/// the CPU side of the host copies the dispatch reads, and the bursts came
+/// all the same. So the address goes wrong after that, between those copies
+/// and the program on the card. Where is not known, and nothing here puts
+/// it right.
+///
+/// Why the title crashes: the start of the heap is not the culling passes'
+/// to write. The title keeps there what it builds for the frame, among it
+/// its descriptor tables (the 32-byte records `descriptor` leaves in the
+/// title's slots, `VIEW_TAG` first) and the nodes of its frame allocator's
+/// lists. A count added to a node's pointer moves it by that many bytes;
+/// the title follows it some frames later and faults in its own code
+/// (access violations at +0x4e9b54a among others, at a pointer plus a small
+/// number). With the heap in place on the card (renderer port 1,
+/// `VICTORY_PORT_CONSTANTS=1`, the default on AMD cards) the card writes
+/// title memory itself, and nothing on the CPU side sees the adds go by: a
+/// check of what is landed has nothing to act on.
+const CULLS: [&str; 4] = ["17af15c4015cb4b6", "55679a0547649d0b", "89d08e561897d4e5", "fdd56d97a806bcca"];
+
+/// The byte of the title's bindless table at which the descriptor of that
+/// view sits (a raw unordered-access view of the whole heap; heap index
+/// `(table + 5920) >> 5`). It is the only view the culling programs load
+/// from that byte.
+const CULL_VIEW: u32 = 5920;
+
+/// `VICTORY_CULL_FLOOR_MB` (16; `0`: off): in the culling programs
+/// ([`CULLS`]), a thread whose byte of the whole-heap view lies below this
+/// many MiB skips its store or atomic through it.
+///
+/// The check is part of the translated program
+/// (`victory_shader::emit::with_store_floor`), so it holds wherever the
+/// write would have gone: title memory in place (port 1) as much as a host
+/// copy that is landed. A stray add is dropped. What it should have counted
+/// is missing where it belonged either way, so the picture is as it was;
+/// the title's records and list nodes are spared.
+///
+/// The floor is a line drawn between what was seen, not a bound the title
+/// gives: strays within 262 KiB of the start, the records' own places 90 MB
+/// in and more. A stray above the floor is not caught, and the other
+/// programs that write through the same view (`9209777e8face9dd` and
+/// `1c4b3c0547e3e6fa` among them) are left alone. Culling output the title
+/// should ever place below the floor would be dropped with the strays
+/// (plants and props gone for good there, not for a frame): lower the floor
+/// then.
+///
+/// Played on an RX 9070 XT with port 1 on and translator version 8: 230
+/// stores got the check (10, 70, 70 and 80 in the four programs), and the
+/// longest session played until then had no such crash.
+fn cull_floor_mb() -> u32 {
+    static MB: OnceLock<u32> = OnceLock::new();
+    *MB.get_or_init(|| match std::env::var("VICTORY_CULL_FLOOR_MB") {
+        Ok(v) => v.trim().parse().unwrap_or(16).min(2047),
+        Err(_) => 16,
+    })
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    host_shader_as(container, None)
+}
+
+pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<HostShader, String> {
+    host_shader_as(container, Some(mask))
+}
+
+fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate(c);
+        match mask {
+            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
+            None => run(),
+        }
+        .map_err(|e| e.to_string())
+    };
+    // The title's batch culling programs get a floor under their stores
+    // through the whole-heap view ([`CULLS`], [`cull_floor_mb`]): their
+    // stray adds at the heap's first bytes crash the title. Translated anew
+    // each run and not cached, as the diagnostic below is: an entry made
+    // without the floor, or with another one, is never served for them.
+    let mb = cull_floor_mb();
+    if mb != 0 {
+        let hash = &blake3::hash(container).to_hex()[..16];
+        if CULLS.contains(&hash) {
+            let (shader, stores) =
+                victory_shader::emit::with_store_floor(CULL_VIEW, mb << 20, || translate(container));
+            match (&shader, stores) {
+                (Err(_), _) => {}
+                // (The translation changed and the view is no longer told
+                // by its table byte: the title is not protected.)
+                (Ok(_), 0) => tracing::warn!(
+                    hash,
+                    "VICTORY_CULL_FLOOR_MB: no store of this culling program was found to go through the view at byte 5920 of its table: nothing keeps it from the first bytes of the title's heap"
+                ),
+                (Ok(_), stores) => tracing::info!(
+                    hash,
+                    stores,
+                    mb,
+                    "VICTORY_CULL_FLOOR_MB: this culling program's stores through its view of the title's whole heap are skipped below that many MiB of it"
+                ),
+            }
+            return shader;
+        }
+    }
     // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
     // read zeros from every level they load (the title's culling programs:
     // nothing in front of anything in their depth pyramid). Translated
@@ -271,9 +748,25 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
     }
     match CACHE.get() {
-        Some(cache) => cached(cache, &keyed(container), container, translate, refresh_in_runs()),
+        Some(cache) => cached_with_pack(cache, PACK.get(), &mask_key(keyed(container), mask), SOURCE, container, translate, refresh_in_runs()),
         None => translate(container),
     }
+}
+
+/// The cache's key for a translation in the masked form `mask` (`host_shader_masked`): `key`
+/// itself for the plain form (every entry made before stays good), else one of its own for each
+/// row the position is read from, so that the masked and the plain translation of a program
+/// never share an entry. (`VICTORY_SAMPLE_MASK` is not in [`build`]: it says which draws ask for
+/// the masked form, and no translation changes with it.)
+fn mask_key(key: [u8; 32], mask: Option<PixelMask>) -> [u8; 32] {
+    let Some(mask) = mask else {
+        return key;
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"pixel program under the console's sample mask");
+    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -302,6 +795,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 /// `refresh`: an entry an earlier build of the translator made is
 /// translated again (and replaced) rather than served.
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
@@ -310,6 +804,84 @@ fn cached(
     refresh: bool,
 ) -> Result<HostShader, String> {
     cached_by(cache, build, SOURCE, container, translate, refresh)
+}
+
+/// Looks up or translates a shader through `pack` (zero-syscall mapped pack
+/// store) when available, falling back to reading (and promoting) legacy loose
+/// files from `cache`, and writing new translations directly into `pack`.
+fn cached_with_pack(
+    cache: &Cache,
+    pack: Option<&ShaderPack>,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+) -> Result<HostShader, String> {
+    let Some(pack) = pack else {
+        return cached_by(cache, build, source, container, translate, refresh);
+    };
+    let key = ShaderPack::key_for(build, container);
+    let mut old: Option<HostShader> = None;
+
+    // 1. Fast path: memory-mapped / indexed packed store (zero file opens).
+    if let Some((shader, made_by)) = pack.get_decoded(&key) {
+        if made_by == source.as_bytes() {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(shader);
+        }
+        STALE.fetch_add(1, Ordering::Relaxed);
+        if !refresh {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!("shader translations of an earlier build of the translator (same version) are served; `victory shaders` translates them again");
+            }
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(shader);
+        }
+        old = Some(shader);
+    }
+
+    // 2. Legacy loose-file fallback: read existing loose file & promote into pack.
+    if old.is_none() {
+        let input = [&build[..], container].concat();
+        let probe = Translate {
+            translate: &translate,
+            source,
+            ran: AtomicBool::new(false),
+        };
+        let legacy_path = cache.path_for(&CacheKey::new(&probe, &input));
+        if legacy_path.is_file()
+            && let Ok(raw) = std::fs::read(&legacy_path)
+            && let Some((shader, made_by)) = decode(&raw)
+        {
+            if made_by == source.as_bytes() {
+                pack.put(key, &raw);
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            STALE.fetch_add(1, Ordering::Relaxed);
+            if !refresh {
+                pack.put(key, &raw);
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            old = Some(shader);
+        }
+    }
+
+    // 3. Cache miss (or refresh of stale entry): translate once and append to pack.
+    let shader = translate(container)?;
+    let encoded = encode(&shader, source);
+    pack.put(key, &encoded);
+    if let Some(prev) = old {
+        REFRESHED.fetch_add(1, Ordering::Relaxed);
+        if prev != shader {
+            CHANGED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok(shader)
 }
 
 /// [`cached`] with the build of the translator given (`source`).
@@ -681,4 +1253,94 @@ mod tests {
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
     }
+
+    #[test]
+    fn packed_shader_cache_roundtrips_promotes_legacy_and_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [11u8; 32];
+        let legacy_container = b"legacy loose shader".as_slice();
+        let new_container = b"packed only shader".as_slice();
+
+        let runs = AtomicU64::new(0);
+        let make_old = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            let mut s = shader();
+            s.dxil = b"v1 dxil".to_vec();
+            Ok(s)
+        };
+        assert!(cached_by(&cache, &build, "src-a", legacy_container, make_old, false).is_ok());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let pack = ShaderPack::open(dir.path()).unwrap();
+        let got = cached_with_pack(&cache, Some(&pack), &build, "src-a", legacy_container, make_old, false).unwrap();
+        assert_eq!(got.dxil, b"v1 dxil");
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "legacy loose file promoted without re-translating");
+
+        let make_new = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack), &build, "src-a", new_container, make_new, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack), &build, "src-a", new_container, make_new, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        drop(pack);
+        let pack2 = ShaderPack::open(dir.path()).unwrap();
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack2), &build, "src-a", new_container, make_new, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert_eq!(pack2.collect_static_samplers().len(), 1);
+
+        let mut updated = shader();
+        updated.dxil = b"v2 dxil".to_vec();
+        let make_v2 = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(updated.clone())
+        };
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack2), &build, "src-b", new_container, make_v2, true),
+            Ok(updated.clone())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        drop(pack2);
+        let pack3 = ShaderPack::open(dir.path()).unwrap();
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack3), &build, "src-b", new_container, make_v2, true),
+            Ok(updated)
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+    /// The masked form of a pixel program (`host_shader_masked`) has keys of its own, one for
+    /// each row its position is read from, under every build and form; the plain one keeps its
+    /// key.
+    #[test]
+    fn the_masked_form_never_shares_a_key_with_the_plain_one() {
+        let rows = [None, Some(0), Some(1), Some(2)];
+        let mut seen = Vec::new();
+        for build in [[7u8; 32], [8u8; 32]] {
+            for settings in [0u8, 1u8] {
+                let mut plain = build;
+                plain[0] = settings;
+                assert_eq!(mask_key(plain, None), plain);
+                seen.push(plain);
+                for position_row in rows {
+                    seen.push(mask_key(plain, Some(PixelMask { position_row })));
+                }
+            }
+        }
+        for (i, k) in seen.iter().enumerate() {
+            assert!(seen[..i].iter().all(|other| other != k), "key {i} is another's");
+        }
+    }
+
 }

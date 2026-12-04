@@ -1,23 +1,19 @@
-//! Big blocks of the process's allocator straight from the system's virtual
-//! memory, outside the process heap's lock (`VICTORY_BIG_DIRECT`, on; `0`: all
-//! through the heap, as before).
+//! Process allocator fast paths:
 //!
-//! The heap makes a block of a megabyte or more with a call for virtual
-//! memory of its own, and makes it under its one lock: every other
-//! allocation of every thread waits meanwhile. While an area streams in the
-//! DirectStorage workers' buffers and the translating threads' maps of a
-//! list's table entries grow by such blocks, and the translating threads
-//! waited for the heap's lock 4-5 % of their wall time, 11 % of the time they
-//! held a list (profile of play-20261127-160853, 22:10:16-21: RtlAllocateHeap
-//! and RtlFreeHeap in RtlEnterCriticalSection, NtAllocateVirtualMemory under
-//! it). A block of [`BIG`] bytes or more is now asked of the system by the
-//! thread itself, without that lock; the system gives it zeroed.
+//! - Small and medium blocks (`< 1 MiB`) go to `mimalloc` (`VICTORY_MIMALLOC`,
+//!   on; `0`: the Windows process heap via `std::alloc::System`), avoiding
+//!   cross-thread contention on `RtlAllocateHeap`'s heap lock.
+//! - Big blocks (`>= 1 MiB`) go straight to `VirtualAlloc` with a size-class
+//!   reuse cache (`VICTORY_BIG_DIRECT`, on; `VICTORY_BIG_KEEP`, on).
 //!
-//! Whether a block is one of these follows from its layout alone (size and
-//! alignment), which its release and its reallocation are given again; the
-//! switch is read once, at the first allocation, without allocating.
+//! Whether a block takes the big-block path follows from its layout alone (size
+//! and alignment), and the backing allocator (`mimalloc` vs `System`) is decided
+//! once at the first allocation without allocating.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+
+#[cfg(windows)]
+use mimalloc::MiMalloc;
 
 /// Blocks of this many bytes and more are asked of the system directly.
 pub(crate) const BIG: usize = 1 << 20;
@@ -25,7 +21,8 @@ pub(crate) const BIG: usize = 1 << 20;
 const GRANULE: usize = 64 << 10;
 
 /// Bit 0: decided; bit 1: blocks asked directly; bit 2: kept for reuse
-/// ([`kept`]). Decided once, at the first allocation that asks.
+/// ([`kept`]); bit 3: `mimalloc` backs non-direct blocks (`VICTORY_MIMALLOC`,
+/// on; `0`: `std::alloc::System`). Decided once, at the first allocation.
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn state() -> u8 {
@@ -41,6 +38,9 @@ fn state() -> u8 {
             decided |= 4;
         }
     }
+    if !switched_off("VICTORY_MIMALLOC") {
+        decided |= 8;
+    }
     // The first reader decides; every later call sees that.
     let _ = ON.compare_exchange(0, decided, Relaxed, Relaxed);
     ON.load(Relaxed)
@@ -48,6 +48,11 @@ fn state() -> u8 {
 
 fn on() -> bool {
     state() & 2 != 0
+}
+
+#[cfg(windows)]
+fn use_mimalloc() -> bool {
+    state() & 8 != 0
 }
 
 /// Whether big blocks let go are kept for the next of their size class
@@ -121,7 +126,7 @@ fn kept() -> std::sync::MutexGuard<'static, Kept> {
 fn take_kept(size: usize) -> Option<*mut u8> {
     let mut kept = kept();
     let place = kept.blocks.iter().position(|&(at, s)| at != 0 && s == size)?;
-    let (at, _) = std::mem::replace(&mut kept.blocks[place], (0, 0));
+    let (at, _) = std::mem::take(&mut kept.blocks[place]);
     kept.bytes -= size;
     Some(at as *mut u8)
 }
@@ -178,6 +183,41 @@ fn direct(layout: &Layout) -> bool {
     layout.size() >= BIG && layout.align() <= GRANULE && on()
 }
 
+/// Small/medium allocation delegated to `mimalloc` (default on Windows) or `System`.
+#[inline]
+unsafe fn backing_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
+    #[cfg(windows)]
+    if use_mimalloc() {
+        // SAFETY: the caller's contract, passed on.
+        return unsafe { if zeroed { MiMalloc.alloc_zeroed(layout) } else { MiMalloc.alloc(layout) } };
+    }
+    // SAFETY: the caller's contract, passed on.
+    unsafe { if zeroed { System.alloc_zeroed(layout) } else { System.alloc(layout) } }
+}
+
+#[inline]
+unsafe fn backing_dealloc(at: *mut u8, layout: Layout) {
+    #[cfg(windows)]
+    if use_mimalloc() {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { MiMalloc.dealloc(at, layout) };
+        return;
+    }
+    // SAFETY: the caller's contract, passed on.
+    unsafe { System.dealloc(at, layout) }
+}
+
+#[inline]
+unsafe fn backing_realloc(at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    #[cfg(windows)]
+    if use_mimalloc() {
+        // SAFETY: the caller's contract, passed on.
+        return unsafe { MiMalloc.realloc(at, layout, size) };
+    }
+    // SAFETY: the caller's contract, passed on.
+    unsafe { System.realloc(at, layout, size) }
+}
+
 /// [`GlobalAlloc::alloc`] (`zeroed`: `alloc_zeroed`).
 ///
 /// # Safety
@@ -187,7 +227,7 @@ pub(crate) unsafe fn alloc(layout: Layout, zeroed: bool) -> *mut u8 {
         return make(layout.size(), zeroed);
     }
     // SAFETY: the caller's contract, passed on.
-    unsafe { if zeroed { System.alloc_zeroed(layout) } else { System.alloc(layout) } }
+    unsafe { backing_alloc(layout, zeroed) }
 }
 
 /// [`GlobalAlloc::dealloc`].
@@ -200,7 +240,7 @@ pub(crate) unsafe fn dealloc(at: *mut u8, layout: Layout) {
         return;
     }
     // SAFETY: the caller's contract, passed on.
-    unsafe { System.dealloc(at, layout) }
+    unsafe { backing_dealloc(at, layout) }
 }
 
 /// [`GlobalAlloc::realloc`].
@@ -213,7 +253,7 @@ pub(crate) unsafe fn realloc(at: *mut u8, layout: Layout, size: usize) -> *mut u
     };
     if !direct(&layout) && !direct(&new) {
         // SAFETY: the caller's contract, passed on.
-        return unsafe { System.realloc(at, layout, size) };
+        return unsafe { backing_realloc(at, layout, size) };
     }
     // Made at its class's size: one of the same class fits as it is.
     if keeping() && direct(&layout) && direct(&new) && class(layout.size()) == class(size) {

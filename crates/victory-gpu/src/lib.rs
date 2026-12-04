@@ -48,6 +48,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod dlss;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
@@ -86,6 +88,8 @@ pub mod overlay;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+#[cfg(windows)]
+mod card_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -139,6 +143,8 @@ mod others;
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod watchdraw;
+#[cfg(windows)]
+pub mod recomp_mem;
 #[cfg(windows)]
 mod texback;
 
@@ -194,6 +200,8 @@ pub use land::set_landed_hook;
 /// diagnostics builds: `late`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use late::landed as title_memory_landed;
+#[cfg(windows)]
+pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]

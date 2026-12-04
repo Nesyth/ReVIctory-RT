@@ -22,6 +22,18 @@
 //! nearest and 128x64 of the farthest of its first level, as floats, zeros
 //! where there is none), which is one copy on the card a frame:
 //! `VICTORY_REC_HZB=0` leaves it out. `VICTORY_REC=0`: no key.
+//!
+//! Auto-catch mode (`VICTORY_REC_AUTO=1`, or `VICTORY_REC_AUTO=<min_parts>` to
+//! set the tile threshold, default `6`): continuously watches a rolling 12-frame
+//! ring in memory and, the instant a 1-frame flicker occurs (frame `B` diverges
+//! from `B-1` and `B+1` while `B-1` and `B+1` agree), automatically saves a
+//! compact 7-frame burst (`flash-f<B>-<time>`) plus an automated `diff.txt`
+//! root-cause report (indirect draw/work drops, dropped executions, HZB depth
+//! pyramid diff, events, and 48x27 ASCII flash heatmap) and `flash-f<B>-diff.png`
+//! highlight image without pausing gameplay (`VICTORY_REC_AUTO_MAX` caps dumps
+//! per session, default `10`; `VICTORY_REC_AUTO_COOLDOWN` sets frames between
+//! dumps, default `45`). Manual F11 recordings also emit `diff.txt` and diff
+//! PNGs whenever flashing frames are present.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -42,15 +54,57 @@ const OTHERWISE: f32 = 14.0;
 const AGREE: f32 = 0.34;
 /// Frames a flash lasts at most.
 const LASTS: usize = 3;
+/// Rolling ring size (frames) kept in memory in `VICTORY_REC_AUTO` mode.
+const AUTO_RING: usize = 12;
+/// Default minimum flashing tiles (`48x27 = 1,296`) to trigger `VICTORY_REC_AUTO=1`.
+const AUTO_DEFAULT_PARTS: usize = 6;
+/// Default maximum auto-caught flash bundles per session.
+const AUTO_DEFAULT_MAX: usize = 10;
+/// Default cooldown in frames between auto-caught bundles.
+const AUTO_DEFAULT_COOLDOWN: u64 = 45;
 
 fn number(name: &str, otherwise: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(otherwise)
+}
+
+fn parse_auto_threshold(raw: Option<&str>) -> Option<usize> {
+    let v = raw?.trim();
+    if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+        return Some(AUTO_DEFAULT_PARTS);
+    }
+    v.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// Tile threshold for continuous auto-catch mode (`VICTORY_REC_AUTO=1` -> `Some(6)`,
+/// `VICTORY_REC_AUTO=N` -> `Some(N)`), or `None` when off.
+fn auto_threshold() -> Option<usize> {
+    static THRESHOLD: OnceLock<Option<usize>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| parse_auto_threshold(std::env::var("VICTORY_REC_AUTO").ok().as_deref()))
+}
+
+fn auto_max() -> usize {
+    number("VICTORY_REC_AUTO_MAX", AUTO_DEFAULT_MAX)
+}
+
+fn auto_cooldown() -> u64 {
+    number("VICTORY_REC_AUTO_COOLDOWN", AUTO_DEFAULT_COOLDOWN as usize) as u64
 }
 
 /// Nothing (0), recording, or saving.
 static STATE: AtomicUsize = AtomicUsize::new(0);
 const RECORDING: usize = 1;
 const SAVING: usize = 2;
+
+static AUTO_STARTED: AtomicBool = AtomicBool::new(false);
+static AUTO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_CAUGHT: AtomicUsize = AtomicUsize::new(0);
+static AUTO_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+static AUTO_LAST_PARTS: AtomicUsize = AtomicUsize::new(0);
+static AUTO_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static AUTO_SAVING: AtomicUsize = AtomicUsize::new(0);
 
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static MISSED: AtomicU64 = AtomicU64::new(0);
@@ -95,6 +149,23 @@ enum Told {
 /// What the mark on the screen says; `None`: no mark.
 pub(crate) fn mark() -> Option<String> {
     match STATE.load(Relaxed) {
+        RECORDING if AUTO_ACTIVE.load(Relaxed) => {
+            let caught = AUTO_CAUGHT.load(Relaxed);
+            let last_ms = AUTO_LAST_MS.load(Relaxed);
+            if last_ms != 0 && crate::host::now_ms() < last_ms + 4000 {
+                return Some(format!(
+                    "FLASH CAUGHT f{} ({} parts, #{caught})",
+                    AUTO_LAST_FRAME.load(Relaxed),
+                    AUTO_LAST_PARTS.load(Relaxed)
+                ));
+            }
+            let saving = AUTO_SAVING.load(Relaxed);
+            if saving > 0 {
+                Some(format!("AUTO-REC  saving #{caught}  (F11 stops)"))
+            } else {
+                Some(format!("AUTO-REC  caught {caught}  (F11 stops)"))
+            }
+        }
         RECORDING => Some(format!("REC  (F11 stops)  {} s", SPAN.load(Relaxed) / 1000)),
         SAVING => Some(format!("SAVING  {} %", SAVED.load(Relaxed) * 100 / KEPT.load(Relaxed).max(1))),
         _ => {
@@ -112,10 +183,34 @@ fn pressed(now: i16, was: bool) -> bool {
     !was && (now < 0 || now & 1 != 0)
 }
 
+fn begin_recording(auto: bool) {
+    MISSED.store(0, Relaxed);
+    KEPT.store(0, Relaxed);
+    SPAN.store(0, Relaxed);
+    NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    AUTO_ACTIVE.store(auto, Relaxed);
+    STATE.store(RECORDING, Relaxed);
+}
+
 /// Looks at the key, once a frame on the presenting thread.
 fn look() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F11};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if let Some(threshold) = auto_threshold()
+        && !AUTO_STARTED.swap(true, Relaxed)
+        && STATE.load(Relaxed) == 0
+    {
+        begin_recording(true);
+        tracing::info!(
+            frame = crate::frame::current(),
+            threshold,
+            max = auto_max(),
+            cooldown = auto_cooldown(),
+            "frame recording: auto-catch watching (VICTORY_REC_AUTO)"
+        );
+    }
     static WAS: AtomicBool = AtomicBool::new(false);
     // SAFETY: a plain query.
     let now = unsafe { GetAsyncKeyState(i32::from(VK_F11)) };
@@ -131,16 +226,11 @@ fn look() {
     }
     match STATE.load(Relaxed) {
         0 => {
-            MISSED.store(0, Relaxed);
-            KEPT.store(0, Relaxed);
-            SPAN.store(0, Relaxed);
-            NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            WENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            LISTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            STATE.store(RECORDING, Relaxed);
+            begin_recording(false);
             tracing::info!(frame = crate::frame::current(), "frame recording: begun (F11)");
         }
         RECORDING => {
+            AUTO_ACTIVE.store(false, Relaxed);
             tracing::info!(frame = crate::frame::current(), "frame recording: ended (F11), saving");
             SAVED.store(0, Relaxed);
             STATE.store(SAVING, Relaxed);
@@ -257,6 +347,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
     }
 }
 
+#[derive(Clone)]
 struct Picture {
     frame: u64,
     ms: u64,
@@ -331,6 +422,36 @@ fn parts(rgb: &[u8], width: usize, height: usize) -> Vec<[f32; 3]> {
 
 fn unlike(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max)
+}
+
+/// Counts how many `48x27` tiles in `mid` flashed relative to both `before`
+/// and `after` (while `before` and `after` agree with each other).
+fn flash_parts_three(before: &[[f32; 3]], mid: &[[f32; 3]], after: &[[f32; 3]]) -> usize {
+    if before.len() != mid.len() || mid.len() != after.len() {
+        return 0;
+    }
+    (0..before.len())
+        .filter(|&k| {
+            let least = unlike(&mid[k], &before[k]).min(unlike(&mid[k], &after[k]));
+            least > OTHERWISE && unlike(&before[k], &after[k]) < least * AGREE
+        })
+        .count()
+}
+
+/// Live 1-frame flash detector on the tail of a rolling ring: checks
+/// `(ring[n-3], ring[n-2], ring[n-1])` when frames are contiguous and outside
+/// cooldown, returning `Some((bad_frame, flashing_parts))` if `>= threshold`.
+fn detect_live_flash(kept: &VecDeque<Picture>, threshold: usize, cooldown_until: u64) -> Option<(u64, usize)> {
+    let n = kept.len();
+    if n < 3 {
+        return None;
+    }
+    let (a, b, c) = (&kept[n - 3], &kept[n - 2], &kept[n - 1]);
+    if b.frame < cooldown_until || b.frame != a.frame + 1 || c.frame != b.frame + 1 {
+        return None;
+    }
+    let count = flash_parts_three(&a.parts, &b.parts, &c.parts);
+    (count >= threshold).then_some((b.frame, count))
 }
 
 /// Per picture: how many of its parts look otherwise than in the frame before
@@ -420,6 +541,9 @@ fn keep(from: &mpsc::Receiver<Told>) {
     let at_most = number("VICTORY_REC_WIDE", 1920);
     let room = number("VICTORY_REC_GB", 4) << 30;
     let mut kept: VecDeque<Picture> = VecDeque::new();
+    let mut pending_burst: Option<(u64, usize, usize)> = None;
+    let mut cooldown_until = 0u64;
+    let mut auto_saved = 0usize;
     while let Ok(told) = from.recv() {
         match told {
             Told::Frame(job) => {
@@ -430,11 +554,58 @@ fn keep(from: &mpsc::Receiver<Told>) {
                     continue;
                 };
                 kept.push_back(picture);
-                make_room(&mut kept, room, short());
+                if AUTO_ACTIVE.load(Relaxed) {
+                    while kept.len() > AUTO_RING {
+                        kept.pop_front();
+                    }
+                    if let Some((bad_frame, count, left)) = pending_burst {
+                        if left <= 1 {
+                            pending_burst = None;
+                            let burst: VecDeque<Picture> = kept
+                                .iter()
+                                .filter(|p| p.frame + 3 >= bad_frame && p.frame <= bad_frame + 3)
+                                .cloned()
+                                .collect();
+                            if !burst.is_empty() {
+                                let range = (burst.front().unwrap().frame, burst.back().unwrap().frame);
+                                let notes_text = {
+                                    let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                                    noted(&notes, range)
+                                };
+                                auto_saved += 1;
+                                AUTO_CAUGHT.store(auto_saved, Relaxed);
+                                AUTO_LAST_FRAME.store(bad_frame, Relaxed);
+                                AUTO_LAST_PARTS.store(count, Relaxed);
+                                AUTO_LAST_MS.store(crate::host::now_ms(), Relaxed);
+                                AUTO_SAVING.fetch_add(1, Relaxed);
+                                let _ = std::thread::Builder::new().name("flash save".into()).spawn(move || {
+                                    let _ = save_bundle(burst, notes_text, Some((bad_frame, count)), false);
+                                    AUTO_SAVING.fetch_sub(1, Relaxed);
+                                });
+                            }
+                        } else {
+                            pending_burst = Some((bad_frame, count, left - 1));
+                        }
+                    } else if let Some(threshold) = auto_threshold()
+                        && auto_saved < auto_max()
+                        && let Some((bad_frame, count)) = detect_live_flash(&kept, threshold, cooldown_until)
+                    {
+                        cooldown_until = bad_frame.saturating_add(auto_cooldown());
+                        pending_burst = Some((bad_frame, count, 2));
+                        tracing::info!(
+                            frame = bad_frame,
+                            parts = count,
+                            "frame recording: 1-frame flash detected, capturing 7-frame burst"
+                        );
+                    }
+                } else {
+                    make_room(&mut kept, room, short());
+                }
                 KEPT.store(kept.len(), Relaxed);
                 SPAN.store(kept.back().zip(kept.front()).map_or(0, |(b, a)| b.ms - a.ms), Relaxed);
             }
             Told::End => {
+                pending_burst = None;
                 FREE.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 WHOLE.store(save(std::mem::take(&mut kept)), Relaxed);
                 DONE.store(crate::host::now_ms(), Relaxed);
@@ -642,14 +813,27 @@ fn images(went: &[Went]) -> (Vec<f32>, String) {
             let half = found.len() / 2;
             let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
             let zeros = found[..half].iter().filter(|&&v| v == 0.0).count();
+            let (mut lsum, mut rsum, mut lzero, mut rzero) = (0.0f64, 0.0f64, 0usize, 0usize);
+            for (idx, &v) in found[..half].iter().enumerate() {
+                if (idx % HZB.0) < HZB.0 / 2 {
+                    lsum += f64::from(v);
+                    lzero += usize::from(v == 0.0);
+                } else {
+                    rsum += f64::from(v);
+                    rzero += usize::from(v == 0.0);
+                }
+            }
+            let side = (half / 2).max(1) as f64;
             let _ = writeln!(
                 text,
-                "{what} {}x{} format {}: least {} mean {}, most {} mean {}, {zeros} of {half} parts with a zero",
+                "{what} {}x{} format {}: least {} mean {} (L {:.4}/{lzero}z R {:.4}/{rzero}z), most {} mean {}, {zeros} of {half} parts with a zero",
                 f.Width,
                 f.Height,
                 f.Format.0,
                 found[..half].iter().copied().fold(f32::INFINITY, f32::min),
                 mean(&found[..half]),
+                lsum / side,
+                rsum / side,
                 found[half..].iter().copied().fold(f32::NEG_INFINITY, f32::max),
                 mean(&found[half..]),
             );
@@ -683,9 +867,7 @@ pub(crate) fn executed(list: usize, name: &str, exec: Exec) {
     }
     {
         let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        if !names.contains_key(&exec.pipeline) {
-            names.insert(exec.pipeline, name.to_owned());
-        }
+        names.entry(exec.pipeline).or_insert_with(|| name.to_owned());
     }
     of_list(list, |l| l.execs.push(exec));
 }
@@ -892,14 +1074,347 @@ fn listed(kept: &VecDeque<Picture>, found: &[usize]) -> String {
     csv
 }
 
-fn folder(utc_ms: u64) -> Option<PathBuf> {
+fn folder_named(utc_ms: u64, prefix: &str) -> Option<PathBuf> {
     let base = std::env::var_os("VICTORY_REC_FOLDER").map(PathBuf::from).or_else(|| {
         Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("captures"))
     })?;
     // (Seconds since 1970: the folders' names sort by age.)
-    let folder = base.join(format!("rec-{}-{}", utc_ms / 1000, clock(utc_ms)[..8].replace(':', "")));
+    let folder = base.join(format!("{prefix}-{}-{}", utc_ms / 1000, clock(utc_ms)[..8].replace(':', "")));
     std::fs::create_dir_all(&folder).ok()?;
     Some(folder)
+}
+
+#[derive(Default)]
+struct ListSummary {
+    runs: u32,
+    lists: u32,
+    dropped: std::collections::BTreeMap<String, u32>,
+    /// `(pipeline_name, kind) -> (execs, unread, empty, total_work)`
+    indirects: std::collections::BTreeMap<(String, u32), (u32, u32, u32, u64)>,
+}
+
+fn parse_list_summary(text: &str) -> ListSummary {
+    let mut s = ListSummary::default();
+    for line in text.lines() {
+        if line.starts_with("run ") {
+            s.runs += 1;
+        } else if line.starts_with("list ") {
+            s.lists += 1;
+        } else if let Some(rest) = line.strip_prefix("  left out ")
+            && let Some((n, why)) = rest.split_once(": ")
+            && let Ok(n) = n.parse::<u32>()
+        {
+            *s.dropped.entry(why.to_owned()).or_default() += n;
+        } else if let Some(rest) = line.strip_prefix("  indirect ") {
+            // Format: `  indirect {kind} {n} unread {unread} empty {empty} work {work} at {from}..{to} {name}`
+            let parts: Vec<&str> = rest.splitn(11, ' ').collect();
+            if parts.len() == 11
+                && parts[2] == "unread"
+                && parts[4] == "empty"
+                && parts[6] == "work"
+                && parts[8] == "at"
+                && let (Ok(kind), Ok(n), Ok(unread), Ok(empty), Ok(work)) = (
+                    parts[0].parse::<u32>(),
+                    parts[1].parse::<u32>(),
+                    parts[3].parse::<u32>(),
+                    parts[5].parse::<u32>(),
+                    parts[7].parse::<u64>(),
+                )
+            {
+                let e = s.indirects.entry((parts[10].to_owned(), kind)).or_default();
+                e.0 = e.0.saturating_add(n);
+                e.1 = e.1.saturating_add(unread);
+                e.2 = e.2.saturating_add(empty);
+                e.3 = e.3.saturating_add(work);
+            }
+        }
+    }
+    s
+}
+
+/// Picks peak flashing frame indices (bounded by `[1, kept.len()-2]`) for `diff.txt`.
+fn flash_targets(kept: &VecDeque<Picture>, found: &[usize], trigger: Option<u64>) -> Vec<usize> {
+    if let Some(frame) = trigger
+        && let Some(idx) = kept.iter().position(|p| p.frame == frame)
+        && idx > 0
+        && idx + 1 < kept.len()
+    {
+        return vec![idx];
+    }
+    let mut ranked: Vec<(usize, usize)> = found
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, n)| n > 0 && i > 0 && i + 1 < kept.len())
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut chosen: Vec<usize> = Vec::new();
+    for (i, _) in ranked {
+        if chosen.iter().all(|&c| c.abs_diff(i) >= 3) {
+            chosen.push(i);
+            if chosen.len() >= 5 {
+                break;
+            }
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+fn diff_hzb(prev: &[f32], bad: &[f32], next: &[f32]) -> Option<String> {
+    if prev.is_empty() || prev.len() != bad.len() || bad.len() != next.len() {
+        return None;
+    }
+    let half = bad.len() / 2;
+    let check = |a: &[f32], b: &[f32], c: &[f32]| -> (usize, f32, usize, usize, usize) {
+        let mut jumped = 0usize;
+        let mut max_jump = 0.0f32;
+        let (mut z_a, mut z_b, mut z_c) = (0usize, 0usize, 0usize);
+        for i in 0..a.len() {
+            z_a += usize::from(a[i] == 0.0);
+            z_b += usize::from(b[i] == 0.0);
+            z_c += usize::from(c[i] == 0.0);
+            let least = (b[i] - a[i]).abs().min((b[i] - c[i]).abs());
+            if least > 0.01 && (a[i] - c[i]).abs() < least * AGREE {
+                jumped += 1;
+                max_jump = max_jump.max(least);
+            }
+        }
+        (jumped, max_jump, z_a, z_b, z_c)
+    };
+    let near = check(&prev[..half], &bad[..half], &next[..half]);
+    let far = check(&prev[half..], &bad[half..], &next[half..]);
+    Some(format!(
+        "HZB near ({half} tiles): {} jumped (max delta {:.4}), zeros prev={} bad={} next={}\n\
+         HZB far  ({half} tiles): {} jumped (max delta {:.4}), zeros prev={} bad={} next={}",
+        near.0, near.1, near.2, near.3, near.4, far.0, far.1, far.2, far.3, far.4
+    ))
+}
+
+/// Builds a human-readable root-cause diff report comparing each flashing frame
+/// against its immediate neighbors (`B-1` and `B+1`).
+fn analyze_flashes(kept: &VecDeque<Picture>, found: &[usize], notes_text: &str, targets: &[usize]) -> String {
+    let mut out = String::new();
+    for &i in targets {
+        let (prev, bad, next) = (&kept[i - 1], &kept[i], &kept[i + 1]);
+        let parts_n = flash_parts_three(&prev.parts, &bad.parts, &next.parts).max(found[i]);
+        let _ = writeln!(
+            out,
+            "========================================================================\n\
+             FLASH FRAME f{} ({})  |  flashing tiles: {parts_n} / {}\n\
+             bracketed by f{} ({}) and f{} ({})\n\
+             ========================================================================",
+            bad.frame,
+            file_name(i, bad),
+            ACROSS * DOWN,
+            prev.frame,
+            file_name(i - 1, prev),
+            next.frame,
+            file_name(i + 1, next),
+        );
+        let causes: [u64; 4] = std::array::from_fn(|k| bad.causes[k].saturating_sub(prev.causes[k]));
+        let _ = writeln!(
+            out,
+            "A/B phase: prev='{}' bad='{}' next='{}'",
+            crate::ab::label(prev.phase),
+            crate::ab::label(bad.phase),
+            crate::ab::label(next.phase),
+        );
+        let _ = writeln!(
+            out,
+            "Descriptor causes on bad frame: null={} kept={} neutral={} null_other={}  |  buffer={:#x}",
+            causes[0], causes[1], causes[2], causes[3], bad.texture
+        );
+
+        // Tile bounding box + 48x27 ASCII heatmap.
+        if prev.parts.len() == ACROSS * DOWN && bad.parts.len() == ACROSS * DOWN && next.parts.len() == ACROSS * DOWN {
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (ACROSS, 0usize, DOWN, 0usize);
+            let mut max_delta = 0.0f32;
+            let mut rows = Vec::with_capacity(DOWN);
+            for ty in 0..DOWN {
+                let mut row = String::with_capacity(ACROSS);
+                for tx in 0..ACROSS {
+                    let k = ty * ACROSS + tx;
+                    let least = unlike(&bad.parts[k], &prev.parts[k]).min(unlike(&bad.parts[k], &next.parts[k]));
+                    if least > OTHERWISE && unlike(&prev.parts[k], &next.parts[k]) < least * AGREE {
+                        min_x = min_x.min(tx);
+                        max_x = max_x.max(tx);
+                        min_y = min_y.min(ty);
+                        max_y = max_y.max(ty);
+                        max_delta = max_delta.max(least);
+                        row.push(if least >= 40.0 { '@' } else { '#' });
+                    } else {
+                        row.push('.');
+                    }
+                }
+                rows.push(row);
+            }
+            if min_x <= max_x {
+                let px0 = min_x * bad.width / ACROSS;
+                let px1 = (max_x + 1) * bad.width / ACROSS;
+                let py0 = min_y * bad.height / DOWN;
+                let py1 = (max_y + 1) * bad.height / DOWN;
+                let _ = writeln!(
+                    out,
+                    "Flash region: tiles ({min_x}..={max_x}, {min_y}..={max_y}) -> pixels ({px0}..{px1}, {py0}..{py1}) of {}x{} (max tile delta {:.1})",
+                    bad.width, bad.height, max_delta
+                );
+                let _ = writeln!(out, "Heatmap (48x27; '#' > {OTHERWISE:.0}, '@' >= 40):");
+                for r in rows {
+                    let _ = writeln!(out, "  {r}");
+                }
+            }
+        }
+
+        // HZB depth pyramid diff.
+        match diff_hzb(&prev.pyramid, &bad.pyramid, &next.pyramid) {
+            Some(hzb) => {
+                let _ = writeln!(out, "\n-- HZB Depth Pyramid --\n{hzb}");
+            }
+            None => {
+                let _ = writeln!(out, "\n-- HZB Depth Pyramid --\nnot recorded or mismatched");
+            }
+        }
+
+        // Indirect draw & list diff.
+        let (sp, sb, sn) = (
+            parse_list_summary(&prev.lists),
+            parse_list_summary(&bad.lists),
+            parse_list_summary(&next.lists),
+        );
+        let _ = writeln!(
+            out,
+            "\n-- Submissions & Lists --\nruns: prev={} bad={} next={}  |  lists: prev={} bad={} next={}",
+            sp.runs, sb.runs, sn.runs, sp.lists, sb.lists, sn.lists
+        );
+        let mut dropped_keys: std::collections::BTreeSet<&String> = Default::default();
+        dropped_keys.extend(sp.dropped.keys());
+        dropped_keys.extend(sb.dropped.keys());
+        dropped_keys.extend(sn.dropped.keys());
+        let mut any_drop_diff = false;
+        for why in dropped_keys {
+            let (dp, db, dn) = (
+                sp.dropped.get(why).copied().unwrap_or(0),
+                sb.dropped.get(why).copied().unwrap_or(0),
+                sn.dropped.get(why).copied().unwrap_or(0),
+            );
+            if db > dp.max(dn) {
+                if !any_drop_diff {
+                    let _ = writeln!(out, "Dropped executions spiked on bad frame:");
+                    any_drop_diff = true;
+                }
+                let _ = writeln!(out, "  [DROPPED+] prev={dp} bad={db} next={dn} : {why}");
+            }
+        }
+        let mut pipe_keys: std::collections::BTreeSet<&(String, u32)> = Default::default();
+        pipe_keys.extend(sp.indirects.keys());
+        pipe_keys.extend(sb.indirects.keys());
+        pipe_keys.extend(sn.indirects.keys());
+        let mut anomalies: Vec<(u8, u64, String)> = Vec::new();
+        for key in pipe_keys {
+            let (p, b, n) = (
+                sp.indirects.get(key).copied().unwrap_or_default(),
+                sb.indirects.get(key).copied().unwrap_or_default(),
+                sn.indirects.get(key).copied().unwrap_or_default(),
+            );
+            let min_work = p.3.min(n.3);
+            let zeroed = b.3 == 0 && min_work > 0;
+            let dropped = !zeroed && min_work > 0 && b.3.saturating_mul(4) < min_work.saturating_mul(3);
+            let count_change = b.0 != p.0 && p.0 == n.0;
+            let empty_spike = b.2 > p.2.max(n.2);
+            let unread_spike = b.1 > p.1.max(n.1);
+            if zeroed || dropped || count_change || empty_spike || unread_spike {
+                let tag = if zeroed {
+                    "ZEROED"
+                } else if dropped {
+                    "WORK_DROP"
+                } else if unread_spike {
+                    "UNREAD+"
+                } else if empty_spike {
+                    "EMPTY+"
+                } else {
+                    "EXEC_DIFF"
+                };
+                let sev = if zeroed { 0 } else if dropped { 1 } else { 2 };
+                let loss = min_work.saturating_sub(b.3);
+                anomalies.push((
+                    sev,
+                    loss,
+                    format!(
+                        "  [{tag}] kind={} work prev={} bad={} next={} (execs {}/{}/{}, empty {}/{}/{}, unread {}/{}/{}) {}",
+                        key.1, p.3, b.3, n.3, p.0, b.0, n.0, p.2, b.2, n.2, p.1, b.1, n.1, key.0
+                    ),
+                ));
+            }
+        }
+        anomalies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        if anomalies.is_empty() {
+            let _ = writeln!(out, "Indirect draws: no pipeline work drops or count anomalies detected.");
+        } else {
+            let _ = writeln!(out, "Indirect draw anomalies ({} total, showing up to 30):", anomalies.len());
+            for (_, _, line) in anomalies.into_iter().take(30) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+
+        // Events window `B-2 ..= B+1`.
+        let lo = bad.frame.saturating_sub(2);
+        let hi = bad.frame.saturating_add(1);
+        let mut interesting = Vec::new();
+        let mut all_win = 0usize;
+        for line in notes_text.lines() {
+            if let Some(rest) = line.strip_prefix('f')
+                && let Some((fstr, _)) = rest.split_once(' ')
+                && let Ok(f) = fstr.parse::<u64>()
+                && (lo..=hi).contains(&f)
+            {
+                all_win += 1;
+                if line.contains("torn") || line.contains("early") || line.contains("left out") || line.contains("cull") {
+                    interesting.push(line);
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "\n-- Events (f{lo}..=f{hi}: {all_win} lines, {} key events) --",
+            interesting.len()
+        );
+        for line in interesting.into_iter().take(60) {
+            let _ = writeln!(out, "  {line}");
+        }
+        let _ = writeln!(out);
+    }
+    out
+}
+
+/// Produces an RGB highlight image of `bad`: unchanged pixels are dimmed to 40%
+/// and pixels that flashed relative to both `prev` and `next` (while `prev` and
+/// `next` agree) are painted bright magenta/red so vanished objects/shadows stand out.
+fn flash_highlight_rgb(prev: &Picture, bad: &Picture, next: &Picture) -> Option<Vec<u8>> {
+    let len = bad.width * bad.height * 3;
+    if prev.rgb.len() != len || bad.rgb.len() != len || next.rgb.len() != len {
+        return None;
+    }
+    let mut out = vec![0u8; len];
+    for p in (0..len).step_by(3) {
+        let diff = |a: &[u8], b: &[u8]| {
+            a[p].abs_diff(b[p])
+                .max(a[p + 1].abs_diff(b[p + 1]))
+                .max(a[p + 2].abs_diff(b[p + 2]))
+        };
+        let least = diff(&bad.rgb, &prev.rgb).min(diff(&bad.rgb, &next.rgb));
+        let ends = diff(&prev.rgb, &next.rgb);
+        if least > 20 && u16::from(ends) * 3 < u16::from(least) {
+            out[p] = 255;
+            out[p + 1] = 40;
+            out[p + 2] = 180;
+        } else {
+            out[p] = ((u16::from(bad.rgb[p]) * 2) / 5) as u8;
+            out[p + 1] = ((u16::from(bad.rgb[p + 1]) * 2) / 5) as u8;
+            out[p + 2] = ((u16::from(bad.rgb[p + 2]) * 2) / 5) as u8;
+        }
+    }
+    Some(out)
 }
 
 /// Saves what was kept, on threads that stand back for the title's. Whether
@@ -909,25 +1424,46 @@ fn save(kept: VecDeque<Picture>) -> bool {
         tracing::warn!(missed = MISSED.load(Relaxed), "frame recording: nothing was kept");
         return false;
     };
-    let Some(folder) = folder(first.utc_ms) else {
+    let frames = (first.frame, kept.back().map_or(first.frame, |p| p.frame));
+    let notes = std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()));
+    let notes_text = noted(&notes, frames);
+    drop(notes);
+    save_bundle(kept, notes_text, None, true)
+}
+
+fn save_bundle(
+    kept: VecDeque<Picture>,
+    notes_text: String,
+    trigger: Option<(u64, usize)>,
+    update_progress: bool,
+) -> bool {
+    let Some(first) = kept.front() else {
+        tracing::warn!(missed = MISSED.load(Relaxed), "frame recording: nothing was kept");
+        return false;
+    };
+    let prefix = match trigger {
+        Some((bad_frame, _)) => format!("flash-f{bad_frame}"),
+        None => "rec".to_owned(),
+    };
+    let Some(folder) = folder_named(first.utc_ms, &prefix) else {
         tracing::warn!("frame recording: no folder to save it in (VICTORY_REC_FOLDER)");
         return false;
     };
     let frames = (first.frame, kept.back().map_or(first.frame, |p| p.frame));
     let found = flashes(&kept.iter().map(|p| p.parts.as_slice()).collect::<Vec<_>>());
     let total = kept.len();
-    KEPT.store(total, Relaxed);
+    if update_progress {
+        KEPT.store(total, Relaxed);
+    }
     let failed = AtomicUsize::new(0);
     if let Err(e) = std::fs::write(folder.join("frames.csv"), listed(&kept, &found)) {
         tracing::warn!(error = %e, "frame recording: the list of frames was not saved");
         failed.fetch_add(1, Relaxed);
     }
-    let notes = std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Err(e) = std::fs::write(folder.join("events.txt"), noted(&notes, frames)) {
+    if let Err(e) = std::fs::write(folder.join("events.txt"), &notes_text) {
         tracing::warn!(error = %e, "frame recording: what was noted was not saved");
         failed.fetch_add(1, Relaxed);
     }
-    drop(notes);
     let lists: String = kept.iter().map(|p| p.lists.as_str()).collect();
     if let Err(e) = std::fs::write(folder.join("lists.txt"), lists) {
         tracing::warn!(error = %e, "frame recording: what ran was not saved");
@@ -940,6 +1476,23 @@ fn save(kept: VecDeque<Picture>) -> bool {
         if let Err(e) = std::fs::write(folder.join("hzb.bin"), bytes) {
             tracing::warn!(error = %e, "frame recording: the depth pyramids were not saved");
             failed.fetch_add(1, Relaxed);
+        }
+    }
+    let targets = flash_targets(&kept, &found, trigger.map(|t| t.0));
+    if !targets.is_empty() {
+        let report = analyze_flashes(&kept, &found, &notes_text, &targets);
+        if let Err(e) = std::fs::write(folder.join("diff.txt"), report) {
+            tracing::warn!(error = %e, "frame recording: diff.txt was not saved");
+            failed.fetch_add(1, Relaxed);
+        }
+        for &i in &targets {
+            if let Some(rgb) = flash_highlight_rgb(&kept[i - 1], &kept[i], &kept[i + 1]) {
+                let png = crate::capture::png(kept[i].width as u32, kept[i].height as u32, &rgb);
+                if let Err(e) = std::fs::write(folder.join(format!("flash-f{}-diff.png", kept[i].frame)), png) {
+                    tracing::warn!(error = %e, "frame recording: diff png was not saved");
+                    failed.fetch_add(1, Relaxed);
+                }
+            }
         }
     }
     let pictures = Mutex::new(kept.into_iter().enumerate());
@@ -958,7 +1511,9 @@ fn save(kept: VecDeque<Picture>) -> bool {
                     {
                         tracing::warn!(error = %e, "frame recording: a picture was not saved");
                     }
-                    SAVED.fetch_add(1, Relaxed);
+                    if update_progress {
+                        SAVED.fetch_add(1, Relaxed);
+                    }
                 }
             });
         }
@@ -966,6 +1521,7 @@ fn save(kept: VecDeque<Picture>) -> bool {
     tracing::info!(
         ?frames,
         kept = total,
+        flashes = targets.len(),
         missed = MISSED.load(Relaxed),
         not_saved = failed.load(Relaxed),
         folder = %folder.display(),
@@ -1152,6 +1708,54 @@ mod tests {
         assert!(least_and_most(&rows, w, h, w * 4, 28).is_none());
         // Rows that are not all there are said, not read.
         assert!(least_and_most(&rows[..100], w, h, w * 4, 41).is_none());
+    }
+
+    #[test]
+    fn auto_threshold_live_flash_detector_and_diff_report_work() {
+        assert_eq!(parse_auto_threshold(None), None);
+        assert_eq!(parse_auto_threshold(Some("0")), None);
+        assert_eq!(parse_auto_threshold(Some("1")), Some(AUTO_DEFAULT_PARTS));
+        assert_eq!(parse_auto_threshold(Some("4")), Some(4));
+
+        let plain = vec![[100.0; 3]; ACROSS * DOWN];
+        let mut lit = plain.clone();
+        for k in 0..8 {
+            lit[k] = [200.0, 100.0, 100.0];
+        }
+        let make = |frame: u64, flashed: bool| {
+            let mut p = picture(frame, 12);
+            p.width = 2;
+            p.height = 2;
+            p.rgb = if flashed {
+                vec![240, 240, 240, 100, 100, 100, 100, 100, 100, 100, 100, 100]
+            } else {
+                vec![100; 12]
+            };
+            p.parts = if flashed { lit.clone() } else { plain.clone() };
+            p.pyramid = if flashed { vec![0.0, 0.5, 0.0, 0.5] } else { vec![0.5, 0.5, 0.5, 0.5] };
+            p.lists = if flashed {
+                "== f11\nrun 1\nlist 0x1\n  left out 3: no pipeline\n  indirect 10 2 unread 0 empty 2 work 0 at 0x10..0x20 [mesh tree]\n".into()
+            } else {
+                format!("== f{frame}\nrun 1\nlist 0x1\n  indirect 10 2 unread 0 empty 0 work 420 at 0x10..0x20 [mesh tree]\n")
+            };
+            p
+        };
+        let ring: VecDeque<Picture> = [make(10, false), make(11, true), make(12, false)].into();
+        assert_eq!(detect_live_flash(&ring, 6, 0), Some((11, 8)));
+        assert_eq!(detect_live_flash(&ring, 9, 0), None);
+        assert_eq!(detect_live_flash(&ring, 6, 12), None);
+
+        let report = analyze_flashes(&ring, &[0, 8, 0], "f11 100 torn copy 1 piece 685\n", &[1]);
+        assert!(report.contains("FLASH FRAME f11"));
+        assert!(report.contains("[ZEROED]"));
+        assert!(report.contains("[mesh tree]"));
+        assert!(report.contains("[DROPPED+]"));
+        assert!(report.contains("HZB near (2 tiles): 1 jumped"));
+        assert!(report.contains("torn copy 1 piece 685"));
+
+        let hl = flash_highlight_rgb(&ring[0], &ring[1], &ring[2]).unwrap();
+        assert_eq!(&hl[0..3], &[255, 40, 180]);
+        assert_eq!(&hl[3..6], &[40, 40, 40]);
     }
 
     /// How long a 4K frame takes the keeping thread and a saving one.

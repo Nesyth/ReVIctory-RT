@@ -35,6 +35,23 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
+// Owned clone: input semantic pointers must name the cloned strings.
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let mut inputs = self.inputs.clone();
+        for (input, name) in inputs.iter_mut().zip(&names) {
+            input.SemanticName = PCSTR(name.as_ptr().cast());
+        }
+        Self {
+            blend: self.blend, sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer, depth: self.depth, depth_bounds: self.depth_bounds,
+            inputs, names, strip_cut: self.strip_cut, topology: self.topology,
+            targets: self.targets, depth_format: self.depth_format, samples: self.samples,
+        }
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -489,18 +506,7 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = super::samplers::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -508,6 +514,7 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        let mut raw_static_samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
@@ -616,6 +623,7 @@ impl HostPipeline {
                 }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
+                raw_static_samplers.push(*s);
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -655,6 +663,11 @@ impl HostPipeline {
             .map_or(1, |u| u.dword.max(1));
         #[cfg(feature = "diagnostics")]
         let any_watched = bound.iter().any(|s| s.shader.watched);
+        super::samplers::know(&raw_static_samplers);
+        let _static_samplers = super::library::with_static_samplers(
+            !raw_static_samplers.is_empty(),
+            super::samplers::primed_places(&raw_static_samplers).as_deref(),
+        );
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1193,6 +1206,75 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::Interface;
+
+    // Hash the root-signature inputs BEFORE calling D3D12SerializeVersionedRootSignature
+    // so identical root layouts across thousands of pipelines skip D3D12 runtime
+    // serialization and COM creation completely.
+    let mut desc_hash = blake3::Hasher::new();
+    desc_hash.update(&(device.as_raw() as usize).to_le_bytes());
+    desc_hash.update(&[u8::from(compute)]);
+    desc_hash.update(&(params.len() as u32).to_le_bytes());
+    for p in params {
+        desc_hash.update(&p.ParameterType.0.to_le_bytes());
+        desc_hash.update(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: inspecting the active union variant by `ParameterType`.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    desc_hash.update(&c.ShaderRegister.to_le_bytes());
+                    desc_hash.update(&c.RegisterSpace.to_le_bytes());
+                    desc_hash.update(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    desc_hash.update(&d.ShaderRegister.to_le_bytes());
+                    desc_hash.update(&d.RegisterSpace.to_le_bytes());
+                    desc_hash.update(&d.Flags.0.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    desc_hash.update(&t.NumDescriptorRanges.to_le_bytes());
+                    if !t.pDescriptorRanges.is_null() {
+                        let rs = std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize);
+                        for r in rs {
+                            desc_hash.update(&r.RangeType.0.to_le_bytes());
+                            desc_hash.update(&r.NumDescriptors.to_le_bytes());
+                            desc_hash.update(&r.BaseShaderRegister.to_le_bytes());
+                            desc_hash.update(&r.RegisterSpace.to_le_bytes());
+                            desc_hash.update(&r.Flags.0.to_le_bytes());
+                            desc_hash.update(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    desc_hash.update(&(samplers.len() as u32).to_le_bytes());
+    for s in samplers {
+        // SAFETY: `D3D12_STATIC_SAMPLER_DESC` is a plain C POD struct.
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(s).cast::<u8>(),
+                size_of::<D3D12_STATIC_SAMPLER_DESC>(),
+            )
+        };
+        desc_hash.update(raw);
+    }
+    let desc_key = *desc_hash.finalize().as_bytes();
+
+    static SERIALIZED_CACHE: OnceLock<Mutex<HashMap<[u8; 32], (ID3D12RootSignature, Vec<u8>)>>> = OnceLock::new();
+    let ser_cache = SERIALIZED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = ser_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&desc_key).cloned() {
+        return Ok(hit);
+    }
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1224,7 +1306,25 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let owned = bytes.to_vec();
+        // Deduplicate ID3D12RootSignature by (device, serialized blob) so PSOs
+        // sharing an identical root layout share the same COM pointer and do
+        // not wipe `State::host_args` or re-emit `SetGraphicsRootSignature`.
+        static ROOT_CACHE: OnceLock<Mutex<HashMap<(usize, Vec<u8>), ID3D12RootSignature>>> = OnceLock::new();
+        let cache = ROOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (device.as_raw() as usize, owned.clone());
+        let sig = if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            existing
+        } else {
+            let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(key).or_insert_with(|| created.clone()).clone()
+        };
+        ser_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(desc_key, (sig.clone(), owned.clone()));
+        Ok((sig, owned))
     }
 }
 

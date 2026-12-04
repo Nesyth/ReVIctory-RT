@@ -254,7 +254,7 @@ fn add(marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
     l.since = std::time::Instant::now();
     l.frame = frame;
     drop(lines);
-    tracing::info!("{text}");
+    tracing::info!(target: victory_core::logging::STATS_TARGET, "{text}");
 }
 
 /// Adds one list's pairs.

@@ -173,6 +173,14 @@ fn in_skip_window() -> bool {
     }
 }
 
+fn resolve_mode(skip_bink: Option<&OsStr>, bench: Option<&OsStr>) -> Mode {
+    match skip_bink {
+        Some(v) => parse_mode(Some(v)),
+        None if bench.is_some_and(|v| !v.is_empty()) => Mode::Intro,
+        None => Mode::Off,
+    }
+}
+
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
@@ -183,7 +191,10 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     }
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
+        let mode = resolve_mode(
+            std::env::var_os("VICTORY_SKIP_BINK").as_deref(),
+            std::env::var_os("VICTORY_BENCH").as_deref(),
+        );
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
@@ -452,6 +463,11 @@ mod tests {
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+        // VICTORY_BENCH enables intro skip by default unless VICTORY_SKIP_BINK explicitly overrides it.
+        assert_eq!(resolve_mode(None, Some(OsStr::new("builtin:smoke"))), Mode::Intro);
+        assert_eq!(resolve_mode(Some(OsStr::new("0")), Some(OsStr::new("builtin:smoke"))), Mode::Off);
+        assert_eq!(resolve_mode(Some(OsStr::new("all")), Some(OsStr::new("builtin:smoke"))), Mode::All);
+        assert_eq!(resolve_mode(None, None), Mode::Off);
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);

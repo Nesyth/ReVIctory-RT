@@ -70,9 +70,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
 /// and every submission runs when it is made (as before).
 #[cfg(windows)]
-fn waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
+const fn waits() -> bool {
+    true
 }
 
 /// Whether a submission is held list by list: the lists before the first
@@ -89,9 +88,8 @@ fn waits() -> bool {
 /// On by default; `VICTORY_SPLIT_WAITS=0` holds whole submissions, as
 /// before.
 #[cfg(windows)]
-fn split() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_WAITS").is_none_or(|v| v != "0"))
+const fn split() -> bool {
+    true
 }
 
 /// Whether a list is cut into host lists at its waits for memory values
@@ -108,9 +106,8 @@ fn split() -> bool {
 /// On by default where waits are honoured list by list;
 /// `VICTORY_CUT_WAITS=0` holds whole lists, as before.
 #[cfg(windows)]
-pub(crate) fn cuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
+pub(crate) const fn cuts() -> bool {
+    true
 }
 
 /// Whether a present runs what queues still hold (on by default: a wait
@@ -472,6 +469,16 @@ pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
+    }
+}
+
+/// Per-frame `(idle_ms, thin_ms)` wait breakdown for the 5-second FPS log line.
+#[cfg(windows)]
+pub(crate) fn behind_stood_ms(frames: f64, reset: bool) -> (f64, f64) {
+    if behind::on() {
+        behind::stood_ms(frames, reset)
+    } else {
+        (0.0, 0.0)
     }
 }
 

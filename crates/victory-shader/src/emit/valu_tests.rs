@@ -2349,7 +2349,7 @@ fn f16_round_at_end(words: &[u32]) -> Option<u8> {
     let modes = super::lower::f16_round_modes(&p);
     // The block that holds the program's last instruction before s_endpgm.
     let last = words.len() - 1;
-    let at = (last * 4) as usize;
+    let at = last * 4;
     p.blocks
         .iter()
         .zip(&modes)

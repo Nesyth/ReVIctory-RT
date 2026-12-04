@@ -675,8 +675,9 @@ enum Job {
     /// the parts of it are known when they are; carries its R2 / M4 prep handle.
     Lists(usize, Recordings, std::sync::Arc<crate::host::prep::SubmissionPrep>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    /// begin in the order (and whether a GPU-satisfied wait or cross-queue
+    /// borrow separates them from the previous part), plus signals behind them.
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<(usize, bool)>, Vec<(usize, u64)>),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -895,18 +896,23 @@ impl Work for Job {
             }
             Err(next)
         };
+        let mut wait_on_gpu = false;
         match &next {
             Job::Value(wait) => {
-                let met = wait.met()
-                    || crate::host::late_met_known(wait) == Some(true)
-                    || hosts().any(|list| crate::host::will_meet(list, wait));
-                if !met {
-                    return refused(END_VALUE, next);
+                let already = wait.met() || crate::host::late_met_known(wait) == Some(true);
+                if !already {
+                    if !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                        return refused(END_VALUE, next);
+                    }
+                    wait_on_gpu = true;
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    return refused(END_FENCE, next);
+                if crate::fence::completed(fence as This) < value {
+                    if !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                        return refused(END_FENCE, next);
+                    }
+                    wait_on_gpu = true;
                 }
             }
             Job::Signal(..) => {}
@@ -931,6 +937,7 @@ impl Work for Job {
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => {
                 JOIN_MIXED.set(false);
+                JOIN_NEEDS_WAIT.set(false);
                 (queue, lists, order, Vec::new(), Vec::new())
             }
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -939,13 +946,17 @@ impl Work for Job {
                 return Err(next);
             }
         };
+        if wait_on_gpu {
+            JOIN_NEEDS_WAIT.set(true);
+        }
         let run = matches!(next, Job::Run(..));
         match next {
             Job::Run(other, more, then) => {
                 if other != queue {
                     JOIN_MIXED.set(true);
                 }
-                parts.push(order.len());
+                let waited = JOIN_NEEDS_WAIT.take() || other != queue;
+                parts.push((order.len(), waited));
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
@@ -1035,6 +1046,7 @@ thread_local! {
     /// Whether the parts joined into the submission being made came from more
     /// than one of the title's queues (the card's stamps, `VICTORY_CARD_SPANS`).
     static JOIN_MIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static JOIN_NEEDS_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Submissions and presents in the line that have not been given to the host
@@ -1396,6 +1408,28 @@ pub(super) fn present(
 }
 
 /// For the frame-rate line.
+/// Per-frame wait breakdown `(empty_ms, thin_ms)` for the 5-second FPS line.
+/// When `reset` is true (non-stats runs where [`line`] is not called), drains
+/// `STOOD` so counters stay scoped to the 1-second window.
+pub(super) fn stood_ms(frames: f64, reset: bool) -> (f64, f64) {
+    let read = |idx: usize| {
+        let us = if reset {
+            STOOD[idx].swap(0, Relaxed)
+        } else {
+            STOOD[idx].load(Relaxed)
+        };
+        us as f64 / 1000.0 / frames
+    };
+    let empty = read(STOOD_EMPTY);
+    let thin = read(STOOD_LISTS);
+    if reset {
+        STOOD[STOOD_FENCE].store(0, Relaxed);
+        STOOD[STOOD_VALUE].store(0, Relaxed);
+        STOOD[STOOD_OTHER].store(0, Relaxed);
+    }
+    (empty, thin)
+}
+
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;

@@ -128,7 +128,9 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         if vk == VK_F1 || vk == VK_F3 {
             if key_down && !repeat {
                 if vk == VK_F1 {
-                    super::set_menu(!super::captured());
+                    if !super::picker::is_open() {
+                        super::set_menu(!super::menu_open());
+                    }
                 } else {
                     super::toggle_hud();
                 }
@@ -139,7 +141,11 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             return None;
         }
         if key_down && vk == VK_ESCAPE && !super::ui::wants_keyboard() {
-            super::set_menu(false);
+            if super::picker::is_open() {
+                super::picker::cancel();
+            } else {
+                super::set_menu(false);
+            }
             return Some(0);
         }
         push(Raw::Key { vk, pressed: key_down, repeat }, mods());
@@ -255,8 +261,9 @@ pub(crate) fn poll() {
             continue;
         }
         match (i, down) {
-            (0, true) => super::set_menu(!super::captured()),
+            (0, true) if !super::picker::is_open() => super::set_menu(!super::menu_open()),
             (1, true) => super::toggle_hud(),
+            (2, true) if super::picker::is_open() => super::picker::cancel(),
             (2, true) if super::captured() => super::set_menu(false),
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);
@@ -285,6 +292,15 @@ fn mods_async() -> Mods {
 }
 
 /// The foreground window if it is one of this process's.
+/// True once per unmodified F4 press while the game is foreground.
+pub(crate) fn performance_mark() -> bool {
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain key-state queries.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F4)) } < 0;
+    let pressed = down && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0;
+    !DOWN.swap(down, Relaxed) && pressed && foreground().is_some()
+}
+
 fn foreground() -> Option<HWND> {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.

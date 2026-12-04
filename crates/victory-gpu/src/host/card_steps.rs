@@ -206,7 +206,7 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        list.deferred_read().copies.iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
@@ -226,6 +226,7 @@ enum Does {
     /// Another read on the CPU (a texture, vertices expanded).
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
+    #[cfg(test)]
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
     Placed { dst: usize, src: usize, len: usize },
@@ -495,10 +496,22 @@ fn dependency_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
 /// date in `[from, to)`.
+#[cfg(test)]
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     does.iter().any(|d| match *d {
         Does::Refresh { shadow: s, from: a, to: b } => s != shadow && meet((a, b), (from, to)),
         _ => false,
+    })
+}
+
+/// Whether any refresh in `runs` brings a host copy other than `shadow` up to
+/// date in `[from, to)`.
+fn elsewhere_runs(runs: &[&HostList], shadow: usize, from: usize, to: usize) -> bool {
+    runs.iter().any(|list| {
+        list.deferred_read().copies.iter().any(|step| match step {
+            Step::Refresh(s, at, len) => Arc::as_ptr(s) as usize != shadow && meet((*at, *at + *len), (from, to)),
+            _ => false,
+        })
     })
 }
 
@@ -548,48 +561,42 @@ fn in_place() -> bool {
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
+///
+/// Scans only `Deferred::blockers`, skipping tens of thousands of
+/// `Step::Refresh` entries that `plan` ignores.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    // (Room for all at once: a world submission has some 60,000 steps, and
-    // growing to them was a third of this.)
-    let most: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let most: usize = runs.iter().map(|list| list.deferred_read().blockers.len()).sum();
     let mut does = Vec::with_capacity(most);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::with_capacity(most);
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
-            does.push(match step {
-                &Step::Copy(dst, src, len) => Does::Copy {
+        let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
+        for &(i, blocker) in &list.deferred_read().blockers {
+            does.push(match blocker {
+                Blocker::Copy { dst, src, len } => Does::Copy {
                     dst,
                     src,
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
-                    src: *src,
-                    len: *len,
-                    asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
+                Blocker::Fill { src, len, to } => Does::Fill {
+                    src,
+                    len,
+                    asked: read_blocked(written, src, len),
+                    to,
                 },
-                Step::Texture(staging) => {
-                    let (at, len) = staging.memory();
-                    Does::Read {
-                        from: at,
-                        to: at + len,
-                        asked: touches(written, at, at + len),
-                    }
-                }
-                &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
-                    shadow: Arc::as_ptr(shadow) as usize,
-                    from: *at,
-                    to: *at + *len,
+                Blocker::Texture { at, len } => Does::Read {
+                    from: at,
+                    to: at + len,
+                    asked: touches(written, at, at + len),
                 },
-                Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-                Step::GpuWrite(..) | Step::Host(..) => continue,
+                Blocker::HostRead { from, to } => Does::Read { from, to, asked: false },
+                Blocker::Host => continue,
+                Blocker::Run => Does::Run,
+                Blocker::Placed { dst, src, len, .. } => Does::Placed { dst, src, len },
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((list_ptr, i));
         }
     }
     (does, steps)
@@ -604,7 +611,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = runs.iter().position(|l| l.deferred().has_placed)?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -786,23 +793,26 @@ impl Taken {
 }
 
 impl Host {
-    /// With flights in the air: if what keeps `runs` from being prepared
-    /// now is reads of title memory that can all be done on the card
-    /// ([`stage`]), the list that does them. `None` if nothing is in the
-    /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    /// Like [`Host::card_steps`], also returning `true` when it already proved
+    /// `runs` are not blocked by any flight in the air (so the caller can skip
+    /// a redundant `late_blocked` scan).
+    pub(super) fn card_steps_checked(&self, runs: &[&HostList]) -> (Option<Taken>, bool) {
         if stage() == 0 || !relay_exact() {
-            return None;
+            return (None, false);
         }
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
-                return None;
+                return (None, true);
             }
             (line.written.clone(), copies(&line))
         };
         let looked = crate::timeline::span("steps on the card: whether in the way");
-        blocked_by(&written, runs, false)?;
+        if blocked_by(&written, runs, false).is_none() {
+            let clean = !copied_read(&copies, runs) && !early::read_elsewhere(&line(), runs);
+            looked.end();
+            return (None, clean);
+        }
         let read = copied_read(&copies, runs);
         let elsewhere = early::read_elsewhere(&line(), runs);
         looked.end();
@@ -813,7 +823,7 @@ impl Host {
         } else {
             self.take_steps(&written, runs)
         };
-        match taken {
+        let out = match taken {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
@@ -822,7 +832,8 @@ impl Host {
                 let _ = why;
                 None
             }
-        }
+        };
+        (out, false)
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
@@ -896,7 +907,7 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    if elsewhere_runs(runs, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {

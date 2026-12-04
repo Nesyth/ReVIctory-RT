@@ -26,9 +26,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
-/// blocks made ahead, [`ahead`]: of more than one). Blocks of staging
-/// buffers are always this; blocks of textures [`block`].
+/// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Bytes of a block of staging buffers (PC upload memory): smaller than 64 MiB
+/// so a few long-lived staging pieces do not pin gigabytes of host RAM.
+const STAGING_BLOCK: u64 = 16 << 20;
 
 /// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 32; 16 or 64).
 ///
@@ -68,11 +70,11 @@ const SPARE: usize = 2;
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
-const STAGING_KEPT: usize = 8;
+const STAGING_KEPT: usize = 3;
 /// The same with `crate::vram::trim_idle`: 14 blocks (896 MB) stood in
 /// play-20261128-164643-fast-softpages for 74 MB of staging alive and what
 /// rested for [`REST`] (some 85 MB uploaded a second).
-const STAGING_TRIMMED: usize = 4;
+const STAGING_TRIMMED: usize = 2;
 
 /// How many empty blocks of staging buffers are kept.
 fn staging_kept() -> usize {
@@ -105,6 +107,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         return;
     }
     if !crate::residency::on() {
+        let tick = now();
+        if let Ok(mut pool) = STAGING.try_lock() {
+            pool.reclaim(tick, staging_kept(), true);
+        }
         if crate::vram::on() {
             // (`VICTORY_VRAM_POLICY`: as many as half the room left under
             // the line the policy aims for, and those past that let go now,
@@ -112,7 +118,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             if let Ok(mut pool) = TEXTURES.try_lock() {
                 let limit = spares_under(memory, crate::host::keep_freed(), pool.empty_blocks(), crate::vram::target_percent(), pool.size);
                 SPARES.store(limit, Ordering::Relaxed);
-                pool.reclaim(now(), limit, true);
+                pool.reclaim(tick, limit, true);
             }
             return;
         }
@@ -210,9 +216,8 @@ fn now() -> u64 {
     crate::host::now_ms()
 }
 
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+pub(crate) const fn on() -> bool {
+    true
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
@@ -271,8 +276,13 @@ impl Ranges {
     /// `tests::smaller_blocks_leave_fewer_holes`' model: 1.533 bytes for one
     /// of textures against 1.540.)
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        const K64: u64 = 64 << 10;
+        let sub_64k = align == 4096 && len > 0 && len < K64;
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
+            let mut at = start.next_multiple_of(align);
+            if sub_64k && at / K64 != (at + len - 1) / K64 {
+                at = at.next_multiple_of(K64);
+            }
             (at + len <= start + size).then_some((start, size, at))
         })?;
         self.0.remove(&start);
@@ -504,7 +514,7 @@ impl<B: Clone> Pool<B> {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
-                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
             let empty = self.empty_blocks();
@@ -689,7 +699,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::sized(STAGING_KEPT, STAGING_BLOCK));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -707,7 +717,7 @@ pub(crate) fn texture_room() -> u64 {
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (block() >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [lock(&TEXTURES).blocks() as u64 * (block() >> 20), lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20)]
 }
 
 /// Bytes of a block of textures.
@@ -748,8 +758,8 @@ pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
 /// over every block, and no block empty: 5,248 MB of blocks for 2,526 MB of
 /// textures in session play-20261127-022645, while the card stood over the
 /// budget the system gave.
-fn fullest_first() -> bool {
-    crate::toggled!("VICTORY_POOL_FULLEST")
+const fn fullest_first() -> bool {
+    true
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -780,7 +790,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = host.upload_buffer(STAGING_BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
@@ -874,13 +884,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// first level of 32 KiB from there ends 0x2000 past the piece. Why the card
 /// faulted there is not proven; textures at 64 KiB multiples have none of
 /// that, for some memory (at most 60 KiB a small texture).
-fn small_placement() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v != "0"))
+const fn small_placement() -> bool {
+    true
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -945,6 +950,7 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     if into > 0 && SHOWN.fetch_add(1, Ordering::Relaxed) < 40 {
         tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
             into = format_args!("{into:#x}"),
             piece_start = format_args!("{:#x}", piece.start),
             piece_len = format_args!("{:#x}", piece.len),
@@ -1125,7 +1131,7 @@ fn ripener(device: ID3D12Device) {
                     drop(pool);
                     let n = RIPENED.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
-                        tracing::info!("blocks of textures made ahead beside the takers (VICTORY_POOL_RIPENER): {n}");
+                        tracing::info!(target: victory_core::logging::STATS_TARGET, "blocks of textures made ahead beside the takers (VICTORY_POOL_RIPENER): {n}");
                     }
                 }
                 None => {
@@ -1154,14 +1160,16 @@ pub(crate) unsafe fn texture(
         return None;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
+    // (strictly `< 64 KiB` and `<= 128x128`, excluding the 256x256 BC 7-mip
+    // 64 KiB textures that faulted at non-64 KiB offsets on AMD RDNA) and
+    // [`small_placement`] is on; 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    let try_small = small_placement() && d.Width <= 128 && d.Height <= 128 && d.DepthOrArraySize == 1;
+    d.Alignment = if try_small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment || (try_small && info.SizeInBytes >= (64 << 10)) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }

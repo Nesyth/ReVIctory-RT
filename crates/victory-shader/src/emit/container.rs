@@ -5,7 +5,7 @@
 
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SigElement {
+pub struct SigElement {
     pub name: String,
     pub index: u32,
     /// DXIL semantic kind (0 arbitrary, 1 vertex id, 3 position, 16 target...).
@@ -70,7 +70,7 @@ impl SigElement {
 /// signature, packed by the source's modes, had one (an int or a system
 /// value beside a float means the float was `nointerpolation`).
 /// (After VIctory 13091f6e.)
-pub(crate) fn same_mode_per_row(elements: &mut [SigElement], read: bool) {
+pub fn same_mode_per_row(elements: &mut [SigElement], read: bool) {
     let free = |e: &SigElement| e.kind == 0 && e.comp == 9 && !(read && e.usage != 0);
     let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
     rows.sort_unstable();
@@ -90,7 +90,7 @@ pub(crate) fn same_mode_per_row(elements: &mut [SigElement], read: bool) {
 }
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
-pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+pub fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
@@ -141,12 +141,12 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 }
 
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
-pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
+pub const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
 /// and primitive element, times the maxima rounded up to multiples of 32.
-pub(crate) fn mesh_output_bytes(
+pub fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
     max_vertices: u32,
@@ -159,7 +159,7 @@ pub(crate) fn mesh_output_bytes(
 
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Binding {
+pub struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
     pub kind: u32,
     pub space: u32,
@@ -168,7 +168,7 @@ pub(crate) struct Binding {
     pub dxil_kind: u32,
 }
 
-pub(crate) struct Psv<'a> {
+pub struct Psv<'a> {
     /// PSV shader kind: 0 pixel, 1 vertex, 2 geometry, 5 compute.
     pub stage: u8,
     /// Vertex: writes `SV_Position`. Pixel: writes depth.
@@ -189,7 +189,7 @@ pub(crate) struct Psv<'a> {
 }
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
-pub(crate) fn psv(p: &Psv) -> Vec<u8> {
+pub fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
             .filter_map(|e| e.row)
@@ -332,7 +332,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The container: parts in order, hashed.
-pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+pub fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let table = 0x20 + 4 * parts.len();
     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total);
@@ -359,7 +359,7 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 /// The container hash D3D12 checks: MD5 whose last block carries the bit
 /// count first and `2 × bytes + 1` last instead of standard padding.
-pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
+pub fn hash(data: &[u8]) -> [u8; 16] {
     let len = data.len();
     let left = len % 64;
     let mut tail = Vec::with_capacity(128);

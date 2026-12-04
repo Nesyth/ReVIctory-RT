@@ -75,7 +75,7 @@ const GPU_OPT: Set = &[
     ("VICTORY_LEGACY_MUL", "data"),
     ("VICTORY_SUBMIT_PREP", "full"),
     ("VICTORY_PORT_CBV", "1"),
-    ("VICTORY_WINDOWS_BAR_MB", "4096"),
+    ("VICTORY_WINDOWS_BAR_MB", "1024"),
     ("VICTORY_SHADER_OPT", "255"),
     ("VICTORY_FAST_MATH", "1"),
     ("VICTORY_NATIVE_FP16", "1"),

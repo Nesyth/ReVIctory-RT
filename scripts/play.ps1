@@ -322,7 +322,7 @@ if ($GpuOpt) {
     $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
     $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
-    $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_WINDOWS_BAR_MB = '4096'
+    $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_WINDOWS_BAR_MB = '1024'
     $settings.VICTORY_SHADER_OPT = '255'; $settings.VICTORY_FAST_MATH = '1'
     $settings.VICTORY_NATIVE_FP16 = '1'; $settings.VICTORY_MESH_SPLIT = '0'
     $settings.VICTORY_JOIN_BORROW = '1'

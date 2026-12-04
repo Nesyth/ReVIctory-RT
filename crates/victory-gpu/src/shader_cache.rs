@@ -747,6 +747,18 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
             return victory_shader::emit::with_zero_mip_loads(|| translate(container));
         }
     }
+    // `VICTORY_WIDE_BRANCHES=<hash>,…`: the programs named have their branches on lane masks
+    // whose condition is not the same in every lane taken by the whole wave, as the console
+    // takes them (`victory_shader::emit::with_wide_branches`): for a program the host's
+    // compiler otherwise rebuilds as a per-lane state machine (the probe-ray program; measured
+    // slower there all the same, see that function). Translated anew each run, not cached.
+    if let Ok(names) = std::env::var("VICTORY_WIDE_BRANCHES") {
+        let hash = &blake3::hash(container).to_hex()[..16];
+        if names.split(',').any(|n| n.trim().eq_ignore_ascii_case(hash)) {
+            tracing::info!(hash, "VICTORY_WIDE_BRANCHES: this program's lane-varying branches go wave-wide");
+            return victory_shader::emit::with_wide_branches(false, || translate(container));
+        }
+    }
     match CACHE.get() {
         Some(cache) => cached_with_pack(cache, PACK.get(), &mask_key(keyed(container), mask), SOURCE, container, translate, refresh_in_runs()),
         None => translate(container),

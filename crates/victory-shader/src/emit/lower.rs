@@ -764,6 +764,28 @@ fn need(block: usize) {
     });
 }
 
+/// Blocks closed by a branch on a wave-wide test of a lane mask ([`Structured::wave_any`])
+/// whose lane condition is not the same in every lane of the console wave ([`lane_uniform`]):
+/// the branches a host compiler sees as divergent in the per-lane form
+/// ([`super::with_wide_branches`]).
+pub(super) fn lane_varying_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+    let all = all_lane_blocks(st).unwrap_or_else(|| vec![false; st.exits.len()]);
+    let same = lane_uniform(p, st, &all, None);
+    let alike = |b: Bool| {
+        st.bools.support(b).iter().all(|a| match *a {
+            Atom::Uniform(_) => true,
+            Atom::Lane(v) => same.contains(&v),
+            _ => false,
+        })
+    };
+    (0..st.exits.len())
+        .filter(|&b| {
+            st.wave_any.get(b).copied().flatten().is_some()
+                && matches!(st.exits[b], LaneExit::Branch { when, .. } if !alike(when))
+        })
+        .collect()
+}
+
 /// VGPR values that are the same in every lane of a console wave holding them (`all` is
 /// [`all_lane_blocks`]): written lane by lane from scalars, constants and such values, by an
 /// instruction that either every arriving lane runs or that runs under a condition itself the

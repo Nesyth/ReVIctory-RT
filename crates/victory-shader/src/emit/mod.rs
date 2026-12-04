@@ -366,6 +366,36 @@ fn zero_mip_loads() -> bool {
 }
 
 std::thread_local! {
+    /// ([`with_wide_branches`]) 0: off; 1: the lane-varying branches; 2: every branch on a mask.
+    static WIDE_BRANCHES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// While `f` translates, a compute program whose console waves are 32 lanes has its branches
+/// on a wave-wide test of a lane mask (`s_cbranch_execz`, `vccz`, SCC of a mask operation) whose
+/// lane condition is not the same in every lane ([`lower::lane_varying_branches`]; with `all`,
+/// every such branch) taken by the whole wave at once, as the console takes them
+/// ([`structure::structure_wide`]): the console's control flow kept there, EXEC a guard on the
+/// vector code past such a branch. The per-lane form gives each lane its own branch, which the
+/// host's compiler sees as divergent: in the title's probe-ray program it rebuilt the control
+/// flow as a state machine of ~340 states held per lane, and the scalar code became vector
+/// code (256 registers and ~19 k scratch reloads, against the console's 49 registers). Falls
+/// back to the per-lane form when the wide one does not translate.
+/// (`victory-gpu`'s `VICTORY_WIDE_BRANCHES` names the programs.)
+///
+/// Measured (this fork, 2026-12-04, RX 7900 XTX): no gain. The probe-ray program's 41 such
+/// branches wide: the state machine goes, the code is 27 % shorter and its scratch reloads
+/// half (RGA), and yet it runs slower, 2.37-2.43 ms a frame against 2.05-2.13 (the card's
+/// stamps, parking spot): the whole wave now walks every path its lanes walk alone in the
+/// per-lane form. Every branch on a mask wide (`all`) does not structure (lane conditions too
+/// large); for the other costly programs the wide form is 1.6-2x the code.
+pub fn with_wide_branches<T>(all: bool, f: impl FnOnce() -> T) -> T {
+    WIDE_BRANCHES.set(if all { 2 } else { 1 });
+    let out = f();
+    WIDE_BRANCHES.set(0);
+    out
+}
+
+std::thread_local! {
     /// ([`with_store_floor`]) The byte of its table the view's descriptor is
     /// loaded from, and the floor.
     static STORE_FLOOR: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
@@ -704,6 +734,38 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
+    let wide_mode = WIDE_BRANCHES.get();
+    if wide_mode != 0
+        && native.stage == HwStage::Cs
+        && !native.wave64
+        && let Ok(per_lane) = &st
+    {
+        let wide: std::collections::HashSet<usize> = if wide_mode == 2 {
+            per_lane.wave_any.iter().enumerate().filter_map(|(b, a)| a.map(|_| b)).collect()
+        } else {
+            lower::lane_varying_branches(&p, per_lane)
+        };
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let tried = (|| {
+            if wide.is_empty() {
+                return Err("no branch on a lane mask".to_string());
+            }
+            let st = structure::structure_wide(&p, &wide).map_err(|e| format!("structure: {e}"))?;
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .map_err(|e| format!("resources: {e}"))?;
+            let io = io::raise(&p, &native).map_err(|e| format!("io: {e}"))?;
+            emit(&c, &native, &p, &st, &io, &res).map_err(|e| format!("emit: {e}"))
+        })();
+        if why {
+            match &tried {
+                Ok(_) => eprintln!("WIDE-BRANCHES {} branches taken wave-wide", wide.len()),
+                Err(e) => eprintln!("WIDE-BRANCHES not taken ({} branches): {e}", wide.len()),
+            }
+        }
+        if let Ok(shader) = tried {
+            return Ok(shader);
+        }
+    }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;

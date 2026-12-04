@@ -2179,6 +2179,10 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            // How long it had been unused (the last use before the sweep
+            // let it go; tenths of a second, `crate::host::moment`).
+            let unused = (crate::host::moment() & 0xffff_ffff).saturating_sub(r.host.used.load(Relaxed) & 0xffff_ffff);
+            crate::vram::remade(unused, host.bytes);
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));

@@ -314,8 +314,9 @@ pub(crate) static EVACUATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 ///
 /// Over the line ([`target_percent`] of the budget, `kept` counted as used):
 /// what is over less what is pending goes, of what has been unused for a
-/// second from 95 % of the budget and for 2.5 s below; below 95 % less the
-/// `usable` room too ([`drain_counts_room`]). Under it the rule of
+/// second from 95 % of the budget, for 2.5 s from 90 % and for
+/// [`drain_idle_ms`] below; below 95 % less the `usable` room too
+/// ([`drain_counts_room`]). Under it the rule of
 /// before (`host::vram_keep`) with only the usable room counted free: holes
 /// in sparse blocks are memory the system counts, not room.
 pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64, percent: u64) -> Plan {
@@ -326,13 +327,60 @@ pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64,
     let wanted = used.saturating_add(kept);
     if wanted > line {
         let hard = u128::from(used) * 100 >= u128::from(budget) * 95;
-        let idle_ms = if hard { 1_000 } else { 2_500 };
+        let idle_ms = if hard {
+            1_000
+        } else if u128::from(used) * 100 >= u128::from(budget) * 90 {
+            2_500
+        } else {
+            drain_idle_ms()
+        };
         let room = if hard || !drain_counts_room() { 0 } else { usable };
         let most = (wanted - line).saturating_sub(pending).saturating_sub(room);
         return Plan { idle_ms, most, drain: true, empties_only: false };
     }
     let (idle_ms, most) = crate::host::vram_keep(budget, used.saturating_sub(usable).saturating_add(kept));
     Plan { idle_ms, most, drain: false, empties_only: false }
+}
+
+/// How long a texture must have been unused for a drain under 90 % of the
+/// budget to let it go, in ms (`VICTORY_DRAIN_IDLE_S`, 2.5 as upstream since
+/// 2b910e0, 6 before it; A/B-able).
+///
+/// 20 s was tried (2026-12-04 14:15-14:23, the teleport route, budget ~20.5
+/// GB): use then climbed to 88 % and the 2.5 s of 90 % and over let go more
+/// at once: 95,783 textures (4,882 MB) against 65,722 (3,384 MB), of them
+/// asked for again within 5 s of their last use 1,117 against 355
+/// ([`REMADE`]). The card has too little room for the city's textures
+/// beside the rest at that budget; holding them longer does not make room.
+pub(crate) fn drain_idle_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_DRAIN_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map_or(2_500, |s| (s * 1000.0) as u64)
+    })
+}
+
+/// Textures the sweep let go of and that were asked for again, by how long
+/// they had been unused when the sweep let them go and they were asked for
+/// (under 5 s, 5-15 s, 15-60 s, 1-5 min, longer): count and bytes, since
+/// the last memory line.
+pub(crate) static REMADE: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+/// A texture let go by the sweep is made again: `unused_tenths` since its
+/// last use before that, `bytes` its new copy's.
+pub(crate) fn remade(unused_tenths: u64, bytes: u64) {
+    let at = match unused_tenths {
+        ..50 => 0,
+        50..150 => 1,
+        150..600 => 2,
+        600..3000 => 3,
+        _ => 4,
+    };
+    REMADE[at][0].fetch_add(1, Relaxed);
+    REMADE[at][1].fetch_add(bytes, Relaxed);
 }
 
 /// Whether a drain under 95 % of the budget counts the room of the texture
@@ -871,6 +919,23 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         *s = c.saturating_sub(before.swap(c, Relaxed));
     }
     let mb = |b: u64| b >> 20;
+    let remade = REMADE.each_ref().map(|b| b.each_ref().map(|v| v.swap(0, Relaxed)));
+    if remade.iter().any(|b| b[0] > 0) {
+        tracing::info!(
+            "textures the sweep let go of and asked for again since the last line, by how long they had been unused: under 5 s {} ({} MB), 5-15 s {} ({} MB), 15-60 s {} ({} MB), 1-5 min {} ({} MB), longer {} ({} MB); a drain under 90 % of the budget lets go what is unused for {} ms (VICTORY_DRAIN_IDLE_S)",
+            remade[0][0],
+            mb(remade[0][1]),
+            remade[1][0],
+            mb(remade[1][1]),
+            remade[2][0],
+            mb(remade[2][1]),
+            remade[3][0],
+            mb(remade[3][1]),
+            remade[4][0],
+            mb(remade[4][1]),
+            drain_idle_ms(),
+        );
+    }
     let all_textures = crate::resource::HOST_TEXTURES[1].load(Relaxed);
     let filled = crate::resource::KINDS[1].load(Relaxed);
     let targets = all_textures.saturating_sub(filled);
@@ -1143,7 +1208,7 @@ mod tests {
         let r = plan(budget, 10_500 * MB, 100 * MB, 0, 0, 90);
         assert_eq!(r.most, 10_500 * MB - line - 100 * MB);
         assert_eq!(plan(budget, 10_500 * MB, 2_000 * MB, 0, 0, 90).most, 0);
-        assert_eq!(plan(budget, 9_500 * MB, 0, 500 * MB, 0, 85).idle_ms, 2_500);
+        assert_eq!(plan(budget, 9_500 * MB, 0, 500 * MB, 0, 85).idle_ms, drain_idle_ms());
     }
 
     #[test]

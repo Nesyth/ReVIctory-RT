@@ -1926,7 +1926,7 @@ impl State {
         let masked = crate::pipeline::host_pipeline_masked(self.pipeline as This);
         if masked.is_some() {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::info!("experimental vegetation sample mask active (VICTORY_SAMPLE_MASK=0: baseline)"));
+            SAID.call_once(|| tracing::info!("experimental vegetation sample mask active (VICTORY_SAMPLE_MASK=1; off by default)"));
         }
         // Preserve the guarded compiler workers and their frame budget. Never
         // force the driver's compiler onto the submitting thread.

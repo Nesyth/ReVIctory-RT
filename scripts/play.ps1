@@ -252,9 +252,9 @@ if ($RayTracing) {
 }
 if ($PcQuality) {
     $settings.VICTORY_TITLE_QUALITY = 'directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1'
-    # Not VICTORY_LOD_SCALE=0.85 (2026-12-04): with it the title drops props near the camera for good, the
-    # metal partitions of the hotel lobby among them (lobby turns: gone with it, back without it, every other
-    # switch of the preset kept).
+    # Not VICTORY_LOD_SCALE=0.85 (2026-12-04): at the parking spot 31.5 fps with it, 33.2 without (30 s turns,
+    # 6,197 draws against 4,959). It did not hide the lobby's partitions: that was the console sample mask
+    # (VICTORY_SAMPLE_MASK, now off by default); with the mask off they are there with this scale too.
     $settings.VICTORY_SMALL_CULL = '1.35'
 }
 if ($Fsr3) {

@@ -1951,7 +1951,10 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// first such draw, and the title's pipeline draws every pixel until it is there. Draws without a
 /// pixel shader (depth only) are not masked. The first mask that leaves samples out is logged.
 ///
-/// `VICTORY_SAMPLE_MASK=0`: ignored, as before.
+/// Off unless `VICTORY_SAMPLE_MASK=1` (this fork, 2026-12-04): with it the hotel lobby's
+/// art-deco partitions were gone from most views, the row around the lounge and the one
+/// beside the player while the camera turned; with it off (as before the merge of
+/// upstream v0.2.0) they are there at every angle of the same turns.
 ///
 /// From trustno1-coder/VIctory-NVIDIA 0938dd9 ("Sample mask: masked draws discard the pixels
 /// OMSetSampleMaskX leaves out", GPL-3.0-or-later). Here the masked pixel shader reads the
@@ -1971,13 +1974,13 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
     if victory_shader::emit::quad_pixels(mask).is_some() && !SEEN.swap(true, Ordering::Relaxed) {
         tracing::info!(
             mask = format_args!("{mask:#018x}"),
-            "a sample mask that leaves pixels out: draws under it discard those pixels (VICTORY_SAMPLE_MASK=0: ignored)"
+            "a sample mask that leaves pixels out: draws under it discard those pixels (VICTORY_SAMPLE_MASK=1; off by default)"
         );
     }
 }
 
-/// Whether the title's sample mask is followed ([`sample_mask_x`]); on unless
-/// `VICTORY_SAMPLE_MASK=0`.
+/// Whether the title's sample mask is followed ([`sample_mask_x`]); off unless
+/// `VICTORY_SAMPLE_MASK=1`.
 fn sample_mask_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| sample_mask_switch(std::env::var_os("VICTORY_SAMPLE_MASK").as_deref()))
@@ -1985,7 +1988,7 @@ fn sample_mask_on() -> bool {
 
 /// [`sample_mask_on`]'s value for the switch's value. Pure, for testing.
 fn sample_mask_switch(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| v != "0")
+    value.is_some_and(|v| v == "1")
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
@@ -3097,7 +3100,7 @@ mod tests {
         }
     }
     /// Newer lists' 0x470 is `OMSetSampleMaskX` ([`sample_mask_x`]); older lists have nothing
-    /// there of it. `VICTORY_SAMPLE_MASK=0` alone turns it off.
+    /// there of it. Off unless `VICTORY_SAMPLE_MASK=1`.
     #[test]
     fn the_sample_mask_is_slot_142_of_newer_lists_and_has_a_switch() {
         let ours = sample_mask_x as *const ();
@@ -3111,11 +3114,11 @@ mod tests {
             assert_ne!(NEWER_THIN_FUNCTIONS.0[142], ours);
             assert!(THIN_FUNCTIONS.0.iter().all(|&f| f != ours));
         }
-        assert!(sample_mask_switch(None));
-        for on in ["1", "", "yes"] {
-            assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
+        assert!(!sample_mask_switch(None));
+        assert!(sample_mask_switch(Some(std::ffi::OsStr::new("1"))));
+        for off in ["0", "", "yes"] {
+            assert!(!sample_mask_switch(Some(std::ffi::OsStr::new(off))), "{off:?}");
         }
-        assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
     }
 
 }

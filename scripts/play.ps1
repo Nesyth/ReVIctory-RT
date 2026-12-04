@@ -247,6 +247,8 @@ if ($RayTracing) {
     # two sessions with them ended in a driver reset; at the parking spot (2026-12-04, after the upstream
     # merge) 33.5 fps without them against 34.0-34.7 with them.
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_LATE_WAIT_LISTS = '512'
+    # Not VICTORY_INPLACE=2 / VICTORY_POOL_COMMIT=1 (2026-12-04, merged build): the PC's free memory fell from
+    # ~15 GB to 0.4-1.7 GB within seconds in the world (heaps opened on title memory lock its pages), 19.6 fps.
 }
 if ($PcQuality) {
     $settings.VICTORY_TITLE_QUALITY = 'directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1'

@@ -31,8 +31,6 @@ const RAY_TRACING: Set = &[
     ("VICTORY_RT_MIRROR", "1"),
     ("VICTORY_RT_NATIVE", "1"),
     ("VICTORY_LEGACY_MUL", "data"),
-    ("VICTORY_WC_CARD", "1"),
-    ("VICTORY_CARD_STEPS_IN_PLACE", "1"),
     ("VICTORY_LATE_WAIT_LISTS", "512"),
 ];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];

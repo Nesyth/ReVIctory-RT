@@ -624,6 +624,12 @@ pub(crate) fn drain_order(candidates: &[Candidate], live: &[u64], block: u64, em
 /// over the line, and their bytes.
 static LET_GO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// For `crate::framecheck`, since the start: textures the sweep let go of,
+/// and of them those made again.
+pub(crate) fn frame_check_counts() -> [u64; 2] {
+    [LET_GO[0].load(Relaxed), REMADE.iter().map(|r| r[0].load(Relaxed)).sum()]
+}
+
 /// The sweep of textures let go of `n` textures of `bytes`; `drain`: over
 /// the line.
 pub(crate) fn let_go(n: u64, bytes: u64, drain: bool) {

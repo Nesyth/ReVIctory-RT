@@ -55,6 +55,83 @@ pub const SITES: [Site; 6] = [
     Site { window: 0x4eeca82, store: 11, len: 6, bytes: &[0x41, 0x81, 0xe2, 0xe0, 0x7f, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x00, 0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02, 0x0f, 0xb6, 0x42, 0x0f, 0x41, 0x39, 0xc6] },
 ];
 
+/// The four stores of a table of four records the title copies into the heap
+/// (+0x4d9f200, which copies a ready table of `r14` bytes into a fresh one of
+/// the frame allocator at `rbx`: 128 bytes by four `vmovups`, others by its
+/// `memcpy`, which [`crate`]'s import binding hands to the marking copy).
+/// Neither the six stores above nor the surgical recompilation of the table
+/// fillers covers it: in the vanish runs of 2026-12-04 the fallback found
+/// 160-190 view records a frame no store had told of, most of them 2 to 15
+/// frames after their block was written (a slot showing its old view that
+/// long), the block's first writer +0x4d9f25f among the most named. The
+/// window runs from the `cmp r14, 80h` to the `xor r9d, r9d` after the
+/// stores, which sets the flags the stub clobbers before any use.
+pub const QUAD: Site = Site {
+    window: 0x4d9f237,
+    store: 0x28,
+    len: 19,
+    bytes: &[
+        0x49, 0x81, 0xfe, 0x80, 0x00, 0x00, 0x00, // cmp r14, 80h
+        0x0f, 0x85, 0x39, 0x01, 0x00, 0x00, // jne (the memcpy)
+        0xc4, 0xc1, 0x7c, 0x10, 0x04, 0x24, // vmovups ymm0, [r12]
+        0xc4, 0xc1, 0x7c, 0x10, 0x4c, 0x24, 0x20, // vmovups ymm1, [r12+20h]
+        0xc4, 0xc1, 0x7c, 0x10, 0x54, 0x24, 0x40, // vmovups ymm2, [r12+40h]
+        0xc4, 0xc1, 0x7c, 0x10, 0x5c, 0x24, 0x60, // vmovups ymm3, [r12+60h]
+        0xc5, 0xfc, 0x11, 0x5b, 0x60, // vmovups [rbx+60h], ymm3
+        0xc5, 0xfc, 0x11, 0x53, 0x40, // vmovups [rbx+40h], ymm2
+        0xc5, 0xfc, 0x11, 0x4b, 0x20, // vmovups [rbx+20h], ymm1
+        0xc5, 0xfc, 0x11, 0x03, // vmovups [rbx], ymm0
+        0x4c, 0x89, 0xf9, // mov rcx, r15
+        0x48, 0x89, 0xf2, // mov rdx, rsi
+        0x49, 0x89, 0xd8, // mov r8, rbx
+        0x45, 0x31, 0xc9, // xor r9d, r9d
+    ],
+};
+
+/// The code at `to` for [`QUAD`]'s stores at `at`: the stores, the four
+/// slots of the table at `rbx` and their chunks marked when all of it lies
+/// in the heap, back to `at + store.len()`.
+fn quad_stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
+    if store != &QUAD.bytes[QUAD.store..QUAD.store + QUAD.len] {
+        return None;
+    }
+    let mut out = store.to_vec();
+    out.extend([0x50, 0x52, 0x51]); // push rax ; push rdx ; push rcx
+    out.extend([0x48, 0x89, 0xd8]); // mov rax, rbx
+    out.extend([0x48, 0xba]); // mov rdx, marks
+    out.extend((marks as u64).to_le_bytes());
+    out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
+    out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
+    out.extend([0x73, 0x00]); // jae past the marks
+    let below = out.len() - 1;
+    out.extend([0x48, 0x8d, 0x88, 0x80, 0x00, 0x00, 0x00]); // lea rcx, [rax+80h]
+    out.extend([0x48, 0x3b, 0x4a, 0x08]); // cmp rcx, [rdx+8]
+    out.extend([0x77, 0x00]); // ja past the marks
+    let beyond = out.len() - 1;
+    out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the first slot
+    out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
+    out.extend([0xc7, 0x04, 0x01, 0x01, 0x01, 0x01, 0x01]); // mov dword [rcx+rax], 01010101h
+    out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
+    out.extend([0x48, 0x8d, 0x50, 0x03]); // lea rdx, [rax+3]: the last slot
+    out.extend([0x48, 0xc1, 0xe8, 0x07]); // shr rax, 7: its chunk
+    out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
+    out.extend([0x48, 0xc1, 0xea, 0x07]); // shr rdx, 7
+    out.extend([0xc6, 0x04, 0x11, 0x01]); // mov byte [rcx+rdx], 1
+    let past = out.len();
+    out[below] = (past - below - 1) as u8;
+    out[beyond] = (past - beyond - 1) as u8;
+    out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
+    let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
+    out.extend(back);
+    Some(out)
+}
+
+/// Whether [`QUAD`] is hooked with renderer port 2 (`VICTORY_PORT_QUAD`, on;
+/// `0`: left to the fallback, as before; A/B-able).
+pub fn quad_on() -> bool {
+    std::env::var_os("VICTORY_PORT_QUAD").is_none_or(|v| v != "0")
+}
+
 /// `lea rax, [base+index]` for a `vmovups [base+index], ymm0` (VEX, ModRM
 /// 04h with a SIB byte, no displacement, the stack pointer not its base):
 /// `None` for another form.
@@ -149,7 +226,8 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             };
             let to = *place + *used;
             let store = &site.bytes[site.store..site.store + site.len];
-            let (Some(body), Some(jump)) = (stub(store, at, to, marks), crate::console_insn::jump(at, to)) else {
+            let body = stub(store, at, to, marks).or_else(|| quad_stub(store, at, to, marks));
+            let (Some(body), Some(jump)) = (body, crate::console_insn::jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
             if *used + body.len() > crate::console_insn::STUBS_LEN {
@@ -296,6 +374,64 @@ mod tests {
                 assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
                 drop(marks);
             }
+        }
+    }
+
+    /// [`QUAD`]'s window in code of a test's, plain and hooked: the four
+    /// records stored as before and, in the heap, their four slots and
+    /// chunk marked; a table running past the heap's end marks nothing.
+    #[test]
+    fn the_quad_site_stores_and_marks_four_slots() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        // fn(table: rcx, records: rdx) : rbx = table, r12 = records, r14 = 80h,
+        // r15 = rsi = 0; the window; back, rbx/r12/r14/r15/rsi put back.
+        let mut code: Vec<u8> = vec![0x53, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x56]; // push rbx, r12, r14, r15, rsi
+        code.extend([0x48, 0x89, 0xcb]); // mov rbx, rcx
+        code.extend([0x49, 0x89, 0xd4]); // mov r12, rdx
+        code.extend([0x41, 0xbe, 0x80, 0x00, 0x00, 0x00]); // mov r14d, 80h
+        code.extend([0x4d, 0x31, 0xff, 0x48, 0x31, 0xf6]); // xor r15, r15 ; xor rsi, rsi
+        let at = code.len();
+        code.extend(QUAD.bytes);
+        code.extend([0x5e, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5c, 0x5b]); // pop rsi, r15, r14, r12, rbx
+        code.extend([0xc5, 0xf8, 0x77, 0xc3]); // vzeroupper ; ret
+        // (The jne's target is never taken: r14 is 80h.)
+        type F = unsafe extern "system" fn(*mut u8, *const u8);
+        // SAFETY: fresh memory for code and data, one copy changed before it runs.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            let (plain, hooked) = (place + 0x100, place + 0x1100);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), plain as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), hooked as *mut u8, code.len());
+            let heap = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
+            let marks = Box::new(Marks { start: heap as u64 + 0x2000, len: 0x8000, slots: slots.as_mut_ptr(), chunks: chunks.as_mut_ptr() });
+            let mine = [Site { window: 0x1100 + at, ..QUAD }];
+            assert_eq!(apply(place, 0x10000, &raw const *marks as usize, &mine), [Hooked::Done]);
+            assert_eq!(*((place + 0x1100 + at + QUAD.store) as *const u8), 0xe9);
+            let (plain, hooked): (F, F) = (std::mem::transmute::<usize, F>(plain), std::mem::transmute::<usize, F>(hooked));
+            let records: [u8; 128] = std::array::from_fn(|k| k as u8 ^ 0xa5);
+            // Slots 126..=129 of the heap: across a chunk's end.
+            let table = heap.add(0x2000 + 126 * 32);
+            plain(table.add(0x4000), records.as_ptr());
+            hooked(table, records.as_ptr());
+            assert_eq!(std::slice::from_raw_parts(table, 128), &records);
+            assert_eq!(std::slice::from_raw_parts(table.add(0x4000), 128), &records);
+            assert_eq!(&slots[126..130], &[1, 1, 1, 1]);
+            assert_eq!(slots.iter().filter(|&&b| b != 0).count(), 4);
+            assert_eq!(&chunks[..2], &[1, 1]);
+            // Past the heap's end (its last 64 bytes and beyond): stored, not marked.
+            slots.fill(0);
+            chunks.fill(0);
+            let late = heap.add(0x2000 + 0x8000 - 64);
+            hooked(late, records.as_ptr());
+            assert_eq!(std::slice::from_raw_parts(late, 128), &records);
+            assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+            // Before the heap: not marked.
+            let below = heap.add(0x1000);
+            hooked(below, records.as_ptr());
+            assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
+            drop(marks);
         }
     }
 

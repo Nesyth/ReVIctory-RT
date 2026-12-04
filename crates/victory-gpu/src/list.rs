@@ -2321,7 +2321,17 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    let taken = (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed));
+    COUNTS_TAKEN[0].fetch_add(taken.0, Relaxed);
+    COUNTS_TAKEN[1].fetch_add(taken.1, Relaxed);
+    taken
+}
+static COUNTS_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For `crate::framecheck`, since the start: draws and dispatches recorded.
+pub(crate) fn frame_check_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [COUNTS_TAKEN[0].load(Relaxed) + DRAWS.load(Relaxed), COUNTS_TAKEN[1].load(Relaxed) + DISPATCHES.load(Relaxed)]
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

@@ -705,6 +705,54 @@ fn is_occlusion_image(view: &View, format: u32, dimension: u32) -> bool {
 
 static FAR_OCCLUSION: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
 
+/// Whether every view of the occlusion image shows the far one, not only
+/// one made while its texture waits (`VICTORY_OCCLUSION_OFF`, off; a test:
+/// no CPU occluders at all, so a host copy of the image that lags the
+/// title's camera cannot hide what is in view).
+fn occlusion_off() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OCCLUSION_OFF").is_some_and(|v| v != "0"))
+}
+
+/// Views of the occlusion image given the far one by [`occlusion_off`].
+static OCCLUSION_OFF_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With [`occlusion_off`]: makes the far image's view at `at` (and `twin`)
+/// if `view` is of the occlusion image.
+fn occlusion_off_view(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<ID3D12Resource> {
+    let (format, dimension) = match view {
+        View::Shader(resource, Some(desc)) if *resource != 0 => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => return None,
+    };
+    if !is_occlusion_image(view, crate::resource::pc_format(format), dimension) {
+        return None;
+    }
+    let (texture, host) = far_occlusion().zip(host())?;
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    // SAFETY: slots of our heap, a live texture.
+    unsafe {
+        host.device.CreateShaderResourceView(texture, Some(&desc), at);
+        if let Some(twin) = twin {
+            host.device.CreateShaderResourceView(texture, Some(&desc), twin);
+        }
+    }
+    let n = OCCLUSION_OFF_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, "views of the CPU occlusion image given the far one (VICTORY_OCCLUSION_OFF)");
+    }
+    Some(texture.clone())
+}
+
 /// The R32_FLOAT texture of [`OCCLUSION_FAR_DEPTH`], of [`OCCLUSION_SIZE`];
 /// made at its first use.
 fn far_occlusion() -> Option<&'static ID3D12Resource> {
@@ -4458,6 +4506,7 @@ impl HostHeap {
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.neutral_given(index, kept.is_some(), texture_shown(shown), Gave::Upload);
+                crate::framecheck::standin("upload", kept.is_some(), texture_shown(shown), index, || format!("{view:?}"));
                 #[cfg(feature = "diagnostics")]
                 swapped(index, shown, key, "upload");
                 self.keep(index, kept);
@@ -6589,6 +6638,7 @@ impl HostHeap {
             if !made {
                 if standin {
                     self.neutral_given(index, stand.is_some(), texture_shown(shown), Gave::Written);
+                    crate::framecheck::standin("written", stand.is_some(), texture_shown(shown), index, || format!("{view:?}"));
                     // (A table's slot waits for the draw that reads it.)
                     if !for_draw && !self.tabled_lately(index, crate::frame::current()) {
                         FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8187,6 +8237,11 @@ fn make_twinned(
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
+    if occlusion_off()
+        && let Some(far) = occlusion_off_view(view, at, twin)
+    {
+        return Some(Some(far));
+    }
     match view {
         // (The copy lent where this thread holds it, `crate::shadow::find_with`.)
         &View::Constant(address, size) => crate::shadow::find_with(address, u64::from(size), |shadow| {
@@ -8677,6 +8732,33 @@ fn same_bytes(old: u64, new: u64) {
             seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]
         );
     }
+}
+
+/// For `crate::framecheck`, since the start: slots given the gray stand-in
+/// after having shown a texture, by [`Gave`] (5); all slots given it; slots
+/// shown late; then null stand-ins ([`NEUTRAL`] 2), slots shown late given
+/// the neutral texture meanwhile and those not shown any more ([`LATE`] 3
+/// and 4), slots rewritten with another texture by kin (moved, sized, other,
+/// none) and those that kept what they showed ([`REWRITTEN`]), slots made
+/// stale by a newer view of other memory and made slots found unmapped
+/// (made null; [`STALE`] 0 and 4).
+pub(crate) fn frame_check_counts() -> [u64; 17] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0; 17];
+    for (k, by) in NEUTRAL_BY.iter().enumerate() {
+        out[k] = by[1].load(Relaxed);
+        out[5] += by[0].load(Relaxed);
+    }
+    out[6] = LATE[0].load(Relaxed);
+    out[7] = NEUTRAL[2].load(Relaxed);
+    out[8] = LATE[3].load(Relaxed);
+    out[9] = LATE[4].load(Relaxed);
+    for k in 0..5 {
+        out[10 + k] = REWRITTEN[k].load(Relaxed);
+    }
+    out[15] = STALE[0].load(Relaxed);
+    out[16] = STALE[4].load(Relaxed);
+    out
 }
 
 /// For `crate::popwatch`, since the start: slots made null as they were

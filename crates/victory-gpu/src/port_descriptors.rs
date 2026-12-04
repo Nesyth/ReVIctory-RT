@@ -460,6 +460,13 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         *by.entry(writer.clone()).or_default() += 1;
     }
     if should_warn_missed(n) {
+        // Ours: named (the function that wrote the record without marking it).
+        #[cfg(windows)]
+        let writer = if rip != 0 && !(rip >= base && rip < base + size) {
+            format!("{writer} = {}", crate::bigalloc::sites::name(rip))
+        } else {
+            writer
+        };
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),

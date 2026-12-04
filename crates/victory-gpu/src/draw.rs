@@ -854,8 +854,18 @@ pub(crate) fn dropped_now() -> u64 {
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
 /// (no host pipeline) since the last call.
 pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+    let n = DROPPED.swap(0, Ordering::Relaxed);
+    DROPPED_TAKEN.fetch_add(n, Ordering::Relaxed);
+    n
 }
+static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// For `crate::framecheck`, since the start: draws and dispatches not run
+/// on the host (as [`take_dropped`]), and indirect executions asked for.
+pub(crate) fn frame_check_counts() -> [u64; 2] {
+    [DROPPED_TAKEN.load(Ordering::Relaxed) + DROPPED.load(Ordering::Relaxed), INDIRECT_ASKED.load(Ordering::Relaxed)]
+}
+static INDIRECT_ASKED: AtomicU64 = AtomicU64::new(0);
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -1557,6 +1567,18 @@ fn handed_textures(list: &HostList, heap: &crate::descriptor::Heap, host: &crate
 }
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Of [`DROPPED`], since the last [`take_drop_kinds`]: dispatches without a
+/// host pipeline, dispatches that could not be bound, mesh dispatches,
+/// draws and indexed draws not run with a host pipeline there (their
+/// tables, views or state could not be made), and draws of the three
+/// kinds without one (still being made, or none).
+static DROP_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`DROP_KINDS`] since the last call.
+pub(crate) fn take_drop_kinds() -> [u64; 6] {
+    DROP_KINDS.each_ref().map(|k| k.swap(0, Ordering::Relaxed))
+}
 
 /// The depth pyramid's texture, as the frame recording found it last.
 #[cfg(feature = "diagnostics")]
@@ -4379,6 +4401,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROP_KINDS[0].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4392,6 +4415,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROP_KINDS[1].fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5351,6 +5375,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROP_KINDS[if pipeline.is_none() { 5 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6629,7 +6654,8 @@ impl State {
         let skipped = crate::pipeline::is_skipped(self.pipeline as This);
         #[cfg(not(feature = "diagnostics"))]
         let skipped = false;
-        let ran = match (!skipped).then(|| self.graphics_pipeline()).flatten() {
+        let pipeline = (!skipped).then(|| self.graphics_pipeline()).flatten();
+        let ran = match pipeline {
             Some(p) if self.prepare_with(list, p, false, false) => {
                 // A pipeline with the rectangle geometry stage draws the title's
                 // vertices as they are; any other gets its rectangles expanded.
@@ -6670,6 +6696,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROP_KINDS[if pipeline.is_none() { 5 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6796,6 +6823,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROP_KINDS[if pipeline.is_none() { 5 } else { 4 }].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6906,6 +6934,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        INDIRECT_ASKED.fetch_add(1, Ordering::Relaxed);
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {

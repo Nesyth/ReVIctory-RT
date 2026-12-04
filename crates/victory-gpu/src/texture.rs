@@ -241,8 +241,11 @@ struct Last {
     partial: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
-    /// seen ([`hot_textures`]). 0: not checked under the guard yet.
+    /// seen ([`hot_textures`]). 0: not checked under the guard yet;
+    /// `u64::MAX`: for good ([`sticky_hot_bytes`]).
     hot_until: u64,
+    /// Changes the hash found that the guard had not seen.
+    blind_finds: u32,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -264,6 +267,42 @@ const HOT_FRAMES: u64 = 64;
 /// The overlay's menu turns it on and off while playing.
 fn hot_textures() -> bool {
     crate::live::TEXTURE_HOT.get()
+}
+
+/// Up to how many bytes a guarded texture that the hash found changed
+/// twice although the guard saw no write stays hot for good: hashed at
+/// every check, not every eighth frame once [`HOT_FRAMES`] pass without a
+/// change (`VICTORY_STICKY_HOT_KB`, 1024; 0: as before).
+///
+/// The title's CPU occlusion image (128x72 floats, 36 KB; its GPU culling
+/// starts its depth pyramid from it, `CS_InitDepthPyramidWithCpuOcclusion3x3`)
+/// is written that way every frame the camera moves. Still for 64 frames it
+/// went cold, and when the camera moved again the card culled with the
+/// still camera's occluders for up to seven frames: whole objects (trees,
+/// buildings, cars) gone for a fraction of a second while their shadows
+/// stayed, at the start of every turn or drive.
+fn sticky_hot_bytes() -> usize {
+    static KB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| std::env::var("VICTORY_STICKY_HOT_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)) << 10
+}
+
+/// Textures made hot for good ([`sticky_hot_bytes`]) since the start, and
+/// their bytes; and changes found when a cold texture took its turn,
+/// after up to seven frames of the old picture.
+static STICKY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn note_sticky(size: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = STICKY[0].fetch_add(1, Relaxed) + 1;
+    let bytes = STICKY[1].fetch_add(size as u64, Relaxed) + size as u64;
+    if n.is_power_of_two() {
+        tracing::info!(
+            textures = n,
+            kb = bytes >> 10,
+            cold_finds = STICKY[2].load(Relaxed),
+            "textures the guard does not see written, hashed at every check for good (VICTORY_STICKY_HOT_KB); changes found late on a cold turn"
+        );
+    }
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -2076,7 +2115,26 @@ impl Staging {
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
-                last.hot_until = crate::frame::current() + HOT_FRAMES;
+                let frame = crate::frame::current();
+                if last.hot_until != 0 && frame >= last.hot_until {
+                    let n = STICKY[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            n,
+                            kb = size >> 10,
+                            "a cold texture the guard does not see written was found changed on its turn (up to seven frames late; VICTORY_STICKY_HOT_KB)"
+                        );
+                    }
+                }
+                last.blind_finds = last.blind_finds.saturating_add(1);
+                if last.blind_finds >= 2 && size <= sticky_hot_bytes() {
+                    if last.hot_until != u64::MAX {
+                        note_sticky(size);
+                    }
+                    last.hot_until = u64::MAX;
+                } else {
+                    last.hot_until = frame + HOT_FRAMES;
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHot, 1);
             }

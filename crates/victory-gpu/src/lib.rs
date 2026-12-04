@@ -42,6 +42,8 @@ mod flash;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod flashrec;
 #[cfg(windows)]
+mod framecheck;
+#[cfg(windows)]
 mod bake;
 #[cfg(windows)]
 mod cores;

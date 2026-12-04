@@ -214,6 +214,13 @@ impl Meter {
             let dropped = crate::draw::take_dropped() as f64 / frames;
             let indirect = crate::list::take_indirect() as f64 / frames;
             if five {
+                let kinds = crate::draw::take_drop_kinds();
+                if kinds.iter().any(|&k| k > 0) {
+                    tracing::info!(
+                        "not run on the host since the last line: dispatches without a pipeline {}, dispatches not bound {}; mesh dispatches {}, draws {}, indexed draws {} whose pipeline was there; draws of the three without one {}",
+                        kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5]
+                    );
+                }
                 let making = crate::pipeline::making();
                 let mut pipe_note = String::new();
                 if making > 0 || dropped >= 0.5 || indirect >= 0.5 {
@@ -879,6 +886,8 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            // The frame check (`VICTORY_FRAME_CHECK`, release builds too).
+            let checked = if composed { None } else { crate::framecheck::take(&self.device, list, texture) };
             // The frame recording (F11): what is presented, without the overlay.
             #[cfg(feature = "diagnostics")]
             let recorded = {
@@ -993,6 +1002,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(taken) = checked {
+                crate::framecheck::sent(taken, flown, frame);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);

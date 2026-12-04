@@ -460,7 +460,9 @@ pub(crate) mod sites {
         Some((unsafe { std::mem::transmute::<usize, FromAddress>(f) }, process))
     }
 
-    fn name(address: usize) -> String {
+    /// The function of ours at `address` (the system's symbol library), else
+    /// its module and offset.
+    pub(crate) fn name(address: usize) -> String {
         let (file, at, ours) = module(address);
         if ours && let Some((from, process)) = symbols() {
             const NAME: usize = 84;

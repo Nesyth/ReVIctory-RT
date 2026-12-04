@@ -430,6 +430,13 @@ pub fn run(
             };
             victory_hle::port_descriptors::hooked(image.base(), size, patched);
         }
+        // The title's copy of a four-record table, which neither the stores
+        // above nor the recompiled fillers cover (`descriptor_sites::QUAD`).
+        if victory_loader::descriptor_sites::quad_on() {
+            use victory_loader::descriptor_sites::{QUAD, apply};
+            // SAFETY: as above.
+            unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &[QUAD]) };
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

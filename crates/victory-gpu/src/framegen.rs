@@ -383,6 +383,15 @@ pub fn no_upscaler() {
     }
 }
 
+/// Whether a run that does not ask for frame generation still presents
+/// through FidelityFX's swap chain, so that the menu can turn generation on
+/// while playing (`VICTORY_FG_SWAPCHAIN`, on; `0`: a plain DXGI swap chain,
+/// generation then stays off for the run; A/B-able).
+fn swap_without_generation() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_SWAPCHAIN").is_none_or(|v| v != "0"))
+}
+
 /// Loads the frame generation DLL from `dir` (the upscaler's folder) if
 /// frame generation is asked for. Without it, says what to copy there.
 pub fn use_dir(dir: &Path) {
@@ -1057,6 +1066,10 @@ impl Swap {
         queue: &ID3D12CommandQueue,
     ) -> Option<(Swap, IDXGISwapChain3)> {
         let api = API.get()?;
+        if !asked() && !swap_without_generation() {
+            tracing::info!("FidelityFX: frame generation not asked for: a plain swap chain (VICTORY_FG_SWAPCHAIN=0; the menu cannot turn generation on in this run)");
+            return None;
+        }
         let mut desc = *desc;
         let attempt = |desc: &mut DXGI_SWAP_CHAIN_DESC1,
                        with_version: bool|

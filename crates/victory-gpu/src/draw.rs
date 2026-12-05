@@ -2758,12 +2758,14 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // The mirrored top level it may trace, once for the dispatch.
-            self.rt_scene = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_SCENE) {
+            // (Diagnostics: a program told no mirror in an A/B phase walks the console's way.)
+            let skip = crate::rtmirror::native_skip(&stage.shader.hash);
+            self.rt_scene = if !skip && t.host.root_srvs.contains(&victory_shader::emit::SLOT_RT_SCENE) {
                 crate::rtmirror::scenes()[0]
             } else {
                 None
             };
-            self.rt_scenes = if t.host.root_srvs.iter().any(|s| victory_shader::emit::SLOT_RT_SCENES[1..].contains(s)) {
+            self.rt_scenes = if !skip && t.host.root_srvs.iter().any(|s| victory_shader::emit::SLOT_RT_SCENES[1..].contains(s)) {
                 crate::rtmirror::scenes()
             } else {
                 [None; 4]

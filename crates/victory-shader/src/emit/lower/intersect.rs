@@ -437,7 +437,7 @@ impl<'a> Lower<'a> {
             5 => self.bvh_committed_hit(),
             6 => self.bvh_committed(),
             _ if dst == crate::rtpatch::FIRST_CHECKED => self.bvh_verify_first(&x),
-            _ => self.bvh_verify(&x),
+            _ => self.bvh_verify(&x, &w),
         };
         let zero = self.s.m.i32(0);
         let pairs: Vec<(V, V)> = results.iter().map(|&r| (r, zero)).collect();
@@ -688,7 +688,7 @@ impl<'a> Lower<'a> {
     /// barycentrics swapped (12), only the triangle bit other (13); 14
     /// aborted walks; 15 both a hit on a non-opaque triangle and the leaves
     /// other; 20 mismatches, 21-33 the first one.
-    fn bvh_verify(&mut self, x: &[V]) -> [V; 4] {
+    fn bvh_verify(&mut self, x: &[V], w: &[V]) -> [V; 4] {
         let i32t = self.s.t.i32;
         let zero = self.s.m.i32(0);
         let minus = self.s.m.i32(0xffff_ffff);
@@ -855,6 +855,27 @@ impl<'a> Lower<'a> {
             let real = self.s.m.bin(c, Bin::Add, base, offset);
             let junk = self.s.m.i32(8448 + 64 + 4 * k as u32);
             let at = self.s.m.select(c, b_first, real, junk);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
+        }
+        // Another instance alone (the same leaf, the same distance): one a
+        // frame for the twin instances' dump (`victory-gpu` `rtmirror.rs`
+        // `twins_prune` clears the count at byte 24512 after it reads): the
+        // walk's instance, the host's, the leaf, the distance, the top
+        // level's title address (low, high) from 24516.
+        let not_leaf = self.s.m.bin(c, Bin::Xor, b_leaf, yes_b);
+        let not_t = self.s.m.bin(c, Bin::Xor, b_t, yes_b);
+        let inst_only = and(b_inst, not_leaf, self);
+        let inst_only = and(inst_only, not_t, self);
+        let inst_add = self.s.m.select(c, inst_only, one, zero);
+        let inst_at = self.s.m.i32(24512);
+        let inst_seen = self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, inst_at, iu, iu, inst_add]);
+        let inst_first = self.s.m.cmp(c, pred::EQ, inst_seen, zero);
+        let inst_first = self.s.m.bin(c, Bin::And, inst_first, inst_only);
+        for (k, &value) in [x[5], instance, leaf, t_bits, w[0], w[1]].iter().enumerate() {
+            let real = self.s.m.i32(24516 + 4 * k as u32);
+            let junk = self.s.m.i32(8448 + 96 + 4 * k as u32);
+            let at = self.s.m.select(c, inst_first, real, junk);
+            let eight = self.s.m.i32(8);
             self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, eight, at, iu, iu, value]);
         }
         let at = self.s.m.i32(4 * 20);

@@ -89,7 +89,7 @@ pub fn on() -> bool {
 static OFF: AtomicBool = AtomicBool::new(false);
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), UAV(u0), UAV(u1), DescriptorTable(UAV(u0, space=1, numDescriptors=4096))"
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), UAV(u0), UAV(u1), DescriptorTable(UAV(u0, space=1, numDescriptors=4096)), UAV(u2)"
 cbuffer C : register(b0) { uint4 c0; uint4 c1; uint4 c2; uint4 c3; };
 // The title-memory directory: per 64 KiB page, the copy holding it and the
 // page's byte in that copy.
@@ -380,7 +380,8 @@ void top_live(uint j : SV_DispatchThreadID) {
         r0 = 0; r1 = 0; r2 = 0;
         if ((d[14] | d[15]) != 0) out1.InterlockedAdd(c1.x + 4, 1);
     }
-    uint o = j * 64;
+    // c1.w bit 2 (`VICTORY_RT_TWINS_LATE`): the descriptions in reverse order.
+    uint o = ((c1.w & 4u) != 0 ? c0.z - 1 - j : j) * 64;
     out0.Store4(o, asuint(r0));
     out0.Store4(o + 16, asuint(r1));
     out0.Store4(o + 32, asuint(r2));
@@ -515,7 +516,13 @@ void instances(uint j : SV_DispatchThreadID) {
             }
         }
     }
-    uint at = j * 64;
+    // c1.w bit 2 (`VICTORY_RT_TWINS_LATE`): the descriptions in reverse
+    // order. Of two instances at one place with one geometry (twins: the
+    // same leaf at the same distance, often two copies of one bottom level)
+    // the console's walk keeps the later node (12-05 verify, 6 of 6), DXR on
+    // this card the earlier description; reversed, DXR keeps the later too.
+    // Hits name the console's node by the contribution, not by the index.
+    uint at = ((c1.w & 4u) != 0 ? c0.z - 1 - j : j) * 64;
     out0.Store4(at, asuint(r0));
     out0.Store4(at + 16, asuint(r1));
     out0.Store4(at + 32, asuint(r2));
@@ -663,6 +670,248 @@ void leaf_check(uint i : SV_DispatchThreadID) {
         }
     }
 }
+
+// Twin instances (`VICTORY_RT_DEDUPE`): two instances of one bottom level
+// with one transform. At an equal distance the console's walk keeps the
+// first instance it meets, which for twins is the later node (12-05 verify
+// in the lobby: 6 of 6 samples, 20-42 % of the hits of the main walks
+// indoors); DXR keeps either. So the earlier twin loses the mask bits the
+// latest has. out0: the host descriptions (64 bytes each: three rows, then
+// InstanceID | mask << 24, contribution | flags << 24, bottom level);
+// out1: c0.w slots, the latest instance + 1 by key; out2 at c1.x: counts
+// (twins masked, slot collisions). c0.z: instances.
+RWByteAddressBuffer out2 : register(u2);
+
+// The key: where the bottom level's leaves start (InstanceID: one for two
+// copies of one model, whose leaf pointers, relative to their bottom level,
+// are the same) and the translation in 1/16 units; the rows are compared
+// within rounding, the two bottom levels' headers in title memory (03:51:
+// twins of one host bottom level are rare; the twins are copies).
+// (04:11: no copies found that way. 04:20: with the translation alone the
+// slots fill with other models of one building placed at its origin; the
+// InstanceID is back in the key, and the first pair of one InstanceID placed
+// alike but not taken, and the first of one InstanceID placed otherwise, are
+// kept for the log.)
+uint twin_slot(uint4 a, uint4 b, uint4 c, uint4 e) {
+    uint h = 2166136261u;
+    h = (h ^ (e.x & 0xffffffu)) * 16777619u;
+    h = (h ^ (uint)(int)round(asfloat(a.w) * 16.0)) * 16777619u;
+    h = (h ^ (uint)(int)round(asfloat(b.w) * 16.0)) * 16777619u;
+    h = (h ^ (uint)(int)round(asfloat(c.w) * 16.0)) * 16777619u;
+    h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12;
+    return h & (c0.w - 1u);
+}
+
+// Relative only: the rows' scale can be ~5e-6 (packed positions; 04:16 an
+// absolute 1e-5 took a row twice another for near).
+bool near4(uint4 x, uint4 y) {
+    float4 a = asfloat(x), b = asfloat(y);
+    return all(abs(a - b) <= 1e-4 * max(abs(a), abs(b)) + 1e-30);
+}
+
+// The console bottom level of instance node `j` (c0.xy the top level; c1.y
+// 1: a live top level, nodes from byte 256, else from its offsetToElements).
+uint2 twin_blas(uint j) {
+    uint base = c1.y != 0 ? 256u : ld(add(c0.xy, 52));
+    uint w15 = ld(add(c0.xy, base + j * 128 + 60));
+    return uint2(w15 << 8, w15 >> 24);
+}
+
+// Two console bottom levels alike: their headers' leaves (dword 3), bounds
+// (4-9) and leaves' offset (13).
+bool twin_headers(uint2 x, uint2 y) {
+    if ((x.x | x.y) == 0 || (y.x | y.y) == 0) return false;
+    bool same = ld(add(x, 12)) == ld(add(y, 12)) && ld(add(x, 52)) == ld(add(y, 52));
+    [unroll] for (uint q = 4; q < 10; q++) same = same && ld(add(x, q * 4)) == ld(add(y, q * 4));
+    return same;
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void twins_clear(uint i : SV_DispatchThreadID) {
+    if (i < c0.w) out1.Store(i * 4, 0);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void twins_mark(uint j : SV_DispatchThreadID) {
+    if (j >= c0.z) return;
+    uint4 a = out0.Load4(j * 64), b = out0.Load4(j * 64 + 16), c = out0.Load4(j * 64 + 32), e = out0.Load4(j * 64 + 48);
+    if ((e.x >> 24) == 0 || (e.z | e.w) == 0) return;
+    out1.InterlockedMax(twin_slot(a, b, c, e) * 4, j + 1);
+}
+
+groupshared uint twins_masked;
+groupshared uint twins_collided;
+groupshared uint twins_exact;
+groupshared uint twins_sample;
+groupshared uint twins_other_id;
+groupshared uint twins_elsewhere;
+groupshared uint twins_sample2;
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void twins_prune(uint j : SV_DispatchThreadID, uint g : SV_GroupIndex) {
+    if (g == 0) {
+        twins_masked = 0; twins_collided = 0; twins_exact = 0; twins_sample = 0xffffffffu;
+        twins_other_id = 0; twins_elsewhere = 0; twins_sample2 = 0xffffffffu;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (j < c0.z) {
+        uint4 a = out0.Load4(j * 64), b = out0.Load4(j * 64 + 16), c = out0.Load4(j * 64 + 32), e = out0.Load4(j * 64 + 48);
+        uint m = e.x >> 24;
+        uint top = (m != 0 && (e.z | e.w) != 0) ? out1.Load(twin_slot(a, b, c, e) * 4) : 0u;
+        if (top > j + 1) {
+            uint k = top - 1;
+            uint4 ka = out0.Load4(k * 64), kb = out0.Load4(k * 64 + 16), kc = out0.Load4(k * 64 + 32), ke = out0.Load4(k * 64 + 48);
+            bool placed = near4(ka, a) && near4(kb, b) && near4(kc, c);
+            bool one_id = ((ke.x ^ e.x) & 0xffffffu) == 0;
+            bool same = placed && one_id
+                && ((ke.z == e.z && ke.w == e.w) || twin_headers(twin_blas(j), twin_blas(k)));
+            if (same) {
+                out0.Store(j * 64 + 48, (e.x & 0xffffffu) | ((m & ~(ke.x >> 24)) << 24));
+                InterlockedAdd(twins_masked, 1);
+                if (ke.z == e.z && ke.w == e.w) InterlockedAdd(twins_exact, 1);
+            } else if (placed && one_id) {
+                InterlockedAdd(twins_collided, 1);
+                InterlockedMin(twins_sample, j);
+            } else if (placed) {
+                InterlockedAdd(twins_other_id, 1);
+            } else if (one_id) {
+                InterlockedAdd(twins_elsewhere, 1);
+                InterlockedMin(twins_sample2, j);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (g == 0 && twins_masked != 0) out2.InterlockedAdd(c1.x, twins_masked);
+    if (g == 0 && twins_collided != 0) out2.InterlockedAdd(c1.x + 4, twins_collided);
+    if (g == 0 && twins_exact != 0) out2.InterlockedAdd(c1.x + 8, twins_exact);
+    if (g == 0 && twins_other_id != 0) out2.InterlockedAdd(c1.x + 296, twins_other_id);
+    if (g == 0 && twins_elsewhere != 0) out2.InterlockedAdd(c1.x + 300, twins_elsewhere);
+    // The first pair placed alike but not taken for twins, once: both
+    // descriptions (the earlier, the latest) from c1.x + 16, 64 bytes each,
+    // then both console bottom levels' headers (64 bytes each).
+    if (j == twins_sample) {
+        uint seen;
+        out2.InterlockedAdd(c1.x + 12, 1, seen);
+        if (seen == 0) {
+            uint4 a = out0.Load4(j * 64), b = out0.Load4(j * 64 + 16), c = out0.Load4(j * 64 + 32), e = out0.Load4(j * 64 + 48);
+            uint k = out1.Load(twin_slot(a, b, c, e) * 4) - 1;
+            out2.Store4(c1.x + 16, a); out2.Store4(c1.x + 32, b); out2.Store4(c1.x + 48, c); out2.Store4(c1.x + 64, e);
+            [unroll] for (uint q = 0; q < 4; q++) out2.Store4(c1.x + 80 + q * 16, out0.Load4(k * 64 + q * 16));
+            uint2 hj = twin_blas(j), hk = twin_blas(k);
+            [unroll] for (uint q = 0; q < 16; q++) {
+                out2.Store(c1.x + 144 + q * 4, ld(add(hj, q * 4)));
+                out2.Store(c1.x + 208 + q * 4, ld(add(hk, q * 4)));
+            }
+            out2.Store4(c1.x + 272, uint4(j, k, hj.x, hj.y));
+            out2.Store2(c1.x + 288, hk);
+        }
+    }
+    // The first pair of one InstanceID placed otherwise, once: from c1.x + 304
+    // the same layout as above (descriptions, headers, nodes, bottom levels).
+    if (j == twins_sample2) {
+        uint seen;
+        out2.InterlockedAdd(c1.x + 592, 1, seen);
+        if (seen == 0) {
+            uint4 a = out0.Load4(j * 64), b = out0.Load4(j * 64 + 16), c = out0.Load4(j * 64 + 32), e = out0.Load4(j * 64 + 48);
+            uint k = out1.Load(twin_slot(a, b, c, e) * 4) - 1;
+            uint s = c1.x + 304;
+            out2.Store4(s, a); out2.Store4(s + 16, b); out2.Store4(s + 32, c); out2.Store4(s + 48, e);
+            [unroll] for (uint q = 0; q < 4; q++) out2.Store4(s + 64 + q * 16, out0.Load4(k * 64 + q * 16));
+            uint2 hj = twin_blas(j), hk = twin_blas(k);
+            [unroll] for (uint q = 0; q < 16; q++) {
+                out2.Store(s + 128 + q * 4, ld(add(hj, q * 4)));
+                out2.Store(s + 192 + q * 4, ld(add(hk, q * 4)));
+            }
+            out2.Store4(s + 256, uint4(j, k, hj.x, hj.y));
+            out2.Store2(s + 272, hk);
+        }
+    }
+    // (twins_split_mark/twins_split_check below: the nodes past the instance
+    // count.)
+    // The native walks' check (`VICTORY_RT_NATIVE_VERIFY`) keeps one hit a
+    // frame where only the instance differs (counts byte 24576: out2 4096 a
+    // count, 4100 the walk's instance pointer, the host's, the leaf, the
+    // distance, the top level's title address). Up to four of them, each
+    // with both nodes as the title's top level holds them now (raw, 128
+    // bytes each) and their bottom levels' headers, from out2 4128, 512
+    // bytes apiece; the count of them at 4124. Then a new one is taken.
+    if (j == 0 && out2.Load(4096) != 0) {
+        uint4 hit = out2.Load4(4100);
+        uint2 top = out2.Load2(4116);
+        uint taken;
+        out2.InterlockedAdd(4124, 1, taken);
+        if (taken < 4 && (top.x | top.y) != 0) {
+            uint s = 4128 + taken * 512;
+            uint ca = (hit.x & ~7u) << 3, ha = (hit.y & ~7u) << 3;
+            [unroll] for (uint q = 0; q < 32; q++) {
+                out2.Store(s + q * 4, ld(add(top, ca + q * 4)));
+                out2.Store(s + 128 + q * 4, ld(add(top, ha + q * 4)));
+            }
+            out2.Store4(s + 256, hit);
+            out2.Store2(s + 272, top);
+            out2.Store2(s + 280, c0.xy);
+            uint wc = ld(add(top, ca + 60)), wh = ld(add(top, ha + 60));
+            uint2 bc = uint2(wc << 8, wc >> 24), bh = uint2(wh << 8, wh >> 24);
+            [unroll] for (uint q = 0; q < 16; q++) {
+                out2.Store(s + 288 + q * 4, (bc.x | bc.y) != 0 ? ld(add(bc, q * 4)) : 0u);
+                out2.Store(s + 352 + q * 4, (bh.x | bh.y) != 0 ? ld(add(bh, q * 4)) : 0u);
+            }
+            out2.Store4(s + 416, uint4(ld(add(top, 12)), ld(add(top, 52)), c0.z, 0));
+        }
+        out2.Store(4096, 0);
+    }
+}
+
+// The console's top level holds more instance nodes than the title gave
+// instances (12-05: 3146 for 2378); the nodes past the count name
+// descriptions that a node before it names too (dword 28). These two passes
+// (after a clear of the slots) put each description's last node before the count in its
+// slot, then compare every node past the count with that one, dword by
+// dword: counts from out2 6400 (pairs, nodes with no first node, then 32
+// counts of a dword other at 6416) and the first two pairs raw from 6560
+// (272 bytes each: the later node, the first, then its number, the first's,
+// the description). Top levels the console's builder built only (c1.y 0).
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void twins_split_mark(uint j : SV_DispatchThreadID) {
+    if (c1.y != 0 || j >= c0.z) return;
+    uint elements = ld(add(c0.xy, 12));
+    if (j >= elements) return;
+    uint base = ld(add(c0.xy, 52));
+    uint di = ld(add(c0.xy, base + j * 128 + 112));
+    if (di < c0.w) out1.InterlockedMax(di * 4, j + 1);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void twins_split_check(uint k : SV_DispatchThreadID, uint g : SV_GroupIndex) {
+    if (c1.y != 0 || k < c0.z) return;
+    uint elements = ld(add(c0.xy, 12));
+    if (k >= elements) return;
+    uint base = ld(add(c0.xy, 52));
+    uint2 nk = add(c0.xy, base + k * 128);
+    uint di = ld(add(nk, 112));
+    uint p1 = di < c0.w ? out1.Load(di * 4) : 0u;
+    if (p1 == 0) { out2.InterlockedAdd(6404, 1); return; }
+    uint2 np = add(c0.xy, base + (p1 - 1) * 128);
+    out2.InterlockedAdd(6400, 1);
+    uint a[32], b[32];
+    [unroll] for (uint q = 0; q < 32; q++) {
+        a[q] = ld(add(nk, q * 4));
+        b[q] = ld(add(np, q * 4));
+        if (a[q] != b[q]) out2.InterlockedAdd(6416 + q * 4, 1);
+    }
+    uint seen;
+    out2.InterlockedAdd(6544, 1, seen);
+    if (seen < 2) {
+        uint s = 6560 + seen * 272;
+        [unroll] for (uint q = 0; q < 32; q++) { out2.Store(s + q * 4, a[q]); out2.Store(s + 128 + q * 4, b[q]); }
+        out2.Store4(s + 256, uint4(k, p1 - 1, di, elements));
+    }
+}
 "#;
 
 struct Pass {
@@ -672,6 +921,7 @@ struct Pass {
     instances: ID3D12PipelineState,
     top_live: ID3D12PipelineState,
     leaf_check: ID3D12PipelineState,
+    twins: [ID3D12PipelineState; 5],
 }
 
 fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
@@ -694,7 +944,14 @@ fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let (header, leaves, instances) = (pipeline(s!("header"))?, pipeline(s!("leaves"))?, pipeline(s!("instances"))?);
     let top_live = pipeline(s!("top_live"))?;
     let leaf_check = pipeline(s!("leaf_check"))?;
-    Ok(Pass { header, leaves, instances, top_live, leaf_check, root: root.ok_or_else(windows::core::Error::empty)? })
+    let twins = [
+        pipeline(s!("twins_clear"))?,
+        pipeline(s!("twins_mark"))?,
+        pipeline(s!("twins_prune"))?,
+        pipeline(s!("twins_split_mark"))?,
+        pipeline(s!("twins_split_check"))?,
+    ];
+    Ok(Pass { header, leaves, instances, top_live, leaf_check, twins, root: root.ok_or_else(windows::core::Error::empty)? })
 }
 
 /// Header slots in the ring the processor reads (80 bytes each: 64 of
@@ -733,6 +990,11 @@ const COUNTS_BYTES: u64 = 32768;
 /// The leaf check's counts: four classes of 512 bytes (see
 /// [`leaf_check_said`]).
 const CHECK_AT: u32 = 16384;
+/// The twin instances' counts in the counts buffer (masked, slot collisions).
+const TWINS_AT: u64 = 20480;
+/// Slots of the twin instances' table (4 bytes each); top levels of more
+/// than half as many instances are left as they are.
+const TWIN_SLOTS: u32 = 1 << 18;
 
 struct Blas {
     buffer: ID3D12Resource,
@@ -813,6 +1075,8 @@ struct State {
     /// Builds whose compacted size is on its way: slot, structure, the
     /// built copy, frame.
     compacting: Vec<(u32, u64, Arc<Blas>, u64)>,
+    /// The twin instances' slots ([`twins`]): buffer, GPU address.
+    twin_slots: (ID3D12Resource, u64),
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mapped pointers are of
@@ -864,6 +1128,10 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
     let input = ring(INPUT, "leaf triangles")?;
     let scratch = ring(SCRATCH, "build scratch")?;
     let sizes = readable(device, u64::from(SIZE_SLOTS) * 8)?;
+    let twin_slots = committed(device, u64::from(TWIN_SLOTS) * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    crate::host::name(&twin_slots, || "host ray-tracing copies: twin instances' slots".to_string());
+    // SAFETY: a live buffer.
+    let twin_slots_gpu = unsafe { twin_slots.GetGPUVirtualAddress() };
     tracing::info!("host ray-tracing copies (VICTORY_RT_MIRROR): made from the console's structures, at most {} MB", BUDGET >> 20);
     Some(State {
         pass,
@@ -889,6 +1157,7 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
         sizes,
         next_size: 0,
         compacting: Vec::new(),
+        twin_slots: (twin_slots, twin_slots_gpu),
     })
 }
 
@@ -1880,7 +2149,8 @@ fn build_top(
         title_descs as u32,
         (title_descs >> 32) as u32,
         u32::from(top_compare() && title_descs != 0 && !live)
-            | (if !live && title_descs != 0 && split("VICTORY_RT_TOP_DESCS") { 2 } else { 0 }),
+            | (if !live && title_descs != 0 && split("VICTORY_RT_TOP_DESCS") { 2 } else { 0 })
+            | (if twins_late() { 4 } else { 0 }),
     ];
     if live {
         COUNTS[LIVE_TOPS].fetch_add(1, Relaxed);
@@ -1910,6 +2180,26 @@ fn build_top(
         rec.Dispatch(n.div_ceil(64), 1, 1);
     }
     uav_barrier(rec);
+    if twins() && n <= TWIN_SLOTS / 2 {
+        // SAFETY: live buffers.
+        let counts_gpu = unsafe { state.counts.0.GetGPUVirtualAddress() } + TWINS_AT;
+        let words = [dest as u32, (dest >> 32) as u32, n, TWIN_SLOTS, 0, u32::from(live), 0, 0];
+        // SAFETY: an open list; the passes and buffers outlive it.
+        unsafe {
+            rec.SetComputeRootUnorderedAccessView(2, t.descs_gpu);
+            rec.SetComputeRootUnorderedAccessView(3, state.twin_slots.1);
+            rec.SetComputeRootUnorderedAccessView(5, counts_gpu);
+            rec.SetComputeRoot32BitConstants(0, 8, words.as_ptr().cast(), 0);
+            // Clear, mark, prune; clear again, the split nodes' two passes
+            // (over every node a top level may hold, past the count too).
+            for (k, groups) in [(0, TWIN_SLOTS / 64), (1, n.div_ceil(64)), (2, n.div_ceil(64)), (0, TWIN_SLOTS / 64), (3, n.div_ceil(64)), (4, TWIN_SLOTS / 64)] {
+                rec.SetPipelineState(&state.pass.twins[k]);
+                rec.Dispatch(groups, 1, 1);
+                uav_barrier(rec);
+            }
+        }
+        hl.keep(&state.twin_slots.0);
+    }
     transition(rec, &t.descs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
         DestAccelerationStructureData: t.gpu,
@@ -1927,6 +2217,32 @@ fn build_top(
     COUNTS[INSTANCES].fetch_add(u64::from(n), Relaxed);
 }
 
+/// Whether twin instances (one bottom level, one transform) are told apart
+/// as the console's walk does (`VICTORY_RT_DEDUPE=1`; the earlier loses the
+/// mask bits of the latest: the twins passes after the instances). With the
+/// diagnostics build, `VICTORY_AB=<s>,VICTORY_RT_DEDUPE` in phases.
+pub fn twins() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RT_DEDUPE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_DEDUPE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the host's instance descriptions go in reverse order
+/// (`VICTORY_RT_TWINS_LATE=1`), so that of twin instances DXR keeps the later
+/// node as the console's walk does (see the instances pass). With the
+/// diagnostics build, `VICTORY_AB=<s>,VICTORY_RT_TWINS_LATE` in phases.
+pub fn twins_late() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RT_TWINS_LATE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TWINS_LATE").is_some_and(|v| v == "1"))
+}
+
 /// Whether the host alone builds top levels (A3.1; on with the native walks,
 /// `VICTORY_RT_TOP_LIVE=0` off):
 /// the title's builder is not given those of at least [`LIVE_LEAST`]
@@ -1938,7 +2254,7 @@ fn build_top(
 /// in phases (the title refits no top levels: each build stands alone).
 pub fn top_live() -> bool {
     #[cfg(feature = "diagnostics")]
-    if crate::ab::pick("VICTORY_RT_TOP_LIVE") == Some(false) {
+    if crate::ab::pick("VICTORY_RT_TOP_LIVE") == Some(false) || crate::ab::pick("VICTORY_RT_NATIVE_SKIP") == Some(true) {
         return false;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1947,6 +2263,27 @@ pub fn top_live() -> bool {
             && victory_shader::emit::rt_native()
             && !victory_shader::emit::rt_native_verify()
     }) && on()
+}
+
+/// Diagnostics: whether program `hash` (16 hex digits) is told no mirror now, so its walks are the console's
+/// (`VICTORY_AB=<s>,VICTORY_RT_NATIVE_SKIP` with `VICTORY_RT_NATIVE_SKIP_LIST=<hash prefix>,...`; in those phases the
+/// top levels are the title's builder's too, [`top_live`]): which program's native walks change the picture.
+pub(crate) fn native_skip(hash: &str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_RT_NATIVE_SKIP") == Some(true) {
+        static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let list = LIST.get_or_init(|| {
+            std::env::var("VICTORY_RT_NATIVE_SKIP_LIST")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        return list.iter().any(|p| hash.starts_with(p.as_str()));
+    }
+    let _ = hash;
+    false
 }
 
 /// Whether top level `dest` may be built live: a native walk traces its host
@@ -2043,6 +2380,105 @@ fn say() {
         let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = guard.as_ref() {
             leaf_check_said(s.counts.1);
+        }
+    }
+    if twins() {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_ref() {
+            // SAFETY: inside the mapping; the card adds to it.
+            let w: [u32; 149] = unsafe {
+                let p = s.counts.1.add(TWINS_AT as usize).cast::<u32>();
+                std::array::from_fn(|k| p.add(k).read_volatile())
+            };
+            let rows = |k: usize| w[k..k + 12].iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>();
+            // The check's other-instance hits with both nodes (twins_prune, from byte 4096).
+            // SAFETY: inside the mapping (4096 + 3008 bytes past TWINS_AT, under COUNTS_BYTES).
+            let d: [u32; 752] = unsafe {
+                let p = s.counts.1.add(TWINS_AT as usize + 4096).cast::<u32>();
+                std::array::from_fn(|k| p.add(k).read_volatile())
+            };
+            // The split nodes (twins_split_check, from byte 6400).
+            let pair = |n: usize| {
+                let b = 616 + 68 * n;
+                format!(
+                    "node {} (of {}) against {} for description {}: {:x?} against {:x?}",
+                    d[b + 64],
+                    d[b + 67],
+                    d[b + 65],
+                    d[b + 66],
+                    &d[b..b + 32],
+                    &d[b + 32..b + 64]
+                )
+            };
+            tracing::info!(
+                "nodes past the instance count (VICTORY_RT_DEDUPE), since the start: {} against an earlier node of their \
+                 description, {} with none; dwords other (0-31): {:?}; {}; {}",
+                d[576],
+                d[577],
+                &d[580..612],
+                pair(0),
+                pair(1),
+            );
+            for n in 0..(d[7] as usize).min(4) {
+                let b = 8 + 128 * n;
+                let hex = |a: usize, z: usize| format!("{:x?}", &d[b + a..b + z]);
+                tracing::info!(
+                    "other-instance hit {n} (VICTORY_RT_NATIVE_VERIFY, of {} taken): walk's instance {:#x} host's {:#x} \
+                     leaf {:#x} t {}, top level {:#x} (built then {:#x}, header elements {:#x} offset {:#x}, {} \
+                     instances); walk's node {}; header {}; host's node {}; header {}",
+                    d[7],
+                    d[b + 64],
+                    d[b + 65],
+                    d[b + 66],
+                    f32::from_bits(d[b + 67]),
+                    u64::from(d[b + 68]) | u64::from(d[b + 69]) << 32,
+                    u64::from(d[b + 70]) | u64::from(d[b + 71]) << 32,
+                    d[b + 104],
+                    d[b + 105],
+                    d[b + 106],
+                    hex(0, 32),
+                    hex(72, 88),
+                    hex(32, 64),
+                    hex(88, 104),
+                );
+            }
+            let o = 76;
+            tracing::info!(
+                "twin instances (VICTORY_RT_DEDUPE), one InstanceID placed otherwise, since the start: {}; the first: \
+                 nodes {} and {}, earlier rows {:?} words {:x?} bottom level {:#x} header {:x?}; latest rows {:?} \
+                 words {:x?} bottom level {:#x} header {:x?}; placed alike with another InstanceID: {}",
+                w[75],
+                w[o + 64],
+                w[o + 65],
+                rows(o),
+                &w[o + 12..o + 16],
+                u64::from(w[o + 66]) | u64::from(w[o + 67]) << 32,
+                &w[o + 32..o + 48],
+                rows(o + 16),
+                &w[o + 28..o + 32],
+                u64::from(w[o + 68]) | u64::from(w[o + 69]) << 32,
+                &w[o + 48..o + 64],
+                w[74],
+            );
+            tracing::info!(
+                "twin instances (VICTORY_RT_DEDUPE), since the start: {} earlier twins lost the latest's mask bits ({} \
+                 of them one host bottom level, the rest copies), {} placed alike but not taken; the first of those: \
+                 nodes {} and {}, earlier rows {:?} words {:x?} bottom level {:#x} header {:x?}; latest rows {:?} words \
+                 {:x?} bottom level {:#x} header {:x?}",
+                w[0],
+                w[2],
+                w[1],
+                w[68],
+                w[69],
+                rows(4),
+                &w[16..20],
+                u64::from(w[70]) | u64::from(w[71]) << 32,
+                &w[36..52],
+                rows(20),
+                &w[32..36],
+                u64::from(w[72]) | u64::from(w[73]) << 32,
+                &w[52..68],
+            );
         }
     }
     let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
@@ -2310,7 +2746,18 @@ mod tests {
     /// host copies start.
     #[test]
     fn passes_compile() {
-        for entry in [s!("header"), s!("leaves"), s!("instances"), s!("top_live"), s!("leaf_check")] {
+        for entry in [
+            s!("header"),
+            s!("leaves"),
+            s!("instances"),
+            s!("top_live"),
+            s!("leaf_check"),
+            s!("twins_clear"),
+            s!("twins_mark"),
+            s!("twins_prune"),
+            s!("twins_split_mark"),
+            s!("twins_split_check"),
+        ] {
             if let Err(e) = crate::host::compile(super::SOURCE, entry, s!("cs_5_1")) {
                 panic!("{e}");
             }

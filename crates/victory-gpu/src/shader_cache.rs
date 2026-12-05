@@ -502,9 +502,10 @@ pub(crate) fn rt_native_tag(hash: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "native v{} verify {} walks {}",
+        "native v{} verify {}{} walks {}",
         victory_shader::emit::RT_NATIVE_VERSION,
         victory_shader::emit::rt_native_verify(),
+        if victory_shader::emit::rt_native_verify() { " twins" } else { "" },
         victory_shader::rtpatch::walks_said().unwrap_or_default()
     ))
 }
@@ -527,7 +528,8 @@ fn keyed(container: &[u8]) -> [u8; 32] {
     h.update(b"VICTORY_RT_NATIVE=1 v");
     h.update(&victory_shader::emit::RT_NATIVE_VERSION.to_le_bytes());
     if victory_shader::emit::rt_native_verify() {
-        h.update(b"VERIFY=1");
+        // "twins": the check keeps one other-instance hit a frame (12-05).
+        h.update(b"VERIFY=1 twins");
     }
     if let Some(walks) = victory_shader::rtpatch::walks_said() {
         h.update(b"WALKS=");

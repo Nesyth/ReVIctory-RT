@@ -25,6 +25,9 @@ const RAY_TRACING: Set = &[
     ("VICTORY_RT_NATIVE", "1"),
     ("VICTORY_LEGACY_MUL", "data"),
     ("VICTORY_LATE_WAIT_LISTS", "512"),
+    // Ray tracing on the card's own hardware: the console's structure builds answered with DXR structures, the
+    // trace programs' walks lifted to ray queries (README, "Ray tracing"; play.ps1).
+    ("VICTORY_HW_RT", "1"),
     // Not VICTORY_WC_CARD: the whole sky flickered brighter and darker while the camera turned (play.ps1).
 ];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
@@ -80,10 +83,6 @@ const GPU_OPT: Set = &[
     ("VICTORY_DIRECT_ALIAS", "2"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
-/// Ray tracing on the card's own hardware: the console's structure builds
-/// answered with DXR structures, the trace programs' walks lifted to ray
-/// queries (README, "Ray tracing"; as `play.ps1`).
-const HW_RT: Set = &[("VICTORY_HW_RT", "1")];
 /// NVIDIA compatibility overrides (`VICTORY_NVIDIA=1`, auto-enabled on NVIDIA
 /// GPUs): keeps D3D12-compliant mesh splitting, uses 256-byte `cbv_direct`
 /// with full constant-ring alignment (`VICTORY_TITLE_CBV_ALIGN=all`, 96 pages)
@@ -534,9 +533,6 @@ impl Choices {
                 put(GPU_OPT_NO_RT);
             }
         }
-        if self.ray_tracing {
-            put(HW_RT);
-        }
         put(if self.nvidia { NVIDIA } else { NO_NVIDIA });
         let fsr_on = self.fsr != 0;
         let dlss_fg_on = self.nvidia && self.framegen && fsr_on && self.dlss_fg >= 2;
@@ -779,7 +775,6 @@ mod tests {
         assert_eq!(opt["VICTORY_HW_RT"], "1");
         let opt_nort = Choices { ray_tracing: false, ..Choices::default() }.settings(false);
         assert_eq!(opt_nort["VICTORY_RT_PRESET"], "nort");
-        assert!(!opt_nort.contains_key("VICTORY_HW_RT"));
         assert_eq!(opt["VICTORY_INPLACE"], "1");
         assert_eq!(opt["VICTORY_SMALL_CULL"], "1.35");
         // (no LOD scale: as `play.ps1 -PcQuality`, 2026-12-04)

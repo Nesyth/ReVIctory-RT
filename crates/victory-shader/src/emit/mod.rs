@@ -147,13 +147,14 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    hdr_clamp_on, host_native_fp16, host_nvidia, host_settings, lds_bounds_on, legacy_mul_key,
-    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
+    bvh_va_cache_on, hdr_clamp_on, host_hw_bvh_active, host_hw_bvh_opcode, host_native_fp16,
+    host_nvidia, host_settings, hw_bvh_switch, lds_bounds_on, legacy_mul_key, mesh_split_on,
+    nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on, set_host_hw_bvh,
     set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RT_COUNTS, SLOT_RT_SCENE, SLOT_RT_SCENES, SLOT_STRIDES, USER_RT_TLAS, root_uav_binding,
+    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_RT_COUNTS, SLOT_RT_SCENE, SLOT_RT_SCENES, SLOT_STRIDES, USER_RT_TLAS, root_uav_binding,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_ARENA_ADDRESS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };

@@ -64,6 +64,11 @@ pub(crate) struct Host {
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Cached Direct queue timestamp frequency (`ID3D12CommandQueue::GetTimestampFrequency`).
+    timestamp_freq: OnceLock<u64>,
+    /// Keeps the AMD D3D12 shader-extension interface alive while hardware BVH
+    /// pipelines are compiled (`VICTORY_HW_BVH`).
+    _amd_ext: Option<victory_shader::emit::host::AmdExtGuard>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -207,7 +212,7 @@ pub(crate) fn available_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 180_000;
+    const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 3_000;
     if budget == 0 {
@@ -516,7 +521,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 120_000;
+    const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
@@ -601,7 +606,6 @@ pub(crate) fn ram_sample() -> Option<(u64, u64, u64, u64, u64, u64)> {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: `MEMORYSTATUSEX` is a plain C struct where all-zero bits are valid.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: plain data the call fills in.
@@ -685,8 +689,6 @@ fn sweep() {
         crate::list::trim_idle();
         crate::shadow::trim_snapshot_pool();
         crate::shadow::trim_mapped_card_pool();
-        crate::card_pool::trim(0);
-        crate::bigalloc::trim();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
     let memory = host().and_then(|h| {
@@ -699,13 +701,10 @@ fn sweep() {
         h.video_memory()
     });
     crate::pool::room(memory);
-    let over_80 = memory.is_some_and(|[budget, used, ..]| budget > 0 && used > budget / 10 * 8);
-    if over_80 {
+    if let Some([budget, used, ..]) = memory
+        && used > budget / 10 * 8
+    {
         crate::shadow::trim_card_uav_pool();
-        crate::shadow::trim_mapped_card_pool();
-        crate::card_pool::trim(0);
-    } else {
-        crate::card_pool::trim(1);
     }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
@@ -716,6 +715,7 @@ fn sweep() {
     // it did beside the recording threads. One at a time.
     static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let go = || {
+        crate::descriptor::unpin_free_dynamic_slots();
         crate::shadow::let_go_idle();
         crate::texture::let_go_idle();
         crate::texture::trim_through();
@@ -842,6 +842,46 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
 }
 
+/// Retires a batch of resources under a single lock of the caller's `RETIRED`
+/// shard (used by background sweeps such as `unpin_free_dynamic_slots`).
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
+    let mut part = retired();
+    part.reserve(objects.len());
+    for object in objects {
+        part.push_back((started, Retired::Resource(object)));
+    }
+}
+
+/// Opt-in periodic memory-breakdown telemetry (`VICTORY_MEM_BREAKDOWN=1`):
+/// logs descriptor view-table & `HostHeap::kept` slot pinning counts every 5 s.
+pub(crate) fn mem_breakdown_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MEM_BREAKDOWN"))
+}
+
+#[cfg(test)]
+pub(crate) fn drain_retired_for_test() {
+    flush_retired_local();
+    for part in &RETIRED {
+        let done: Vec<(u64, Retired)> = {
+            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+            retired.drain(..).collect()
+        };
+        drop(done);
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -851,8 +891,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 pub(crate) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let low_vram = matches!(dedicated_vram_mb(), 1..=12288);
-        let default = if crate::residency::limited_host_ram() || low_vram { 16 } else { 64 };
+        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -1338,6 +1377,20 @@ fn create() -> windows::core::Result<Host> {
         victory_shader::emit::set_host_nvidia(detected_nvidia);
         let fp16_ok = victory_shader::emit::host::native_fp16_supported(&device);
         victory_shader::emit::set_host_native_fp16(fp16_ok);
+        let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
+        let amd_ext = if !warp && victory_shader::emit::hw_bvh_switch() {
+            victory_shader::emit::host::enable_amd_bvh(&device)
+        } else {
+            None
+        };
+        if let Some(guard) = amd_ext.as_ref() {
+            victory_shader::emit::set_host_hw_bvh(guard.opcode);
+            tracing::info!(
+                opcode = format_args!("{:#04x}", guard.opcode),
+                support = format_args!("{:#04x}", guard.support_code),
+                "AMD hardware BVH4 ray-node intersection active (VICTORY_HW_BVH)"
+            );
+        }
         let nv_mode = victory_shader::emit::nvidia_mode();
         crate::pipeline::samplers::prime(&device);
         if detected_nvidia || nv_mode {
@@ -1428,6 +1481,8 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            timestamp_freq: OnceLock::new(),
+            _amd_ext: amd_ext,
         })
     }
 }
@@ -1436,11 +1491,19 @@ fn create() -> windows::core::Result<Host> {
 static DEDICATED_VRAM_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Dedicated VRAM reported by the host D3D12 adapter, in MiB (0: unknown).
-pub fn dedicated_vram_mb() -> u64 {
+pub(crate) fn dedicated_vram_mb() -> u64 {
     DEDICATED_VRAM_MB.load(Ordering::Relaxed)
 }
 
 impl Host {
+    /// Cached Direct queue timestamp frequency in ticks/second (0 if unavailable).
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        *self.timestamp_freq.get_or_init(|| {
+            // SAFETY: plain query on our live Direct command queue.
+            unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+        })
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1686,8 +1749,6 @@ fn trim_unneeded() {
     }
     upq::trim();
     send::trim();
-    crate::bigalloc::trim_periodic();
-    crate::commit::compact_heap_periodic();
 }
 
 /// Lets go of the spare batch buffers (under the commit floor,
@@ -1801,10 +1862,14 @@ pub(crate) struct HostList {
     /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
     /// and M4 timing through `Detached`, `split`, and `Joined`.
     prep: Mutex<Option<(std::sync::Arc<prep::SubmissionPrep>, usize)>>,
+    /// With `VICTORY_GPU_TIMINGS=1`: release-safe coalesced GPU timestamp
+    /// spans for this list (never allocated when off).
+    timings: OnceLock<Option<gpu_timings::ListTimer>>,
 }
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        self.harvest_timings();
         if let Some((prep, _)) = self.prep.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             prep.finish_for_turn();
         }
@@ -4552,6 +4617,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod gpu_timings;
 pub mod awake;
 mod card_steps;
 mod early;
@@ -5042,6 +5108,7 @@ impl Host {
                 hudless: std::sync::atomic::AtomicBool::new(false),
                 prepared: std::sync::atomic::AtomicU64::new(0),
                 prep: Mutex::new(None),
+                timings: OnceLock::new(),
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: std::sync::RwLock::default(),
@@ -7089,6 +7156,11 @@ impl Host {
                 prelude_plans.iter_mut().for_each(|(i, _)| *i += 1);
             }
             let cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            if gpu_timings::on() {
+                for l in runs {
+                    l.mark_submitted();
+                }
+            }
             if let Some((heaps, made)) = to_send {
                 // The value is given now, and the flight joins the line
                 // when this returns: the next submission sees what it
@@ -7169,6 +7241,11 @@ impl Host {
         // the top drained it, and the submission lock is held since.)
         send_stage::drain();
         submitting(2, runs.len());
+        if gpu_timings::on() {
+            for l in runs {
+                l.mark_submitted();
+            }
+        }
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -7685,6 +7762,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        self.time_tag("list_epilogue");
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -7705,6 +7783,7 @@ impl HostList {
         if !coming_at_submit() {
             self.take_coming();
         }
+        self.finish_timings();
         #[cfg(feature = "diagnostics")]
         self.rt_close();
         #[cfg(feature = "diagnostics")]
@@ -7853,6 +7932,7 @@ impl HostList {
     }
 
     pub(crate) fn reset(&self) {
+        self.harvest_timings();
         #[cfg(feature = "diagnostics")]
         if crate::flash::on() {
             crate::flash::ran(self);
@@ -7879,14 +7959,6 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_writing_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        {
-            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().is_some_and(|&(_, cap)| cap > (1 << 20))
-                && let Some((buf, _)) = slot.take()
-            {
-                retire_resource(buf);
-            }
-        }
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8595,6 +8667,51 @@ impl HostList {
         self.used_pipeline(name);
     }
 
+    fn list_timer(&self) -> Option<&gpu_timings::ListTimer> {
+        if !gpu_timings::on() {
+            return None;
+        }
+        self.timings
+            .get_or_init(|| gpu_timings::ListTimer::new(&host()?.device))
+            .as_ref()
+    }
+
+    /// Marks the active pipeline for release GPU timestamp profiling (`VICTORY_GPU_TIMINGS=1`).
+    #[inline]
+    pub(crate) fn time_pipeline(&self, name: &str) {
+        if let Some(timer) = self.list_timer() {
+            timer.mark(&self.list, name);
+        }
+    }
+
+    /// Marks a non-pipeline GPU phase tag (`indirect_clamp`, `list_epilogue`).
+    #[inline]
+    pub(crate) fn time_tag(&self, tag: &str) {
+        if let Some(timer) = self.list_timer() {
+            timer.mark(&self.list, tag);
+        }
+    }
+
+    fn finish_timings(&self) {
+        if let Some(Some(timer)) = self.timings.get() {
+            timer.finish(&self.list);
+        }
+    }
+
+    fn mark_submitted(&self) {
+        if let Some(Some(timer)) = self.timings.get() {
+            timer.mark_submitted();
+        }
+    }
+
+    fn harvest_timings(&self) {
+        if let Some(Some(timer)) = self.timings.get()
+            && let Some(h) = host()
+        {
+            timer.harvest(h.timestamp_frequency());
+        }
+    }
+
     /// For the frame recording: the list, the programs it binds and its
     /// bottom-of-pipe writes.
     #[cfg(feature = "diagnostics")]
@@ -8854,7 +8971,28 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    ///
+    /// When [`crate::indirect::budget_enabled`] is false (release default),
+    /// indirect clamp shaders compile with `CHECK_BUDGET=0` and never read or
+    /// write the budget UAV, so this returns a valid card-local UAV address
+    /// without allocating a mapped readback buffer, zeroing via
+    /// `WriteBufferImmediate`, pushing a host blocker, or draining on close.
     pub(crate) fn budget(&self) -> Option<u64> {
+        if !crate::indirect::budget_enabled() {
+            if let Some(card) = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref() {
+                // SAFETY: a live buffer (never read/written while CHECK_BUDGET=0).
+                return Some(unsafe { card.GetGPUVirtualAddress() });
+            }
+            let (buffer, _) = self
+                .budget
+                .get_or_init(|| {
+                    let (b, d) = host()?.later_shared_buffer(256)?;
+                    Some((b, d as usize))
+                })
+                .as_ref()?;
+            // SAFETY: a live buffer.
+            return Some(unsafe { buffer.GetGPUVirtualAddress() });
+        }
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -8961,8 +9099,10 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
+    /// Skipped when [`crate::indirect::budget_enabled`] is false (release
+    /// default) so lists close without an end-of-list UAV drain or readback copy.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        if !crate::indirect::budget_enabled() || !self.deferred().budget_zeroed {
             return;
         }
         let (Some(Some(card)), Some(Some((mapped, _)))) =
@@ -10114,6 +10254,30 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+pub(crate) fn load_app_icon(small: bool) -> HICON {
+    // SAFETY: loads the embedded application icon (resource ID 1 in `victory.exe`), if present.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let (cx, cy) = if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        };
+        LoadImageW(
+            Some(module.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    }
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("VIctory");
     // SAFETY: registers our class once and creates a window of it.
@@ -10123,6 +10287,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
@@ -10138,7 +10304,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("Revictory"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

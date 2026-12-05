@@ -7,12 +7,15 @@
 //! function's bytes differ on another build, only the cheats that depend on it
 //! are refused cleanly.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use victory_gpu::overlay::feed::{self, Cheat, ClothingCatalog, ClothingEntry, Outcome, VehicleEntry, WeatherEntry};
+use victory_gpu::overlay::feed::{
+    self, Cheat, ClothingCatalog, ClothingEntry, Outcome, TunableEdit, TunableField, TunableGroup, TunableValue,
+    VehicleEntry, WeaponEntry, WeatherEntry,
+};
 
 use crate::title_settings::peek;
 
@@ -131,8 +134,89 @@ const NO_TRANSACTION: usize = 0xab3_cd80;
 const CASH_TARGET: i64 = 100_000;
 const CASH_MAX_GRANTS: i64 = 20;
 
-/// Periodic tick interval for active toggle cheats (God mode, Never wanted, Vehicle god mode).
-const TICK_EVERY: Duration = Duration::from_millis(250);
+// Time scale & World gravity
+const TIME_SET_SCALE: usize = 0x3e9_57b0;
+const TIME_SCALE_MODE: usize = 0xab7_78b0;
+const TIME_SCALE_EFFECTIVE: usize = 0x6df_5b80;
+const PHYSICS_SET_GRAVITY: usize = 0x59b_2640;
+/// `phSimulator::sm_Gravity` Vec4 (`[gx, gy, gz, 0.0]`, written by `FUN_1459b27d0`).
+const PHYSICS_SIM_GRAVITY: usize = 0x6dd_5290;
+/// Positive global gravity magnitude (`DAT_146dd5d7c`, read by `FUN_142fe3310` & `FUN_142fe6ff0`).
+const PHYSICS_GRAVITY_MAG: usize = 0x6dd_5d7c;
+/// `FUN_1442e7440`: ped jump/climb/vault gravity getter reading `DAT_149aa3130` / `DAT_149aa3134`.
+const PED_JUMP_GRAVITY_GET: usize = 0x42e_7440;
+/// Ped jump trajectory gravity floats (signed, default `-9.8f`), loaded by `FUN_145bd5e90`.
+const PED_JUMP_GRAVITY_0: usize = 0x9aa_3130;
+const PED_JUMP_GRAVITY_1: usize = 0x9aa_3134;
+/// Byte set to `1` once the ped jump tunable block at `DAT_149aa3130` is initialized.
+const PED_JUMP_GRAVITY_READY: usize = 0x9aa_3405;
+/// `FUN_141fede30(ped_entity_id) -> jump_cfg*` (`ECS_GetComponentSlot33 + 0xcc0`),
+/// holding standing/running target jump heights (`+0x00`, `+0x04`) used by
+/// `FUN_142fe3310` (`v_z = sqrt(2 * DAT_146dd5d7c * h)`).
+const PED_JUMP_CONFIG: usize = 0x1fe_de30;
+
+// Infinite ammo & bottomless clip
+const PED_GET_EQUIPPED_WEAPON: usize = 0x0b1_9180;
+const VEH_GET_WEAPON: usize = 0x0b1_9100;
+const WEAPON_SET_AMMO_IN_CLIP: usize = 0x0df_a360;
+/// `FUN_1450ab0d0(ped_entity_id) -> CPedWeaponManager*` (holds `m_bInfiniteAmmo`
+/// obfuscated bool at `+0x44c/+0x44d` and `m_bInfiniteAmmoClip` bit 0 at `+0x44e`).
+const PED_WEAPON_MGR: usize = 0x50a_b0d0;
+/// `FUN_1412e22f0(ped) -> bool`: reads `*(CPedWeaponManager + 0x44e) & 1`.
+const PED_HAS_INF_CLIP: usize = 0x12e_22f0;
+/// `FUN_1414f2070(CPedInventory*) -> bool`: decodes obfuscated `m_bInfiniteAmmo` at `+0x2bc/+0x2bd`.
+const INV_HAS_INF_AMMO: usize = 0x14f_2070;
+
+// Weapon catalog & Give Weapon (`DAT_14a922fc0`, `CPedWeaponInventory::GiveWeapon`, `SET_CURRENT_PED_WEAPON`)
+/// `DAT_14a922fc0`: weapon metadata store (`CWeaponInfo` wrapper entries in `g_pMetadataPoolBase`).
+const WEAPONMETA_STORE: usize = 0xa92_2fc0;
+/// `FUN_140081790(weapon_hash) -> CWeaponMetaEntry*` (reads `DAT_14a922fc0` & `g_pMetadataPoolBase`).
+const WEAPON_META_LOOKUP: usize = 0x008_1790;
+/// `FUN_1404dd470(ped_entity_id) -> CPedInventory*` (`+0x190` = `CPedWeaponInventory`).
+const PED_GET_INVENTORY: usize = 0x04d_d470;
+/// `FUN_142ee4c60(weapon_inv, &out_tx, &req, &cb)`: grants weapon + ammo into ped inventory.
+const GIVE_WEAPON_TO_INVENTORY: usize = 0x2ee_4c60;
+/// `FUN_144aa2e50(ped, weapon_hash, force_in_hand, attach_point, skip_anim, allow_unusable, mode)`: equips weapon.
+const SET_CURRENT_PED_WEAPON: usize = 0x4aa_2e50;
+/// `FUN_14149e500(ped_weapon_mgr, ammo_hash, 0) -> u32`: returns max ammo capacity for `ammo_hash`.
+const WEAPON_MAX_AMMO: usize = 0x149_e500;
+/// Transaction reason hash used by `FUN_14296c680` when adding a weapon to a ped.
+const GIVE_WEAPON_REASON: u32 = 0x0665_32dd;
+/// Sentinel inventory slot hash (`-0x5ededf00`) instructing `FUN_141819a70` to auto-resolve the slot.
+const INVENTORY_AUTO_SLOT: u32 = 0xa121_2100;
+
+// Infinite stamina
+const ECS_SLOT46: usize = 0x4da_10f0;
+const TASK_TREE_FIND: usize = 0x4f3_ea40;
+const STAMINA_CHECK: usize = 0x36b_5c20;
+
+// Map GPS waypoint teleport
+const GPS_WAYPOINT_GET: usize = 0x0d8_a760;
+const GPS_WAYPOINT_ACTIVE: usize = 0x0d8_a770;
+const GPS_WAYPOINT_SET: usize = 0x22e_0350;
+
+// Instant full-map Fog-of-War reveal
+const FOG_REVEAL_SRC: usize = 0x745_7cb1;
+const FOG_REVEAL_DRAW: usize = 0x745_7cd0;
+const FOG_DRAW_CHECK: usize = 0x10d_d0f8;
+const FOG_SYNC_CHECK: usize = 0x096_3960;
+
+// Live Camera FOV & Free-Cam hook
+const CAMERA_VIEWPORT_UPDATE: usize = 0x4a2_47e0;
+
+// Live Tunable Manager (`DAT_14875b708` + `parStructure` reflection)
+const TUNABLE_MGR: usize = 0x875_b708;
+const TUNABLE_REGISTER: usize = 0x127_9100;
+const TUNABLE_GET_PAR_STRUCT: usize = 0x106_8db0;
+// RAGE runtime hash-to-name lookup tables (`parStructure` obfuscated names + `atHashString` namespaces)
+const PAR_FIND_OBF_NAME: usize = 0x4da_7f20;
+const AT_HASH_NS_FIND: usize = 0x4da_8040;
+const AT_HASH_NS_TABLES: usize = 0x99f_ed10;
+const AT_HASH_NS_INFO: usize = 0x99f_ed18;
+
+/// Periodic tick interval for active toggle cheats (God mode, Never wanted,
+/// Vehicle god mode, Infinite ammo, Infinite stamina).
+const TICK_EVERY: Duration = Duration::from_millis(120);
 /// Sentinel closure ticket for the periodic tick.
 const TICK_SENTINEL: u32 = 0xffff_fffe;
 
@@ -155,7 +239,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 64] = [
+const CHECKS: [Check; 92] = [
     // Task queue & closure helpers
     Check {
         what: "task queue",
@@ -418,6 +502,154 @@ const CHECKS: [Check; 64] = [
         at: 0x1ce_8d10,
         hex: "4157415641554154565755534881ec98010000c5f829b42480010000488d05eddbec084889cf4d89ce4c89c689d548898424880000008b591889d9e870641e018b1085d274244889f1c5f828b424800100004881c4980100005b5d5f5e415c415d415e415fe986ce1c01488b0d77f4ec0889dae8789862fe4885c00f84f80600",
     },
+    // Time scale & World gravity
+    Check {
+        what: "time set scale",
+        at: TIME_SET_SCALE,
+        hex: "4883ec18c5f8293424803db82aa60500757bc5fa11052a31f402833ddf20ce0600c5fa10351731f402c5fa102d1731f4",
+    },
+    Check {
+        what: "physics set gravity",
+        at: PHYSICS_SET_GRAVITY,
+        hex: "c5f82801c5e857d2c4e2791825b7486100c5f859c8c4e3710cca08c5f37cc9c5f37cc9c5f852d1c5e859dac5e059d9c4",
+    },
+    Check {
+        what: "ped jump gravity",
+        at: PED_JUMP_GRAVITY_GET,
+        hex: "4883ec28b9f906c6b0e82252b400488d0ddfbc7b05488d15d4bc7b0584c0480f",
+    },
+    Check {
+        what: "ped jump config",
+        at: PED_JUMP_CONFIG,
+        hex: "4883ec28e80787db02488d88c00c00004885c0480f45c148",
+    },
+    // Infinite ammo & bottomless clip
+    Check {
+        what: "equipped weapon",
+        at: PED_GET_EQUIPPED_WEAPON,
+        hex: "56574883ec288bb19c0000004889cf89f1e88a835c044885c07422488b8088000000488d1557d7090a4885c0480f45d0",
+    },
+    Check {
+        what: "vehicle weapon",
+        at: VEH_GET_WEAPON,
+        hex: "56574883ec2831c04885d2740a48833db3cf050a0075074883c4285f5ec34c89ce4c89c7e8a71042044885c07417488b",
+    },
+    Check {
+        what: "set ammo in clip",
+        at: WEAPON_SET_AMMO_IN_CLIP,
+        hex: "41574156565755534883ec28f681cb110000020f84a50000000fb78130030000448b8938030000448bb1a01100004889",
+    },
+    Check {
+        what: "ped weapon manager",
+        at: PED_WEAPON_MGR,
+        hex: "4883ec28e8170000004885c07409488b40184883c428c331",
+    },
+    Check {
+        what: "ped infinite clip flag",
+        at: PED_HAS_INF_CLIP,
+        hex: "4883ec284885c9742580793003751f8b899c000000e8c68ddc034885c0740f8a884e0400",
+    },
+    Check {
+        what: "inventory infinite ammo flag",
+        at: INV_HAS_INF_AMMO,
+        hex: "534883ec204889c88a89bd0200008a98bc020000d0c130cb80e103c0c30480c1",
+    },
+    // Infinite stamina
+    Check {
+        what: "ecs slot 46",
+        at: ECS_SLOT46,
+        hex: "89c82500003e003d00000600753a81e1ffff01000faf0dc1dde105488b05c6dde10583c1460fb70448483dffff000074",
+    },
+    Check {
+        what: "task tree find",
+        at: TASK_TREE_FIND,
+        hex: "448b41104183f8ff0f851200000031c0c3cccccccccccccccccccccccccccccc8b05f257cf024c8d0da365a10548c1e0",
+    },
+    Check {
+        what: "stamina check",
+        at: STAMINA_CHECK,
+        hex: "56574883ec284889ce488b89f00100004885c974664889d7ba43010000e87e3a4ffe488b8ef0010000ba44010000e86d",
+    },
+    // Map GPS waypoint teleport
+    Check {
+        what: "gps waypoint get",
+        at: GPS_WAYPOINT_GET,
+        hex: "488b05011b7706c3cccccccccccccccc",
+    },
+    Check {
+        what: "gps waypoint active",
+        at: GPS_WAYPOINT_ACTIVE,
+        hex: "48837908000f95c00a412ec3cccccccc",
+    },
+    Check {
+        what: "gps waypoint set",
+        at: GPS_WAYPOINT_SET,
+        hex: "41574156565755534883ec78c5f8297c2460c5f829742450488b41084c89c34889ce488d79084885c0743d80b84a0100",
+    },
+    // Fog-of-War reveal
+    Check {
+        what: "fog draw",
+        at: FOG_DRAW_CHECK,
+        hex: "c5f82e35d89dee04448a2dc9ab37060f92c04180f5014120c5eb034531edc5f8",
+    },
+    Check {
+        what: "fog sync",
+        at: FOG_SYNC_CHECK,
+        hex: "5c43af068a054743af0688056043af064863057143af064885c07e1b488b0d5d",
+    },
+    // Live Camera FOV & Free-Cam hook
+    Check {
+        what: "camera viewport update",
+        at: CAMERA_VIEWPORT_UPDATE,
+        hex: "41565657534883ec48c5f8297424304c89c64889d34889cf4885d2740b488b034889d9ff5020eb0231c04889f1488986",
+    },
+    // Live Tunable Manager
+    Check {
+        what: "tunable register",
+        at: TUNABLE_REGISTER,
+        hex: "41565657534883ec284889cb488b0df5254e074489c64889d74885c97519b918000000e808e0d1034889c14885c0751e",
+    },
+    Check {
+        what: "tunable par struct",
+        at: TUNABLE_GET_PAR_STRUCT,
+        hex: "4885c97407488b0148ff6010488b058dd0d805c3cccccccc",
+    },
+    Check {
+        what: "par obf name lookup",
+        at: PAR_FIND_OBF_NAME,
+        hex: "448b05b1ebbf0431c04585c0747385c9746f41ffc8488b05a4ebbf044489c221ca4989d149c1e104468b0c084585c941",
+    },
+    Check {
+        what: "at hash namespace find",
+        at: AT_HASH_NS_FIND,
+        hex: "4157415641554154565755534883ec588954242c85d20f848c00000065488b04255800000089ce4c8b20498b8424b810",
+    },
+    // Give Weapons & Live Weapon Catalog
+    Check {
+        what: "weapon meta lookup",
+        at: WEAPON_META_LOOKUP,
+        hex: "4157415641545657534883ec2885c90f84f5000000488b1514188a0a4885d20f84e5000000807a200189ce7506807a210175418b42144885c00f84cb00000048",
+    },
+    Check {
+        what: "ped get inventory",
+        at: PED_GET_INVENTORY,
+        hex: "4883ec28e8170000004885c07409488b40184883c428c331c0ebf7",
+    },
+    Check {
+        what: "give weapon to inventory",
+        at: GIVE_WEAPON_TO_INVENTORY,
+        hex: "4157415641554154565755534881ecd80000004c89c74989d64c8d4424484c89ce4989cf4889fa49c70000000000e88dfcffff84c00f84a9010000408aaf8100",
+    },
+    Check {
+        what: "set current ped weapon",
+        at: SET_CURRENT_PED_WEAPON,
+        hex: "41574156565755534883ec284885c90f84990000004889cf8b899c0000004489ce4489c389d5e8558260004885c0747e4889f989eae8e6bb04fd4885c0746f49",
+    },
+    Check {
+        what: "weapon max ammo",
+        at: WEAPON_MAX_AMMO,
+        hex: "56574881ec98000000488d051084710989d648c74424200000000048894424284d85c075174889cf89f131d2e89fb9e9014889f94989c04885c0745b488d7c24",
+    },
 ];
 
 /// The checks every cheat needs (the queue and the player).
@@ -438,6 +670,23 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::SetWeather { .. } => &["set weather immediate", "weather table"],
         Cheat::SetHour(_) | Cheat::SetTime { .. } => &["advance clock", "set clock thunk", "set clock"],
         Cheat::FreezeTime(_) => &["clock update"],
+        Cheat::SetTimeScale(_) => &["time set scale"],
+        Cheat::SetGravity(_) => &["physics set gravity", "ped jump gravity", "ped jump config"],
+        Cheat::InfiniteAmmo(_) => &[
+            "equipped weapon",
+            "vehicle weapon",
+            "set ammo in clip",
+            "ped weapon manager",
+            "ped infinite clip flag",
+            "inventory infinite ammo flag",
+        ],
+        Cheat::InfiniteStamina(_) => &["ecs slot 46", "task tree find", "stamina check"],
+        Cheat::TeleportWaypoint => &["gps waypoint get", "gps waypoint active", "gps waypoint set", "get ground z"],
+        Cheat::RevealMap(_) => &["fog draw", "fog sync"],
+        Cheat::FreeCam(_) => &["camera viewport update"],
+        Cheat::TeleportToFreeCam => &["camera viewport update"],
+        Cheat::RefreshTunables => &["tunable register", "tunable par struct", "par obf name lookup", "at hash namespace find"],
+        Cheat::ApplyTunableEdit => &["tunable register", "tunable par struct"],
         Cheat::SpawnVehicle { .. } => &[
             "vehicle spawner",
             "model lookup",
@@ -451,6 +700,16 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "get ground z",
             "player world pos",
             "warp ped into vehicle",
+        ],
+        Cheat::GiveWeapon { .. } => &[
+            "weapon meta lookup",
+            "ped get inventory",
+            "give weapon to inventory",
+            "set current ped weapon",
+            "weapon max ammo",
+            "ped weapon manager",
+            "itemdb item lookup",
+            "reward grant",
         ],
         Cheat::AddCash => &[
             "player inventory",
@@ -473,6 +732,7 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::RemoveClothing { .. } => &["clothing remove item", "clothing remove outfit"],
         Cheat::RefreshCatalogs => &[
             "vehicle metadata store",
+            "weapon meta lookup",
             "localized text",
             "weather table",
             "ped clothing bucket",
@@ -555,6 +815,8 @@ fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
     for c in &CHECKS {
         let skip = if c.at == RUN_IN_PHASE && victory_loader::queue_hook::hooked() == Some(Ok(())) {
             victory_loader::queue_hook::PROLOGUE.len()
+        } else if c.at == CAMERA_VIEWPORT_UPDATE && victory_loader::camera_hook::hooked() == Some(Ok(())) {
+            victory_loader::camera_hook::PROLOGUE.len()
         } else {
             0
         };
@@ -778,6 +1040,95 @@ const KNOWN_CLOTHING_CATEGORIES: &[(&str, &str)] = &[
     ("JEWELRY", "Jewelry"),
 ];
 
+/// Generic RAGE weapon group / category identifiers matched against `CWeaponInfo`
+/// group hashes and `CItemDatabase` category/group hashes.
+const KNOWN_WEAPON_CATEGORIES: &[(&str, &str)] = &[
+    ("GROUP_PISTOL", "Pistols"),
+    ("GROUP_REVOLVER", "Pistols"),
+    ("GROUP_SMG", "SMGs"),
+    ("GROUP_RIFLE", "Rifles"),
+    ("GROUP_ASSAULT_RIFLE", "Rifles"),
+    ("GROUP_CARBINE", "Rifles"),
+    ("GROUP_REPEATER", "Rifles"),
+    ("GROUP_SHOTGUN", "Shotguns"),
+    ("GROUP_SNIPER", "Sniper Rifles"),
+    ("GROUP_MG", "Machine Guns"),
+    ("GROUP_HEAVY", "Heavy"),
+    ("GROUP_LAUNCHER", "Heavy"),
+    ("GROUP_THROWN", "Throwables"),
+    ("GROUP_THROWABLE", "Throwables"),
+    ("GROUP_MELEE", "Melee"),
+    ("GROUP_UNARMED", "Unarmed"),
+    ("GROUP_BOW", "Bows"),
+    ("GROUP_STUNGUN", "Special"),
+    ("GROUP_FIREEXTINGUISHER", "Tools"),
+    ("GROUP_PETROLCAN", "Tools"),
+    ("GROUP_DIGISCANNER", "Tools"),
+    ("GROUP_NIGHTVISION", "Gear"),
+    ("GROUP_PARACHUTE", "Gear"),
+    ("WEAPON_GROUP_PISTOL", "Pistols"),
+    ("WEAPON_GROUP_REVOLVER", "Pistols"),
+    ("WEAPON_GROUP_SMG", "SMGs"),
+    ("WEAPON_GROUP_RIFLE", "Rifles"),
+    ("WEAPON_GROUP_SHOTGUN", "Shotguns"),
+    ("WEAPON_GROUP_SNIPER", "Sniper Rifles"),
+    ("WEAPON_GROUP_MG", "Machine Guns"),
+    ("WEAPON_GROUP_HEAVY", "Heavy"),
+    ("WEAPON_GROUP_THROWN", "Throwables"),
+    ("WEAPON_GROUP_MELEE", "Melee"),
+    ("WEAPON_GROUP_UNARMED", "Unarmed"),
+    ("WEAPON_CATEGORY_PISTOL", "Pistols"),
+    ("WEAPON_CATEGORY_REVOLVER", "Pistols"),
+    ("WEAPON_CATEGORY_SMG", "SMGs"),
+    ("WEAPON_CATEGORY_RIFLE", "Rifles"),
+    ("WEAPON_CATEGORY_ASSAULT_RIFLE", "Rifles"),
+    ("WEAPON_CATEGORY_SHOTGUN", "Shotguns"),
+    ("WEAPON_CATEGORY_SNIPER", "Sniper Rifles"),
+    ("WEAPON_CATEGORY_MG", "Machine Guns"),
+    ("WEAPON_CATEGORY_HEAVY", "Heavy"),
+    ("WEAPON_CATEGORY_LAUNCHER", "Heavy"),
+    ("WEAPON_CATEGORY_THROWN", "Throwables"),
+    ("WEAPON_CATEGORY_THROWABLE", "Throwables"),
+    ("WEAPON_CATEGORY_MELEE", "Melee"),
+    ("WEAPON_CATEGORY_UNARMED", "Unarmed"),
+    ("WEAPON_CATEGORY_BOW", "Bows"),
+    ("WEAPON_CATEGORY_TOOL", "Tools"),
+    ("WEAPON_CATEGORY_KIT", "Tools"),
+    ("WEAPON_CATEGORY_SPECIAL", "Special"),
+    ("PISTOL", "Pistols"),
+    ("PISTOLS", "Pistols"),
+    ("HANDGUN", "Pistols"),
+    ("HANDGUNS", "Pistols"),
+    ("SIDEARM", "Sidearms"),
+    ("SIDEARMS", "Sidearms"),
+    ("SMG", "SMGs"),
+    ("SMGS", "SMGs"),
+    ("RIFLE", "Rifles"),
+    ("RIFLES", "Rifles"),
+    ("SHOTGUN", "Shotguns"),
+    ("SHOTGUNS", "Shotguns"),
+    ("SNIPER", "Sniper Rifles"),
+    ("SNIPERS", "Sniper Rifles"),
+    ("MG", "Machine Guns"),
+    ("HEAVY", "Heavy"),
+    ("LAUNCHER", "Heavy"),
+    ("THROWN", "Throwables"),
+    ("THROWABLE", "Throwables"),
+    ("THROWABLES", "Throwables"),
+    ("MELEE", "Melee"),
+    ("UNARMED", "Unarmed"),
+    ("TOOL", "Tools"),
+    ("TOOLS", "Tools"),
+    ("SPECIAL", "Special"),
+];
+
+fn known_weapon_category_label(hash: u32) -> Option<&'static str> {
+    if hash == 0 {
+        return None;
+    }
+    KNOWN_WEAPON_CATEGORIES.iter().find(|&&(k, _)| joaat(k) == hash).map(|&(_, v)| v)
+}
+
 fn title_case_identifier(raw: &str) -> String {
     raw.split('_')
         .filter(|p| !p.is_empty())
@@ -904,6 +1255,9 @@ fn take_stashed(ticket: u32) -> Option<Cheat> {
 static GOD: AtomicBool = AtomicBool::new(false);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static VEH_GOD: AtomicBool = AtomicBool::new(false);
+static INF_AMMO: AtomicBool = AtomicBool::new(false);
+static INF_STAMINA: AtomicBool = AtomicBool::new(false);
+static STAMINA_PEAK: AtomicU32 = AtomicU32::new(0);
 static TICK_LAST: AtomicU64 = AtomicU64::new(0);
 static GOD_REFILLS: AtomicU64 = AtomicU64::new(0);
 static GOD_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -915,11 +1269,22 @@ static LAST_CATALOG_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
 
 fn any_ticking() -> bool {
-    GOD.load(Relaxed) || NEVER_WANTED.load(Relaxed) || VEH_GOD.load(Relaxed) || !CATALOGS_LOADED.load(Relaxed)
+    GOD.load(Relaxed)
+        || NEVER_WANTED.load(Relaxed)
+        || VEH_GOD.load(Relaxed)
+        || INF_AMMO.load(Relaxed)
+        || INF_STAMINA.load(Relaxed)
+        || CUSTOM_GRAVITY_ACTIVE.load(Relaxed)
+        || !CATALOGS_LOADED.load(Relaxed)
 }
 
 fn sync_ticking() {
     feed::set_cheat_ticking(any_ticking());
+}
+
+/// Publishes the live camera hook install status to the overlay feed.
+pub(crate) fn sync_camera_hook_state() {
+    feed::set_camera_hooked(victory_loader::camera_hook::hooked() == Some(Ok(())));
 }
 
 /// Starts the check of the image at `base`.
@@ -929,10 +1294,12 @@ pub(crate) fn start(base: usize) {
     }
     BASE.store(base, Relaxed);
     feed::set_cheat_thread_point(thread_point);
+    sync_camera_hook_state();
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-title-cheats".into()).spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
+            sync_camera_hook_state();
             let allowed = verify(base);
             let bad: Vec<String> = allowed.iter().filter_map(|(c, a)| a.as_ref().err().map(|why| format!("{}: {why}", c.label()))).collect();
             if bad.is_empty() {
@@ -1044,6 +1411,39 @@ fn point(on_update: bool) {
         if VEH_GOD.swap(false, Relaxed) {
             feed::set_vehicle_god_mode(false);
             turned_off = true;
+        }
+        if INF_AMMO.swap(false, Relaxed) {
+            feed::set_infinite_ammo(false);
+            let base = BASE.load(Relaxed);
+            if base != 0
+                && let Some(ped) = peek(base + PLAYER_PED, 8)
+                && ped != 0
+            {
+                let _ = set_ped_infinite_ammo(base, ped as usize, false);
+            }
+            turned_off = true;
+        }
+        if INF_STAMINA.swap(false, Relaxed) {
+            feed::set_infinite_stamina(false);
+            turned_off = true;
+        }
+        if CUSTOM_GRAVITY_ACTIVE.swap(false, Relaxed) {
+            let base = BASE.load(Relaxed);
+            if base != 0 {
+                let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+                let _ = set_gravity(base, ped, (-9.8f32).to_bits());
+            }
+            turned_off = true;
+        }
+        if feed::freecam_enabled() {
+            feed::set_freecam_enabled(false);
+            let base = BASE.load(Relaxed);
+            if base != 0 {
+                unfreeze_player_if_needed(base);
+            }
+        }
+        if feed::camera_fov_override() > 0.0 {
+            feed::set_camera_fov_override(0.0);
         }
         if turned_off {
             sync_ticking();
@@ -1160,14 +1560,12 @@ unsafe fn game<T: Copy>(base: usize, at: usize) -> T {
 
 fn wanted_level(base: usize, ped: usize) -> Option<i32> {
     let id = peek(ped + ENTITY_ID, 4)? as u32;
-    // SAFETY: `WANTED_OF` is byte-verified at load and called on the game thread with a live ped entity id.
     let component = unsafe { game::<EntityToComponent>(base, WANTED_OF)(id) };
     (component != 0).then(|| peek(component + WANTED_LEVEL, 4).map(|v| v as i32)).flatten()
 }
 
 fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
     type HealthOf = unsafe extern "system" fn(usize, u8) -> usize;
-    // SAFETY: `HEALTH_OF` is byte-verified at load and called on the game thread with a live ped pointer.
     let component = unsafe { game::<HealthOf>(base, HEALTH_OF)(ped, 0) };
     if component == 0 {
         return None;
@@ -1177,16 +1575,13 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
 }
 
 fn repair_vehicle_ptr(base: usize, vehicle: usize) -> Result<usize, String> {
-    // SAFETY: `REPAIR_VEHICLE` is byte-verified at load and called on the game thread with a live vehicle pointer.
     unsafe { game::<Entity>(base, REPAIR_VEHICLE)(vehicle) };
     let id = peek(vehicle + ENTITY_ID, 4).ok_or("the vehicle cannot be read")? as u32;
-    // SAFETY: `VEHICLE_PARTS` is byte-verified at load and called on the game thread with the vehicle's entity id.
     let parts = unsafe { game::<EntityToComponent>(base, VEHICLE_PARTS)(id) };
     let count = if parts == 0 { 0 } else { peek(parts + 0xc4, 4).unwrap_or(0) as usize };
     let list = if count == 0 { 0 } else { peek(parts + 0xc8, 8).unwrap_or(0) as usize };
     if list != 0 {
         for i in 0..count {
-            // SAFETY: `REPAIR_PART` is byte-verified at load; `list + i * 0x14` is part `i` of `count` in the vehicle's parts array.
             unsafe { game::<Entity>(base, REPAIR_PART)(list + i * 0x14) };
         }
     }
@@ -1202,9 +1597,17 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::SetHour(_)
             | Cheat::SetTime { .. }
             | Cheat::FreezeTime(_)
+            | Cheat::SetTimeScale(_)
+            | Cheat::SetGravity(_)
+            | Cheat::RevealMap(_)
+            | Cheat::FreeCam(_)
+            | Cheat::RefreshTunables
+            | Cheat::ApplyTunableEdit
             | Cheat::GodMode(false)
             | Cheat::NeverWanted(false)
             | Cheat::VehicleGodMode(false)
+            | Cheat::InfiniteAmmo(false)
+            | Cheat::InfiniteStamina(false)
             | Cheat::RefreshCatalogs
     );
     if ped == 0 && needs_ped {
@@ -1214,13 +1617,10 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::Heal => {
             let id = peek(ped + ENTITY_ID, 4).ok_or("the player cannot be read")? as u32;
             type Guard = unsafe extern "system" fn(u32) -> u8;
-            // SAFETY: `HEAL_GUARD` is byte-verified at load and called on the game thread with the player's entity id.
-            let guarded = unsafe { game::<Guard>(base, HEAL_GUARD)(id) };
-            if guarded & 1 != 0 {
+            if unsafe { game::<Guard>(base, HEAL_GUARD)(id) } & 1 != 0 {
                 return Err("The game does not heal the player now (dead, or a state it keeps).".to_owned());
             }
             let before = health(base, ped);
-            // SAFETY: `REFILL_HEALTH` is byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
             Ok(match (before, health(base, ped)) {
                 (Some((was, _)), Some((now, most))) => format!("Health {was:.0} -> {now:.0} (max {most:.0})."),
@@ -1230,7 +1630,6 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::ClearWanted => {
             let before = wanted_level(base, ped);
             type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
-            // SAFETY: `SET_WANTED` is byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             match (before, wanted_level(base, ped)) {
                 (Some(was), Some(0)) => Ok(format!("Wanted level {was} -> 0.")),
@@ -1241,7 +1640,6 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::WantedUp | Cheat::WantedDown => {
             let before = wanted_level(base, ped);
             let at = if cheat == Cheat::WantedUp { WANTED_UP } else { WANTED_DOWN };
-            // SAFETY: `WANTED_UP` / `WANTED_DOWN` are byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<Entity>(base, at)(ped) };
             match (before, wanted_level(base, ped)) {
                 (Some(was), Some(now)) if was != now => Ok(format!("Wanted level {was} -> {now}.")),
@@ -1255,7 +1653,6 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             sync_ticking();
             if on && ped != 0 {
                 type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
-                // SAFETY: `SET_WANTED` is byte-verified at load and called on the game thread with the live player ped.
                 unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             }
             Ok(if on { "Never wanted enabled.".to_owned() } else { "Never wanted disabled.".to_owned() })
@@ -1287,7 +1684,6 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             let types = || Some((peek(base + WEATHER_FROM, 4)? as u32, peek(base + WEATHER_TO, 4)? as u32));
             let before = types();
             type Step = unsafe extern "system" fn();
-            // SAFETY: `NEXT_WEATHER` is byte-verified at load and called on the game thread.
             unsafe { game::<Step>(base, NEXT_WEATHER)() };
             refresh_weather_catalog(base);
             Ok(match (before, types()) {
@@ -1300,6 +1696,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::SetTime { hour, minute } => set_clock_time(base, hour, minute, false),
         Cheat::FreezeTime(on) => freeze_time(base, on),
         Cheat::SpawnVehicle { hash, warp_in } => spawn_vehicle_by_hash(base, ped, hash, warp_in),
+        Cheat::GiveWeapon { hash, equip } => give_weapon(base, ped, hash, equip),
         Cheat::AddCash => add_cash(base),
         Cheat::GodMode(on) => {
             GOD.store(on, Relaxed);
@@ -1314,6 +1711,47 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 None => "God mode on.".to_owned(),
             })
         }
+        Cheat::InfiniteAmmo(on) => {
+            INF_AMMO.store(on, Relaxed);
+            feed::set_infinite_ammo(on);
+            sync_ticking();
+            let native_set = if ped != 0 { set_ped_infinite_ammo(base, ped, on) } else { false };
+            if !on {
+                tracing::info!(native_cleared = native_set, "title cheats: infinite ammo disabled");
+                return Ok("Infinite ammo disabled.".to_owned());
+            }
+            let filled = refill_ammo_once(base, ped);
+            tracing::info!(native_set, filled, "title cheats: infinite ammo enabled");
+            Ok(if native_set && filled {
+                "Infinite ammo & bottomless clip enabled (active weapon topped off).".to_owned()
+            } else if native_set {
+                "Infinite ammo & bottomless clip enabled.".to_owned()
+            } else if filled {
+                "Infinite ammo enabled (active weapon topped off).".to_owned()
+            } else {
+                "Infinite ammo enabled (waiting for player weapon manager).".to_owned()
+            })
+        }
+        Cheat::InfiniteStamina(on) => {
+            INF_STAMINA.store(on, Relaxed);
+            feed::set_infinite_stamina(on);
+            sync_ticking();
+            if !on {
+                return Ok("Infinite stamina disabled.".to_owned());
+            }
+            match refill_stamina_once(base, ped) {
+                Some((_, target)) => Ok(format!("Infinite stamina enabled (pinned at {target:.0}).")),
+                None => Ok("Infinite stamina enabled (waiting for ped motion task).".to_owned()),
+            }
+        }
+        Cheat::TeleportWaypoint => teleport_to_waypoint(base, ped),
+        Cheat::SetTimeScale(bits) => set_time_scale(base, bits),
+        Cheat::SetGravity(bits) => set_gravity(base, ped, bits),
+        Cheat::RevealMap(on) => reveal_map(base, on),
+        Cheat::FreeCam(on) => toggle_freecam(base, on),
+        Cheat::TeleportToFreeCam => teleport_to_freecam(base, ped),
+        Cheat::RefreshTunables => scan_tunables(base),
+        Cheat::ApplyTunableEdit => apply_tunable_edits(base),
         Cheat::EquipClothing { hash, is_outfit } => equip_clothing(base, ped, hash, is_outfit),
         Cheat::RemoveClothing { hash, is_outfit } => remove_clothing(base, ped, hash, is_outfit),
         Cheat::RefreshCatalogs => Ok(refresh_all_catalogs(base, true)),
@@ -1349,13 +1787,10 @@ fn periodic_tick(base: usize) {
         && let Some(id) = peek(ped + ENTITY_ID, 4)
     {
         type Guard = unsafe extern "system" fn(u32) -> u8;
-        // SAFETY: `HEAL_GUARD` is byte-verified at load and called on the game thread with the player's entity id.
-        let guarded = unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) };
-        if guarded & 1 == 0
+        if unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) } & 1 == 0
             && let Some((was, most)) = health(base, ped)
             && was < most
         {
-            // SAFETY: `REFILL_HEALTH` is byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
             let n = GOD_REFILLS.fetch_add(1, Relaxed) + 1;
             let now = health(base, ped).map_or(f32::NAN, |h| h.0);
@@ -1369,7 +1804,6 @@ fn periodic_tick(base: usize) {
 
     if NEVER_WANTED.load(Relaxed) && ped != 0 && wanted_level(base, ped).is_some_and(|w| w > 0) {
         type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
-        // SAFETY: `SET_WANTED` is byte-verified at load and called on the game thread with the live player ped.
         unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
     }
 
@@ -1378,6 +1812,20 @@ fn periodic_tick(base: usize) {
         if vehicle != 0 {
             let _ = repair_vehicle_ptr(base, vehicle);
         }
+    }
+
+    if INF_AMMO.load(Relaxed) && ped != 0 {
+        let _ = set_ped_infinite_ammo(base, ped, true);
+        let _ = refill_ammo_once(base, ped);
+    }
+
+    if INF_STAMINA.load(Relaxed) && ped != 0 {
+        let _ = refill_stamina_once(base, ped);
+    }
+
+    if CUSTOM_GRAVITY_ACTIVE.load(Relaxed) && ped != 0 {
+        let gz = f32::from_bits(CUSTOM_GRAVITY_GZ.load(Relaxed));
+        let _ = apply_ped_jump_height_scale(base, ped, gz);
     }
 }
 
@@ -1410,7 +1858,6 @@ fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Resul
     let before = clock();
     type SetClock = unsafe extern "system" fn(u32, u32, u32);
     let target = if advance_day { ADVANCE_CLOCK } else { SET_CLOCK_EXACT };
-    // SAFETY: `ADVANCE_CLOCK` / `SET_CLOCK_EXACT` are byte-verified at load and called on the game thread.
     unsafe { game::<SetClock>(base, target)(h, m, 0) };
     match (before, clock()) {
         (Some(was), Some(now)) => Ok(format!("Clock {:02}:{:02} -> {:02}:{:02}.", was.0, was.1, now.0, now.1)),
@@ -1419,14 +1866,1371 @@ fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Resul
 }
 
 fn freeze_time(base: usize, on: bool) -> Result<String, String> {
+    // SAFETY: verified `CLOCK_UPDATE` checks `g_bClockPaused` at `base + CLOCK_PAUSED` (1 byte).
     let ptr = (base + CLOCK_PAUSED) as *mut u8;
     if peek(base + CLOCK_PAUSED, 1).is_none() {
         return Err("Clock pause byte is not readable.".to_owned());
     }
-    // SAFETY: verified `CLOCK_UPDATE` checks `g_bClockPaused` at `base + CLOCK_PAUSED` (1 writable byte).
     unsafe { std::ptr::write_volatile(ptr, u8::from(on)) };
     feed::set_freeze_time(on);
     Ok(if on { "Time frozen.".to_owned() } else { "Time resumed.".to_owned() })
+}
+
+// ---------------------------------------------------------------------------
+// Time Scale, World Gravity, Infinite Ammo, Infinite Stamina & Waypoint TP
+// ---------------------------------------------------------------------------
+
+fn set_time_scale(base: usize, scale_bits: u32) -> Result<String, String> {
+    let raw = f32::from_bits(scale_bits);
+    if !raw.is_finite() {
+        return Err("Time scale must be a finite number.".to_owned());
+    }
+    let scale = raw.clamp(0.1, 3.0);
+    if peek(base + TIME_SCALE_MODE, 4).is_none() {
+        return Err("Time scale mode global is not readable.".to_owned());
+    }
+    // `FUN_143e957b0` reduces 7 slots using MIN when mode == 0 (clamping >1.0 back
+    // to 1.0) and MAX when mode == 1. Switch mode automatically for fast-forward.
+    let mode: u32 = if scale > 1.0 { 1 } else { 0 };
+    unsafe { std::ptr::write_volatile((base + TIME_SCALE_MODE) as *mut u32, mode) };
+
+    type SetScale = unsafe extern "system" fn(f32);
+    // SAFETY: verified at load (`TIME_SET_SCALE` = `FUN_143e957b0`, f32 in xmm0).
+    unsafe { game::<SetScale>(base, TIME_SET_SCALE)(scale) };
+
+    let effective = peek(base + TIME_SCALE_EFFECTIVE, 4)
+        .map(|v| f32::from_bits(v as u32))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(scale);
+    feed::set_time_scale(effective);
+    Ok(format!("Time scale set to {effective:.2}x."))
+}
+
+/// Saved original ped jump trajectory gravity floats (`DAT_149aa3130` & `DAT_149aa3134`)
+/// so restoring Normal (`-9.8`) restores the exact game-loaded values.
+static ORIG_PED_JUMP_GRAVITY: OnceLock<(f32, f32)> = OnceLock::new();
+/// Saved original player ped jump target heights (`*(jump_cfg + 0x00 / +0x04)`).
+static ORIG_PED_JUMP_HEIGHTS: OnceLock<(f32, f32)> = OnceLock::new();
+/// Whether a non-default world gravity preset is active (keeps ped jump height scaling synced).
+static CUSTOM_GRAVITY_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Active world Z-gravity (`f32::to_bits`, default `-9.8`).
+static CUSTOM_GRAVITY_GZ: AtomicU32 = AtomicU32::new(0xc11c_cccd); // -9.8f32
+
+/// Computes the target-height multiplier for `FUN_142fe3310` (`v_z = sqrt(2 * mag * h)`)
+/// so low / Moon / Zero-G gravity preserves full normal jump launch speed instead of
+/// shrinking `v_z` down to a tiny hop.
+fn gravity_jump_height_scale(gz: f32) -> f32 {
+    if (gz - (-9.8)).abs() < 0.05 || gz < -9.8 {
+        1.0
+    } else if gz.abs() < 0.05 {
+        // Zero-G (`DAT_146dd5d7c` nudged to 0.05): `sqrt(2 * 0.05 * 120 * h)` preserves ~normal launch speed.
+        120.0
+    } else if gz < 0.0 {
+        // Low / Moon gravity: scale height inversely with |gz| so launch speed stays normal and apex rises 9.8/|gz|x.
+        (9.8 / gz.abs()).clamp(1.0, 20.0)
+    } else {
+        // Inverted (+Z) gravity: strong upward jump launch to break ground-snap into upward flight.
+        8.0
+    }
+}
+
+/// Scales the player ped's jump target heights (`FUN_141fede30(ped_id) + 0x00 / +0x04`)
+/// to compensate for `FUN_142fe3310` scaling jump launch velocity by `sqrt(DAT_146dd5d7c)`.
+fn apply_ped_jump_height_scale(base: usize, ped: usize, gz: f32) -> Option<(f32, f32)> {
+    if ped == 0 {
+        return None;
+    }
+    let id = peek(ped + ENTITY_ID, 4)? as u32;
+    // SAFETY: verified at load (`PED_JUMP_CONFIG` = `FUN_141fede30`).
+    let cfg = unsafe { game::<EntityToComponent>(base, PED_JUMP_CONFIG)(id) };
+    if cfg == 0 {
+        return None;
+    }
+    let cur_h0 = peek(cfg, 4).map(|v| f32::from_bits(v as u32))?;
+    let cur_h1 = peek(cfg + 4, 4).map(|v| f32::from_bits(v as u32))?;
+    let &(orig_h0, orig_h1) = match ORIG_PED_JUMP_HEIGHTS.get() {
+        Some(v) => v,
+        None => {
+            if !cur_h0.is_finite() || !cur_h1.is_finite() || !(0.05..=5.0).contains(&cur_h0) || !(0.05..=5.0).contains(&cur_h1) {
+                return None;
+            }
+            ORIG_PED_JUMP_HEIGHTS.get_or_init(|| (cur_h0, cur_h1))
+        }
+    };
+    let scale = gravity_jump_height_scale(gz);
+    let next_h0 = orig_h0 * scale;
+    let next_h1 = orig_h1 * scale;
+    if (cur_h0 - next_h0).abs() > 1e-3 || (cur_h1 - next_h1).abs() > 1e-3 {
+        // SAFETY: `cfg` is the live ped jump config at `ECS_GetComponentSlot33 + 0xcc0` verified in `FUN_142fe3310`.
+        unsafe {
+            std::ptr::write_volatile(cfg as *mut f32, next_h0);
+            std::ptr::write_volatile((cfg + 4) as *mut f32, next_h1);
+        }
+    }
+    Some((next_h0, next_h1))
+}
+
+fn set_gravity(base: usize, ped: usize, gz_bits: u32) -> Result<String, String> {
+    let raw = f32::from_bits(gz_bits);
+    if !raw.is_finite() {
+        return Err("Gravity must be a finite number.".to_owned());
+    }
+    let gz = raw.clamp(-50.0, 50.0);
+
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let gravity_vec = Vec4([0.0, 0.0, gz, 0.0]);
+
+    type SetGravity = unsafe extern "system" fn(*const Vec4);
+    // SAFETY: verified at load (`PHYSICS_SET_GRAVITY` = `FUN_1459b2640`); updates
+    // magnitude, unit vector, phSimulator::sm_Gravity, active entities, and cloth/jump thresholds.
+    unsafe { game::<SetGravity>(base, PHYSICS_SET_GRAVITY)(&gravity_vec) };
+
+    // In Zero-G (`0.0`), `FUN_142fe3310` skips the jump launch impulse when
+    // `-DAT_146dd5d7c * scale >= 0.0`. Keep `phSimulator::sm_Gravity` at true `0.0`
+    // for all rigid bodies/vehicles/ragdolls while nudging the positive magnitude
+    // global to `0.05` (with compensated jump height in `apply_ped_jump_height_scale`)
+    // so on-foot jumps launch at full normal speed into weightless Zero-G float.
+    if gz.abs() < 0.05 {
+        // SAFETY: `DAT_146dd5d7c` is verified by `PHYSICS_SET_GRAVITY` (`FUN_1459b2640`).
+        unsafe { std::ptr::write_volatile((base + PHYSICS_GRAVITY_MAG) as *mut f32, 0.05) };
+    }
+
+    // Also update the ped jump/climb/vault trajectory gravity globals read by
+    // `FUN_1442e7440` & `FUN_141a3bd90` (`CTaskJump::ProcessPhysics` -> `FUN_142fe7a70`),
+    // which otherwise stay at `-9.8 m/s²` and override on-foot jump arcs.
+    let mut ped_jump_applied: Option<f32> = None;
+    let ready = peek(base + PED_JUMP_GRAVITY_READY, 1).unwrap_or(0) == 1;
+    let cur_g0 = peek(base + PED_JUMP_GRAVITY_0, 4).map(|v| f32::from_bits(v as u32));
+    let cur_g1 = peek(base + PED_JUMP_GRAVITY_1, 4).map(|v| f32::from_bits(v as u32));
+    if let (Some(g0), Some(g1)) = (cur_g0, cur_g1)
+        && (ORIG_PED_JUMP_GRAVITY.get().is_some()
+            || ready
+            || (g0.is_finite() && g0 != 0.0 && (-50.0..=50.0).contains(&g0)))
+    {
+        let &(orig_g0, orig_g1) = ORIG_PED_JUMP_GRAVITY.get_or_init(|| {
+            (
+                if g0.is_finite() && g0 != 0.0 { g0 } else { -9.8 },
+                if g1.is_finite() && g1 != 0.0 { g1 } else { -9.8 },
+            )
+        });
+        let (next_g0, next_g1) = if (gz - (-9.8)).abs() < 0.05 {
+            (orig_g0, orig_g1)
+        } else if gz.abs() < 0.05 {
+            // Near-zero without triggering `ABS(g) < 1e-6` guard in `FUN_1442e7310`.
+            (-0.05, -0.05)
+        } else {
+            (gz, gz)
+        };
+        // SAFETY: `DAT_149aa3130` & `DAT_149aa3134` are verified by `PED_JUMP_GRAVITY_GET` (`FUN_1442e7440`).
+        unsafe {
+            std::ptr::write_volatile((base + PED_JUMP_GRAVITY_0) as *mut f32, next_g0);
+            std::ptr::write_volatile((base + PED_JUMP_GRAVITY_1) as *mut f32, next_g1);
+        }
+        ped_jump_applied = Some(next_g0);
+    }
+
+    let jump_heights = apply_ped_jump_height_scale(base, ped, gz);
+    let non_default = (gz - (-9.8)).abs() >= 0.05;
+    CUSTOM_GRAVITY_GZ.store(gz.to_bits(), Relaxed);
+    CUSTOM_GRAVITY_ACTIVE.store(non_default, Relaxed);
+    sync_ticking();
+
+    let sim_gz = peek(base + PHYSICS_SIM_GRAVITY + 8, 4).map(|v| f32::from_bits(v as u32));
+    let mag = peek(base + PHYSICS_GRAVITY_MAG, 4).map(|v| f32::from_bits(v as u32));
+    tracing::info!(gz, ?sim_gz, ?mag, ?ped_jump_applied, ?jump_heights, "title cheats: world + ped jump gravity applied");
+
+    feed::set_gravity(gz);
+    Ok(format!("World gravity set to {gz:+.2} m/s² (Z)."))
+}
+
+/// Decodes `CPedInventory`'s obfuscated `m_bInfiniteAmmo` boolean (`FUN_1414f2070`),
+/// stored as `(val @ +0x2bc, key @ +0x2bd)` (`CPedWeaponManager + 0x44c/+0x44d`).
+fn decode_obfuscated_inf_ammo(key: u8, val: u8) -> bool {
+    let c = key.rotate_left(1);
+    let shift = u32::from((c & 3) + 5);
+    let b = (val ^ c).rotate_left(4).rotate_left(shift);
+    ((!b) & 1) != 0
+}
+
+/// Encodes `on` into the exact byte format expected by `FUN_1414f2070` (using
+/// `target_b = 0x00` for `true` so `test bl, 1` is zero, and `0xff` for `false`
+/// matching `FUN_141aac780`).
+fn encode_obfuscated_inf_ammo(key: u8, on: bool) -> u8 {
+    let c = key.rotate_left(1);
+    let shift = u32::from((c & 3) + 5);
+    let target_b = if on { 0x00u8 } else { 0xffu8 };
+    target_b.rotate_right(shift).rotate_right(4) ^ c
+}
+
+/// Sets or clears the title's native `CPedWeaponManager` infinite-clip flag
+/// (`+0x44e` bit 0, read by `FUN_1412e22f0` inside `FUN_140dfa9c0`) and
+/// `CPedInventory` infinite-ammo flag (`+0x44c/+0x44d`, read by `FUN_1414f2070`).
+fn set_ped_infinite_ammo(base: usize, ped: usize, on: bool) -> bool {
+    let Some(id) = peek(ped + ENTITY_ID, 4) else {
+        return false;
+    };
+    // SAFETY: verified at load (`PED_WEAPON_MGR` = `FUN_1450ab0d0`).
+    let mgr = unsafe { game::<EntityToComponent>(base, PED_WEAPON_MGR)(id as u32) };
+    if mgr == 0 {
+        return false;
+    }
+    let Some(clip_byte) = peek(mgr + 0x44e, 1).map(|v| v as u8) else {
+        return false;
+    };
+    let Some(ammo_val) = peek(mgr + 0x44c, 1).map(|v| v as u8) else {
+        return false;
+    };
+    let Some(ammo_key) = peek(mgr + 0x44d, 1).map(|v| v as u8) else {
+        return false;
+    };
+
+    let want_clip = if on { clip_byte | 1 } else { clip_byte & !1 };
+    if want_clip != clip_byte {
+        // SAFETY: `mgr` is the live `CPedWeaponManager` returned by `FUN_1450ab0d0`;
+        // bit 0 at `+0x44e` is `m_bInfiniteAmmoClip` (verified in `FUN_1412e22f0` and `FUN_141aac780`).
+        unsafe { std::ptr::write_volatile((mgr + 0x44e) as *mut u8, want_clip) };
+    }
+
+    if decode_obfuscated_inf_ammo(ammo_key, ammo_val) != on {
+        let encoded = encode_obfuscated_inf_ammo(ammo_key, on);
+        // SAFETY: `mgr + 0x44c` is `CPedInventory + 0x2bc` (`m_bInfiniteAmmo`, verified in `FUN_1414f2070`).
+        unsafe { std::ptr::write_volatile((mgr + 0x44c) as *mut u8, encoded) };
+    }
+    true
+}
+
+fn refill_weapon_ptr(base: usize, weapon: usize) -> bool {
+    if weapon == 0 {
+        return false;
+    }
+    let Some(flags) = peek(weapon + 0x11cb, 1) else { return false };
+    if flags & 2 != 0 {
+        // Magazine-fed firearm (`CWeapon` clip + reserve slot array at +0x328, stride 0x14).
+        let Some(clip_size_raw) = peek(weapon + 0x11a0, 4) else { return false };
+        let clip_size = clip_size_raw as u32 as i32;
+        if clip_size <= 0 || clip_size > 10_000 {
+            return false;
+        }
+        let Some(slot_count) = peek(weapon + 0x330, 2) else { return false };
+        let Some(slot_idx) = peek(weapon + 0x338, 4) else { return false };
+        let Some(slots_ptr) = peek(weapon + 0x328, 8) else { return false };
+        let slots_ptr = slots_ptr as usize;
+        if slots_ptr == 0 || (slot_idx as u32) >= (slot_count as u32) {
+            return false;
+        }
+        let slot = slots_ptr + (slot_idx as u32 as usize) * 0x14;
+        let Some(cur_clip) = peek(slot + 0x0c, 4).map(|v| v as u32 as i32) else { return false };
+        let Some(cur_total) = peek(slot + 0x10, 4).map(|v| v as u32 as i32) else { return false };
+
+        let mut changed = false;
+        let min_reserve = clip_size.saturating_mul(4).max(clip_size);
+        if cur_total < min_reserve {
+            unsafe { std::ptr::write_volatile((slot + 0x10) as *mut i32, min_reserve) };
+            changed = true;
+        }
+        if cur_clip < clip_size {
+            type SetClip = unsafe extern "system" fn(usize, i32, u32);
+            // SAFETY: verified at load (`WEAPON_SET_AMMO_IN_CLIP` = `FUN_140dfa360`);
+            // clamps to clip size, syncs inventory delta, and clears empty-clip state.
+            unsafe { game::<SetClip>(base, WEAPON_SET_AMMO_IN_CLIP)(weapon, clip_size, u32::MAX) };
+            changed = true;
+        }
+        changed
+    } else {
+        // Non-clip weapon (throwables, rockets, single-count items at +0x31a).
+        let Some(cur) = peek(weapon + 0x31a, 2).map(|v| v as u16 as i16) else { return false };
+        if (0..10).contains(&cur) {
+            unsafe { std::ptr::write_volatile((weapon + 0x31a) as *mut i16, 25) };
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn refill_ammo_once(base: usize, ped: usize) -> bool {
+    type GetEquipped = unsafe extern "system" fn(usize) -> usize;
+    // SAFETY: verified at load (`PED_GET_EQUIPPED_WEAPON` = `FUN_140b19180`).
+    let weapon_obj = unsafe { game::<GetEquipped>(base, PED_GET_EQUIPPED_WEAPON)(ped) };
+    if weapon_obj == 0 {
+        return false;
+    }
+    let primary = peek(weapon_obj + 0x78, 8).unwrap_or(0) as usize;
+    let mut filled = refill_weapon_ptr(base, primary);
+
+    if let Some(ped_id) = peek(ped + ENTITY_ID, 4) {
+        type GetVehWeapon = unsafe extern "system" fn(u32, usize, *mut usize, *mut usize) -> u8;
+        let mut winfo: usize = 0;
+        let mut veh_weapon: usize = 0;
+        // SAFETY: verified at load (`VEH_GET_WEAPON` = `FUN_140b19100`).
+        let has_veh = unsafe { game::<GetVehWeapon>(base, VEH_GET_WEAPON)(ped_id as u32, weapon_obj, &mut winfo, &mut veh_weapon) };
+        if has_veh != 0 && veh_weapon != 0 && veh_weapon != primary {
+            filled |= refill_weapon_ptr(base, veh_weapon);
+        }
+    }
+    filled
+}
+
+fn refill_stamina_once(base: usize, ped: usize) -> Option<(f32, f32)> {
+    let id = peek(ped + ENTITY_ID, 4)? as u32;
+    // SAFETY: verified at load (`ECS_SLOT46` = `ECS_GetComponentSlot46`).
+    let comp46 = unsafe { game::<EntityToComponent>(base, ECS_SLOT46)(id) };
+    if comp46 == 0 {
+        return None;
+    }
+    let task_tree = peek(comp46 + 0x650, 8)? as usize;
+    if task_tree == 0 {
+        return None;
+    }
+    type TaskTreeFind = unsafe extern "system" fn(usize, u64) -> usize;
+    // SAFETY: verified at load (`TASK_TREE_FIND` = `FUN_144f3ea40`; task type `0x84` = ped motion task).
+    let motion_task = unsafe { game::<TaskTreeFind>(base, TASK_TREE_FIND)(task_tree, 0x84) };
+    if motion_task == 0 {
+        return None;
+    }
+    let cur = f32::from_bits(peek(motion_task + 0x378, 4)? as u32);
+    if !cur.is_finite() {
+        return None;
+    }
+    let mut peak = f32::from_bits(STAMINA_PEAK.load(Relaxed));
+    if cur > 0.0 && cur <= 10_000.0 && cur > peak {
+        STAMINA_PEAK.store(cur.to_bits(), Relaxed);
+        peak = cur;
+    }
+    // Adapt seamlessly whether the build scales stamina in 0..1 or 0..100.
+    let target = if peak > 1.5 {
+        peak.max(100.0)
+    } else if peak > 0.0 {
+        peak.max(1.0)
+    } else {
+        100.0
+    };
+    if cur < target {
+        unsafe { std::ptr::write_volatile((motion_task + 0x378) as *mut f32, target) };
+    }
+    Some((cur, target))
+}
+
+fn teleport_to_waypoint(base: usize, ped: usize) -> Result<String, String> {
+    type GpsGet = unsafe extern "system" fn() -> usize;
+    type GpsActive = unsafe extern "system" fn(usize) -> u8;
+    // SAFETY: verified at load (`GPS_WAYPOINT_GET` / `GPS_WAYPOINT_ACTIVE`).
+    let gps = unsafe { game::<GpsGet>(base, GPS_WAYPOINT_GET)() };
+    if gps == 0 || unsafe { game::<GpsActive>(base, GPS_WAYPOINT_ACTIVE)(gps) } == 0 {
+        return Err("No map waypoint is set. Place a waypoint on the map first.".to_owned());
+    }
+    let wx = peek(gps + 0x14, 4).map(|v| f32::from_bits(v as u32)).ok_or("Waypoint X coordinate unreadable.")?;
+    let wy = peek(gps + 0x18, 4).map(|v| f32::from_bits(v as u32)).ok_or("Waypoint Y coordinate unreadable.")?;
+    if !wx.is_finite() || !wy.is_finite() {
+        return Err("Waypoint coordinates are not finite.".to_owned());
+    }
+
+    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+    let (target, in_vehicle) = if vehicle != 0 { (vehicle, true) } else { (ped, false) };
+
+    type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
+    let gz = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(wx, wy) };
+    let target_z = if gz.is_finite() && gz > -190.0 {
+        gz + if in_vehicle { 1.2 } else { 1.5 }
+    } else {
+        80.0
+    };
+
+    let vtable = peek(target, 8).filter(|&v| v != 0).ok_or("Target entity vtable unreadable.")? as usize;
+    let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("SetMatrix vtable slot missing.")? as usize;
+
+    let mut fwd_x = peek(target + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+    let mut fwd_y = peek(target + 0x54, 4).map_or(1.0, |v| f32::from_bits(v as u32));
+    let len = (fwd_x * fwd_x + fwd_y * fwd_y).sqrt();
+    if len > 1e-4 {
+        fwd_x /= len;
+        fwd_y /= len;
+    } else {
+        fwd_x = 0.0;
+        fwd_y = 1.0;
+    }
+
+    // Pack world (wx, wy, target_z) into RAGE 32 m sector-relative col3
+    // (matches `CHEAT_PlaceSpawnedVehicleCallback`).
+    let sec_x = (wx / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let sec_y = (wy / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let loc_x = wx - f32::from(sec_x) * 32.0;
+    let loc_y = wy - f32::from(sec_y) * 32.0;
+    let w_bits = u32::from(sec_x as u16) | (u32::from(sec_y as u16) << 16);
+
+    #[repr(C, align(16))]
+    struct Mat4([u8; 64]);
+    let mut m = Mat4([0u8; 64]);
+    let put_f32 = |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    // Col 0: Right
+    put_f32(&mut m.0, 0x00, fwd_y);
+    put_f32(&mut m.0, 0x04, -fwd_x);
+    // Col 1: Forward
+    put_f32(&mut m.0, 0x10, fwd_x);
+    put_f32(&mut m.0, 0x14, fwd_y);
+    // Col 2: Up
+    put_f32(&mut m.0, 0x28, 1.0);
+    // Col 3: Sector-packed world position
+    put_f32(&mut m.0, 0x30, loc_x);
+    put_f32(&mut m.0, 0x34, loc_y);
+    put_f32(&mut m.0, 0x38, target_z);
+    m.0[0x3c..0x40].copy_from_slice(&w_bits.to_le_bytes());
+
+    type SetMatrix = unsafe extern "system" fn(usize, *const Mat4, u8, u8, u8);
+    // SAFETY: same virtual call (`vtable[+0x170]`) as `flip_vehicle` / `CHEAT_PlaceSpawnedVehicleCallback`.
+    unsafe { std::mem::transmute::<usize, SetMatrix>(set_matrix_fn)(target, &m, 1, 1, 0) };
+    if let Some(flags) = peek(target + ENTITY_FROZEN_BYTE, 1)
+        && flags & 1 != 0
+    {
+        unsafe { std::ptr::write_volatile((target + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) & !1) };
+    }
+    Ok(format!(
+        "Teleported {} to waypoint ({wx:.0}, {wy:.0}, z={target_z:.1}).",
+        if in_vehicle { "vehicle" } else { "player" }
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Instant Full-Map Fog-of-War Reveal
+// ---------------------------------------------------------------------------
+
+fn reveal_map(base: usize, on: bool) -> Result<String, String> {
+    if peek(base + FOG_REVEAL_SRC, 1).is_none() || peek(base + FOG_REVEAL_DRAW, 1).is_none() {
+        return Err("Map fog-of-war flags are not readable.".to_owned());
+    }
+    let val = u8::from(on);
+    // SAFETY: verified `FOG_DRAW_CHECK` (`0x10dd0f8`) and `FOG_SYNC_CHECK` (`0x0963960`);
+    // `DAT_147457cb1` is synced each frame to `DAT_147457cd0` to gate pause-map & minimap fog.
+    unsafe {
+        std::ptr::write_volatile((base + FOG_REVEAL_SRC) as *mut u8, val);
+        std::ptr::write_volatile((base + FOG_REVEAL_DRAW) as *mut u8, val);
+    }
+    feed::set_reveal_map(on);
+    Ok(if on {
+        "Full map revealed (pause map & minimap fog disabled).".to_owned()
+    } else {
+        "Map fog-of-war restored.".to_owned()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live Camera FOV Override & Free-Cam Hook (`victory_loader::camera_hook`)
+// ---------------------------------------------------------------------------
+
+struct FreeCamState {
+    active: bool,
+    pos: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    last_frame: Option<Instant>,
+    /// Screen-space recenter anchor while Free-Cam owns mouse aim (menu closed).
+    mouse_anchor: Option<(i32, i32)>,
+    /// Tracks whether we posted `WM_SETCURSOR` to hide the cursor on Free-Cam entry.
+    cursor_hidden: bool,
+}
+
+static FREECAM_STATE: Mutex<FreeCamState> = Mutex::new(FreeCamState {
+    active: false,
+    pos: [0.0; 3],
+    yaw: 0.0,
+    pitch: 0.0,
+    last_frame: None,
+    mouse_anchor: None,
+    cursor_hidden: false,
+});
+
+/// Tracks whether Free-Cam set `ENTITY_FROZEN_BYTE` bit 0 on the player ped so we
+/// cleanly unfreeze when Free-Cam turns off.
+static FREECAM_FROZE_PLAYER: AtomicBool = AtomicBool::new(false);
+
+fn unfreeze_player_if_needed(base: usize) {
+    if !FREECAM_FROZE_PLAYER.swap(false, Relaxed) {
+        return;
+    }
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    if ped != 0
+        && let Some(flags) = peek(ped + ENTITY_FROZEN_BYTE, 1)
+    {
+        unsafe { std::ptr::write_volatile((ped + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) & !1) };
+    }
+}
+
+fn toggle_freecam(base: usize, on: bool) -> Result<String, String> {
+    if !feed::camera_hooked() {
+        return Err("Camera hook is not installed on this build.".to_owned());
+    }
+    feed::set_freecam_enabled(on);
+    if on {
+        if feed::freecam_freeze_player() {
+            let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+            if ped != 0
+                && let Some(flags) = peek(ped + ENTITY_FROZEN_BYTE, 1)
+                && flags & 1 == 0
+            {
+                unsafe { std::ptr::write_volatile((ped + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) | 1) };
+                FREECAM_FROZE_PLAYER.store(true, Relaxed);
+            }
+        }
+        Ok("Free-Cam enabled (Mouse aim, WASD move, E/Space up, Q/Ctrl down, Shift fast, Alt slow).".to_owned())
+    } else {
+        unfreeze_player_if_needed(base);
+        Ok("Free-Cam disabled; camera returned to game.".to_owned())
+    }
+}
+
+fn teleport_to_freecam(base: usize, ped: usize) -> Result<String, String> {
+    if !feed::freecam_enabled() {
+        return Err("Enable Free-Cam first to teleport to the camera position.".to_owned());
+    }
+    let [wx, wy, wz] = feed::freecam_pos();
+    if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+        return Err("Free-Cam position is not ready yet.".to_owned());
+    }
+    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+    let (target, in_vehicle) = if vehicle != 0 { (vehicle, true) } else { (ped, false) };
+
+    let vtable = peek(target, 8).filter(|&v| v != 0).ok_or("Target entity vtable unreadable.")? as usize;
+    let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("SetMatrix vtable slot missing.")? as usize;
+
+    let (yaw, _) = {
+        let st = FREECAM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (st.yaw, st.pitch)
+    };
+    let fwd_x = yaw.sin();
+    let fwd_y = yaw.cos();
+
+    let sec_x = (wx / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let sec_y = (wy / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let loc_x = wx - f32::from(sec_x) * 32.0;
+    let loc_y = wy - f32::from(sec_y) * 32.0;
+    let w_bits = u32::from(sec_x as u16) | (u32::from(sec_y as u16) << 16);
+
+    #[repr(C, align(16))]
+    struct Mat4([u8; 64]);
+    let mut m = Mat4([0u8; 64]);
+    let put_f32 = |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    put_f32(&mut m.0, 0x00, fwd_y);
+    put_f32(&mut m.0, 0x04, -fwd_x);
+    put_f32(&mut m.0, 0x10, fwd_x);
+    put_f32(&mut m.0, 0x14, fwd_y);
+    put_f32(&mut m.0, 0x28, 1.0);
+    put_f32(&mut m.0, 0x30, loc_x);
+    put_f32(&mut m.0, 0x34, loc_y);
+    put_f32(&mut m.0, 0x38, wz);
+    m.0[0x3c..0x40].copy_from_slice(&w_bits.to_le_bytes());
+
+    type SetMatrix = unsafe extern "system" fn(usize, *const Mat4, u8, u8, u8);
+    unsafe { std::mem::transmute::<usize, SetMatrix>(set_matrix_fn)(target, &m, 1, 1, 0) };
+    Ok(format!(
+        "Teleported {} to Free-Cam ({wx:.0}, {wy:.0}, z={wz:.1}).",
+        if in_vehicle { "vehicle" } else { "player" }
+    ))
+}
+
+#[inline]
+fn key_down(vk: i32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: Win32 query; high bit indicates key is currently held.
+    (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+/// Returns the foreground window if it belongs to this process.
+fn freecam_foreground_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: Win32 window queries; null hwnd produces pid 0.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (pid == GetCurrentProcessId()).then_some(hwnd)
+    }
+}
+
+/// Center of `hwnd`'s client area in screen coordinates.
+fn freecam_client_center(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+    let mut info = WINDOWINFO {
+        cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid initialized WINDOWINFO with cbSize set.
+    if unsafe { GetWindowInfo(hwnd, &mut info) } == 0 {
+        return None;
+    }
+    let rc = info.rcClient;
+    if rc.right - rc.left < 64 || rc.bottom - rc.top < 64 {
+        return None;
+    }
+    Some((rc.left + (rc.right - rc.left) / 2, rc.top + (rc.bottom - rc.top) / 2))
+}
+
+/// Recenters the cursor at `(cx, cy)` and reads back its settled screen
+/// coordinates so fractional DPI scaling never introduces drift.
+fn freecam_recenter_cursor(cx: i32, cy: i32) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    // SAFETY: recenters cursor inside our own foreground window.
+    if unsafe { SetCursorPos(cx, cy) } == 0 {
+        return None;
+    }
+    let mut settled = POINT::default();
+    if unsafe { GetCursorPos(&mut settled) } == 0 {
+        return None;
+    }
+    Some((settled.x, settled.y))
+}
+
+/// Prompts the window's UI thread to re-evaluate `WM_SETCURSOR` right away so
+/// the cursor hides/reappears immediately when entering or leaving Free-Cam aim.
+fn freecam_refresh_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HTCLIENT, PostMessageW, WM_MOUSEMOVE, WM_SETCURSOR};
+    let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+    // SAFETY: asynchronous post to our own process's window.
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+    }
+}
+
+/// Per-frame hook called right before `FUN_144a247e0(cam_frame, cam_mgr, viewport)`.
+/// Applies live vertical FOV override and Free-Cam transform cleanly with near-zero
+/// overhead when both features are off.
+pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize) {
+    if cam_frame.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        let base_ptr = cam_frame as usize;
+        // Record native FOV from `cam_frame + 0x50` before any override.
+        let mut observed_fov = 0.0_f32;
+        if let Some(raw_fov) = peek(base_ptr + 0x50, 4) {
+            let native_fov = f32::from_bits(raw_fov as u32);
+            if native_fov.is_finite() && (5.0..=160.0).contains(&native_fov) {
+                observed_fov = native_fov;
+                feed::set_camera_native_fov(native_fov);
+            }
+        }
+        static FIRST_HIT: AtomicBool = AtomicBool::new(false);
+        if !FIRST_HIT.swap(true, Relaxed) {
+            feed::set_camera_hooked(true);
+            tracing::info!(native_fov = observed_fov, viewport = format_args!("{viewport:#x}"), "title camera: first camera frame hook hit");
+        }
+
+        // 1. Live FOV override (`0.0` = Auto/Native).
+        let fov_override = feed::camera_fov_override();
+        if fov_override > 0.0 {
+            // SAFETY: `cam_frame + 0x50` is the verified vertical FOV float in `camFrame`.
+            unsafe { std::ptr::write_volatile((base_ptr + 0x50) as *mut f32, fov_override) };
+        }
+
+        // 2. Live Free-Cam transform override.
+        if !feed::freecam_enabled() {
+            if let Ok(mut st) = FREECAM_STATE.try_lock()
+                && st.active
+            {
+                st.active = false;
+                st.last_frame = None;
+                st.mouse_anchor = None;
+                if st.cursor_hidden {
+                    st.cursor_hidden = false;
+                    if let Some(hwnd) = freecam_foreground_window() {
+                        freecam_refresh_cursor(hwnd);
+                    }
+                }
+                // Clear prev-frame motion-blur/slerp valid bit (bit 3 at `viewport + 0x8a0`)
+                // on exit so the camera returns cleanly without a 1-frame smear.
+                if viewport != 0
+                    && let Some(flags) = peek(viewport + 0x8a0, 1)
+                {
+                    unsafe { std::ptr::write_volatile((viewport + 0x8a0) as *mut u8, (flags as u8) & !0x08) };
+                }
+            }
+            return;
+        }
+
+        let Ok(mut st) = FREECAM_STATE.try_lock() else { return };
+        if !st.active {
+            // Seed Free-Cam position & orientation from the live game `camFrame`.
+            let loc_x = peek(base_ptr + 0x30, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+            let loc_y = peek(base_ptr + 0x34, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+            let z = peek(base_ptr + 0x38, 4).map_or(20.0, |v| f32::from_bits(v as u32));
+            let w_bits = peek(base_ptr + 0x3c, 4).unwrap_or(0) as u32;
+            let sec_x = w_bits as i16;
+            let sec_y = (w_bits >> 16) as i16;
+            st.pos = [loc_x + f32::from(sec_x) * 32.0, loc_y + f32::from(sec_y) * 32.0, z];
+
+            let fx = peek(base_ptr + 0x10, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+            let fy = peek(base_ptr + 0x14, 4).map_or(1.0, |v| f32::from_bits(v as u32));
+            let fz = peek(base_ptr + 0x18, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+            st.yaw = fx.atan2(fy);
+            st.pitch = fz.clamp(-0.995, 0.995).asin();
+            st.active = true;
+            st.last_frame = Some(Instant::now());
+            st.mouse_anchor = None;
+            if viewport != 0
+                && let Some(flags) = peek(viewport + 0x8a0, 1)
+            {
+                unsafe { std::ptr::write_volatile((viewport + 0x8a0) as *mut u8, (flags as u8) & !0x08) };
+            }
+        }
+
+        let now = Instant::now();
+        let dt = st
+            .last_frame
+            .replace(now)
+            .map_or(1.0 / 60.0, |prev| prev.elapsed().as_secs_f32().clamp(0.0005, 0.1));
+
+        let menu_open = feed::menu_open();
+        let fg_hwnd = freecam_foreground_window();
+
+        // Mouse aim:
+        // - When the overlay menu is closed and game window is focused: lock &
+        //   recenter the cursor automatically for direct 1:1 mouse aim.
+        // - Whenever the overlay menu is open (even with Move: ON), release the
+        //   cursor completely and disable Free-Cam mouse aim so UI toggles
+        //   (including disabling Free-Cam) remain freely clickable.
+        const VK_SHIFT: i32 = 0x10;
+        const VK_CONTROL: i32 = 0x11;
+        const VK_MENU: i32 = 0x12; // Alt
+        const VK_SPACE: i32 = 0x20;
+        const VK_LEFT: i32 = 0x25;
+        const VK_UP: i32 = 0x26;
+        const VK_RIGHT: i32 = 0x27;
+        const VK_DOWN: i32 = 0x28;
+
+        let slow_look = key_down(VK_MENU);
+        let mouse_sens = 0.0028_f32 * if slow_look { 0.35 } else { 1.0 };
+
+        if !menu_open
+            && let Some(hwnd) = fg_hwnd
+            && let Some((cx, cy)) = freecam_client_center(hwnd)
+        {
+            if !st.cursor_hidden {
+                st.cursor_hidden = true;
+                freecam_refresh_cursor(hwnd);
+            }
+            let mut pos = windows_sys::Win32::Foundation::POINT::default();
+            // SAFETY: valid pointer to initialized POINT.
+            if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pos) } != 0 {
+                if let Some((ax, ay)) = st.mouse_anchor {
+                    let dx = pos.x - ax;
+                    let dy = pos.y - ay;
+                    if dx != 0 || dy != 0 {
+                        st.yaw += (dx as f32) * mouse_sens;
+                        st.pitch -= (dy as f32) * mouse_sens;
+                        st.mouse_anchor = freecam_recenter_cursor(cx, cy);
+                    }
+                } else {
+                    st.mouse_anchor = freecam_recenter_cursor(cx, cy);
+                }
+            }
+        } else {
+            st.mouse_anchor = None;
+            if st.cursor_hidden {
+                st.cursor_hidden = false;
+                if let Some(hwnd) = fg_hwnd {
+                    freecam_refresh_cursor(hwnd);
+                }
+            }
+        }
+
+        // Process flight keys when the F1 drawer is closed or Move passthrough is ON,
+        // so menu navigation and search boxes never fight with Free-Cam movement.
+        if (!menu_open || feed::menu_passthrough()) && fg_hwnd.is_some() {
+            let rot_speed = 1.65_f32 * if slow_look { 0.35 } else { 1.0 };
+            if key_down(VK_LEFT) || key_down(0x4A) {
+                st.yaw -= rot_speed * dt;
+            }
+            if key_down(VK_RIGHT) || key_down(0x4C) {
+                st.yaw += rot_speed * dt;
+            }
+            if key_down(VK_UP) || key_down(0x49) {
+                st.pitch += rot_speed * dt;
+            }
+            if key_down(VK_DOWN) || key_down(0x4B) {
+                st.pitch -= rot_speed * dt;
+            }
+            st.pitch = st.pitch.clamp(-1.48, 1.48);
+
+            let (sy, cy) = st.yaw.sin_cos();
+            let (sp, cp) = st.pitch.sin_cos();
+            let fwd = [cp * sy, cp * cy, sp];
+            let right = [cy, -sy, 0.0];
+
+            let mut speed = feed::freecam_speed();
+            if key_down(VK_SHIFT) {
+                speed *= 4.0;
+            } else if slow_look {
+                speed *= 0.2;
+            }
+            let step = speed * dt;
+
+            if key_down(0x57) {
+                // W
+                st.pos[0] += fwd[0] * step;
+                st.pos[1] += fwd[1] * step;
+                st.pos[2] += fwd[2] * step;
+            }
+            if key_down(0x53) {
+                // S
+                st.pos[0] -= fwd[0] * step;
+                st.pos[1] -= fwd[1] * step;
+                st.pos[2] -= fwd[2] * step;
+            }
+            if key_down(0x44) {
+                // D
+                st.pos[0] += right[0] * step;
+                st.pos[1] += right[1] * step;
+            }
+            if key_down(0x41) {
+                // A
+                st.pos[0] -= right[0] * step;
+                st.pos[1] -= right[1] * step;
+            }
+            if key_down(0x45) || key_down(VK_SPACE) {
+                // E / Space
+                st.pos[2] += step;
+            }
+            if key_down(0x51) || key_down(VK_CONTROL) {
+                // Q / Ctrl
+                st.pos[2] -= step;
+            }
+        }
+
+        let (sy, cy) = st.yaw.sin_cos();
+        let (sp, cp) = st.pitch.sin_cos();
+        let right = [cy, -sy, 0.0, 0.0];
+        let fwd = [cp * sy, cp * cy, sp, 0.0];
+        let up = [-sp * sy, -sp * cy, cp, 0.0];
+
+        let [wx, wy, wz] = st.pos;
+        let sec_x = (wx / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let sec_y = (wy / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let loc_x = wx - f32::from(sec_x) * 32.0;
+        let loc_y = wy - f32::from(sec_y) * 32.0;
+        let w_bits = u32::from(sec_x as u16) | (u32::from(sec_y as u16) << 16);
+        let pos = [loc_x, loc_y, wz, f32::from_bits(w_bits)];
+
+        // SAFETY: `cam_frame[0x00..0x40]` is the verified 4x4 camera basis & sector position.
+        unsafe {
+            let dst = cam_frame as *mut [f32; 4];
+            std::ptr::write_volatile(dst.add(0), right);
+            std::ptr::write_volatile(dst.add(1), fwd);
+            std::ptr::write_volatile(dst.add(2), up);
+            std::ptr::write_volatile(dst.add(3), pos);
+        }
+        feed::set_freecam_pos(st.pos);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Live Tunable Manager (`DAT_14875b708` + RAGE `parStructure` Reflection)
+// ---------------------------------------------------------------------------
+
+/// Remembers each discovered `(obj_ptr, offset)` original value so Reset Field
+/// and Reset Group always restore the exact initial value from the game's data.
+static TUNABLE_ORIGINALS: OnceLock<Mutex<HashMap<(usize, u32), TunableValue>>> = OnceLock::new();
+
+fn tunable_originals() -> &'static Mutex<HashMap<(usize, u32), TunableValue>> {
+    TUNABLE_ORIGINALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tunable_value_size(val: &TunableValue) -> u32 {
+    match val {
+        TunableValue::Bool(_) | TunableValue::I8(_) | TunableValue::U8(_) => 1,
+        TunableValue::I16(_) | TunableValue::U16(_) => 2,
+        TunableValue::I32(_) | TunableValue::U32(_) | TunableValue::F32(_) => 4,
+        TunableValue::I64(_) | TunableValue::U64(_) | TunableValue::F64(_) | TunableValue::Vec2(_) => 8,
+        TunableValue::Vec3(_) => 12,
+        TunableValue::Vec4(_) => 16,
+    }
+}
+
+fn read_tunable_value(obj: usize, offset: u32, struct_size: u32, mtype: u8) -> Option<TunableValue> {
+    let addr = obj.checked_add(offset as usize)?;
+    let fits = |n: u32| offset.checked_add(n).is_some_and(|end| end <= struct_size);
+    match mtype {
+        0 if fits(1) => Some(TunableValue::Bool(peek(addr, 1)? != 0)),
+        1 if fits(1) => Some(TunableValue::I8(peek(addr, 1)? as u8 as i8)),
+        2 if fits(1) => Some(TunableValue::U8(peek(addr, 1)? as u8)),
+        3 if fits(2) => Some(TunableValue::I16(peek(addr, 2)? as u16 as i16)),
+        4 if fits(2) => Some(TunableValue::U16(peek(addr, 2)? as u16)),
+        5 if fits(4) => Some(TunableValue::I32(peek(addr, 4)? as u32 as i32)),
+        6 if fits(4) => Some(TunableValue::U32(peek(addr, 4)? as u32)),
+        7 if fits(4) => {
+            let v = f32::from_bits(peek(addr, 4)? as u32);
+            v.is_finite().then_some(TunableValue::F32(v))
+        }
+        28 if fits(8) => Some(TunableValue::I64(peek(addr, 8)? as i64)),
+        29 if fits(8) => Some(TunableValue::U64(peek(addr, 8)?)),
+        31 if fits(8) => {
+            let v = f64::from_bits(peek(addr, 8)?);
+            v.is_finite().then_some(TunableValue::F64(v))
+        }
+        8 | 19 | 35 if fits(8) => {
+            let x = f32::from_bits(peek(addr, 4)? as u32);
+            let y = f32::from_bits(peek(addr + 4, 4)? as u32);
+            (x.is_finite() && y.is_finite()).then_some(TunableValue::Vec2([x, y]))
+        }
+        9 | 20 | 36 | 40 if fits(12) => {
+            let x = f32::from_bits(peek(addr, 4)? as u32);
+            let y = f32::from_bits(peek(addr + 4, 4)? as u32);
+            let z = f32::from_bits(peek(addr + 8, 4)? as u32);
+            (x.is_finite() && y.is_finite() && z.is_finite()).then_some(TunableValue::Vec3([x, y, z]))
+        }
+        10 | 21 | 37 if fits(16) => {
+            let x = f32::from_bits(peek(addr, 4)? as u32);
+            let y = f32::from_bits(peek(addr + 4, 4)? as u32);
+            let z = f32::from_bits(peek(addr + 8, 4)? as u32);
+            let w = f32::from_bits(peek(addr + 12, 4)? as u32);
+            (x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()).then_some(TunableValue::Vec4([x, y, z, w]))
+        }
+        _ => None,
+    }
+}
+
+unsafe fn write_tunable_value(addr: usize, value: &TunableValue) {
+    // SAFETY: caller verified `obj` is registered in `DAT_14875b708` and `offset + size <= struct_size`.
+    unsafe {
+        match *value {
+            TunableValue::Bool(v) => std::ptr::write_volatile(addr as *mut u8, u8::from(v)),
+            TunableValue::I8(v) => std::ptr::write_volatile(addr as *mut i8, v),
+            TunableValue::U8(v) => std::ptr::write_volatile(addr as *mut u8, v),
+            TunableValue::I16(v) => std::ptr::write_volatile(addr as *mut i16, v),
+            TunableValue::U16(v) => std::ptr::write_volatile(addr as *mut u16, v),
+            TunableValue::I32(v) => std::ptr::write_volatile(addr as *mut i32, v),
+            TunableValue::U32(v) => std::ptr::write_volatile(addr as *mut u32, v),
+            TunableValue::I64(v) => std::ptr::write_volatile(addr as *mut i64, v),
+            TunableValue::U64(v) => std::ptr::write_volatile(addr as *mut u64, v),
+            TunableValue::F32(v) => std::ptr::write_volatile(addr as *mut f32, v),
+            TunableValue::F64(v) => std::ptr::write_volatile(addr as *mut f64, v),
+            TunableValue::Vec2(v) => {
+                std::ptr::write_volatile(addr as *mut f32, v[0]);
+                std::ptr::write_volatile((addr + 4) as *mut f32, v[1]);
+            }
+            TunableValue::Vec3(v) => {
+                std::ptr::write_volatile(addr as *mut f32, v[0]);
+                std::ptr::write_volatile((addr + 4) as *mut f32, v[1]);
+                std::ptr::write_volatile((addr + 8) as *mut f32, v[2]);
+            }
+            TunableValue::Vec4(v) => {
+                std::ptr::write_volatile(addr as *mut f32, v[0]);
+                std::ptr::write_volatile((addr + 4) as *mut f32, v[1]);
+                std::ptr::write_volatile((addr + 8) as *mut f32, v[2]);
+                std::ptr::write_volatile((addr + 12) as *mut f32, v[3]);
+            }
+        }
+    }
+}
+
+/// Cached identifier matches harvested once at runtime from the loaded title image's `.rdata`.
+static HARVESTED_TUNABLE_NAMES: OnceLock<HashMap<u32, String>> = OnceLock::new();
+
+/// Decodes a RAGE XOR-obfuscated `parStructure` / `parMember` string returned by
+/// `FUN_144da7f20` (matching `FUN_141a41050`: `len = ptr[0]`, `plain[i] = enc[i] ^ (-0x62 * (i + 1))`).
+fn decode_par_obf_name(ptr: usize) -> Option<String> {
+    if ptr == 0 {
+        return None;
+    }
+    let len = peek(ptr, 1)? as usize;
+    if len == 0 || len > 128 {
+        return None;
+    }
+    let enc = read(ptr + 1, len)?;
+    let mut out = Vec::with_capacity(len);
+    let mut key: u8 = 0;
+    for b in enc {
+        key = key.wrapping_sub(0x62);
+        let ch = b ^ key;
+        if !(0x20..=0x7e).contains(&ch) {
+            return None;
+        }
+        out.push(ch);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Scans read-only non-executable PE sections of the loaded title image once at runtime
+/// for identifier tokens `[A-Za-z_][A-Za-z0-9_]{2,63}` whose literal or lowercase JOAAT-32
+/// hash matches any tunable field/object hash in `needed`.
+fn harvest_image_identifiers(base: usize, needed: &HashSet<u32>) -> HashMap<u32, String> {
+    let mut found = HashMap::new();
+    if needed.is_empty() {
+        return found;
+    }
+    // Parse DOS + PE64 section headers via safe `peek`.
+    if peek(base, 2) != Some(0x5a4d) {
+        return found;
+    }
+    let e_lfanew = peek(base + 0x3c, 4).unwrap_or(0) as usize;
+    if e_lfanew == 0 || e_lfanew > 0x4000 || peek(base + e_lfanew, 4) != Some(0x0000_4550) {
+        return found;
+    }
+    let num_sections = (peek(base + e_lfanew + 6, 2).unwrap_or(0) as usize).min(32);
+    let opt_hdr_size = peek(base + e_lfanew + 20, 2).unwrap_or(0) as usize;
+    let sec_table = base + e_lfanew + 24 + opt_hdr_size;
+
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+    const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+    const CHUNK: usize = 64 * 1024;
+
+    let mut consider = |tok: &str| {
+        if tok.len() < 3 || tok.len() > 64 {
+            return;
+        }
+        let h_lit = feed::joaat_literal(tok);
+        if needed.contains(&h_lit) {
+            found.entry(h_lit).or_insert_with(|| tok.to_owned());
+        }
+        let h_low = feed::joaat_lower(tok);
+        if needed.contains(&h_low) {
+            found.entry(h_low).or_insert_with(|| tok.to_owned());
+        }
+        // RAGE `parMember` names often omit a leading `m_` / `ms_` / `sm_` prefix.
+        if let Some(stripped) = tok.strip_prefix("m_").or_else(|| tok.strip_prefix("ms_")).or_else(|| tok.strip_prefix("sm_"))
+            && stripped.len() >= 3
+        {
+            let hs_lit = feed::joaat_literal(stripped);
+            if needed.contains(&hs_lit) {
+                found.entry(hs_lit).or_insert_with(|| stripped.to_owned());
+            }
+            let hs_low = feed::joaat_lower(stripped);
+            if needed.contains(&hs_low) {
+                found.entry(hs_low).or_insert_with(|| stripped.to_owned());
+            }
+        }
+    };
+
+    for si in 0..num_sections {
+        let sh = sec_table + si * 40;
+        let chars = peek(sh + 36, 4).unwrap_or(0) as u32;
+        if (chars & IMAGE_SCN_MEM_READ) == 0 || (chars & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) != 0 {
+            continue;
+        }
+        let va = peek(sh + 12, 4).unwrap_or(0) as usize;
+        let vsize = (peek(sh + 8, 4).unwrap_or(0) as usize).min(64 * 1024 * 1024);
+        if va == 0 || vsize == 0 {
+            continue;
+        }
+
+        let mut off = 0usize;
+        while off < vsize {
+            let len = (vsize - off).min(CHUNK);
+            if let Some(buf) = read(base + va + off, len) {
+                let mut i = 0usize;
+                while i < buf.len() {
+                    let b = buf[i];
+                    if b.is_ascii_alphabetic() || b == b'_' {
+                        let start = i;
+                        i += 1;
+                        while i < buf.len() && (buf[i].is_ascii_alphanumeric() || buf[i] == b'_') {
+                            i += 1;
+                        }
+                        if i - start >= 3
+                            && i - start <= 64
+                            && let Ok(tok) = std::str::from_utf8(&buf[start..i])
+                        {
+                            consider(tok);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            off += len;
+        }
+    }
+    found
+}
+
+fn resolve_tunable_hash(
+    base: usize,
+    hash: u32,
+    ns_ready: bool,
+    custom: &HashMap<u32, String>,
+    harvested: &HashMap<u32, String>,
+    cache: &mut HashMap<u32, String>,
+) -> String {
+    if hash == 0 {
+        return String::new();
+    }
+    if let Some(hit) = cache.get(&hash) {
+        return hit.clone();
+    }
+    // 1. User inline renames & `tunable_names.txt` (highest priority).
+    if let Some(name) = custom.get(&hash) {
+        cache.insert(hash, name.clone());
+        return name.clone();
+    }
+    // 2. RAGE obfuscated `parStructure` / `parMember` table (`FUN_144da7f20`).
+    type FindObf = unsafe extern "system" fn(u32) -> usize;
+    let obf_ptr = unsafe { game::<FindObf>(base, PAR_FIND_OBF_NAME)(hash) };
+    if let Some(name) = decode_par_obf_name(obf_ptr) {
+        cache.insert(hash, name.clone());
+        return name;
+    }
+    // 3. RAGE live `atHashString` namespaces (`0x1e` parser, `0x00` default, `0x01` literal).
+    if ns_ready {
+        type FindNs = unsafe extern "system" fn(u32, u32) -> usize;
+        for ns in [0x1eu32, 0x00, 0x01] {
+            let ptr = unsafe { game::<FindNs>(base, AT_HASH_NS_FIND)(ns, hash) };
+            if let Some(name) = read_cstr(ptr, 128) {
+                cache.insert(hash, name.clone());
+                return name;
+            }
+        }
+    }
+    // 4. Auto-harvested identifiers from the loaded title image's `.rdata`.
+    if let Some(name) = harvested.get(&hash) {
+        cache.insert(hash, name.clone());
+        return name.clone();
+    }
+    cache.insert(hash, String::new());
+    String::new()
+}
+
+fn scan_tunables(base: usize) -> Result<String, String> {
+    let mgr = peek(base + TUNABLE_MGR, 8).unwrap_or(0) as usize;
+    if mgr == 0 {
+        return Err("Live Tunable Manager is not initialized yet.".to_owned());
+    }
+    let groups_ptr = peek(mgr, 8).unwrap_or(0) as usize;
+    let groups_count = (peek(mgr + 8, 2).unwrap_or(0) as u16).min(2048);
+    if groups_ptr == 0 || groups_count == 0 {
+        return Err("No tunable groups registered yet.".to_owned());
+    }
+
+    type GetParStruct = unsafe extern "system" fn(usize) -> usize;
+    let mut originals = tunable_originals().lock().unwrap_or_else(|e| e.into_inner());
+    let mut groups: Vec<TunableGroup> = Vec::with_capacity(groups_count as usize);
+    let mut needed_hashes: HashSet<u32> = HashSet::new();
+    let mut total_fields = 0usize;
+
+    for gi in 0..groups_count {
+        let group_ptr = peek(groups_ptr + gi as usize * 8, 8).unwrap_or(0) as usize;
+        if group_ptr == 0 {
+            continue;
+        }
+        let flag = peek(group_ptr, 4).unwrap_or(0) as u32;
+        let name_ptr = peek(group_ptr + 8, 8).unwrap_or(0) as usize;
+        let name = read_cstr(name_ptr, 128).unwrap_or_else(|| format!("Group #{gi}"));
+        let items_ptr = peek(group_ptr + 0x10, 8).unwrap_or(0) as usize;
+        let items_count = (peek(group_ptr + 0x18, 2).unwrap_or(0) as u16).min(512);
+
+        let mut fields = Vec::new();
+        if items_ptr != 0 {
+            for oi in 0..items_count {
+                let obj = peek(items_ptr + oi as usize * 8, 8).unwrap_or(0) as usize;
+                if obj == 0 {
+                    continue;
+                }
+                let obj_hash = peek(obj + 8, 4).unwrap_or(0) as u32;
+                if obj_hash != 0 {
+                    needed_hashes.insert(obj_hash);
+                }
+                // SAFETY: verified at load (`TUNABLE_GET_PAR_STRUCT` = `FUN_141068db0`).
+                let root_struct = unsafe { game::<GetParStruct>(base, TUNABLE_GET_PAR_STRUCT)(obj) };
+                if root_struct == 0 {
+                    continue;
+                }
+                let root_size = peek(root_struct + 0x70, 4).unwrap_or(0) as u32;
+                if root_size == 0 || root_size > 0x10_0000 {
+                    continue;
+                }
+
+                let mut seen_offsets: HashSet<u32> = HashSet::new();
+                let mut cur_struct = root_struct;
+                for _depth in 0..8 {
+                    if cur_struct == 0 {
+                        break;
+                    }
+                    let struct_hash = peek(cur_struct + 0x68, 4).unwrap_or(0) as u32;
+                    if struct_hash != 0 {
+                        needed_hashes.insert(struct_hash);
+                    }
+                    let members_ptr = peek(cur_struct + 0x20, 8).unwrap_or(0) as usize;
+                    let members_count = (peek(cur_struct + 0x28, 2).unwrap_or(0) as u16).min(512);
+                    if members_ptr != 0 {
+                        for mi in 0..members_count {
+                            let member = peek(members_ptr + mi as usize * 8, 8).unwrap_or(0) as usize;
+                            if member == 0 {
+                                continue;
+                            }
+                            let data = peek(member + 8, 8).unwrap_or(0) as usize;
+                            if data == 0 {
+                                continue;
+                            }
+                            let offset_u64 = peek(data + 0x10, 8).unwrap_or(u64::MAX);
+                            if offset_u64 >= u64::from(root_size) {
+                                continue;
+                            }
+                            let offset = offset_u64 as u32;
+                            if !seen_offsets.insert(offset) {
+                                continue;
+                            }
+                            let name_hash = peek(data + 0x18, 4).unwrap_or(0) as u32;
+                            if name_hash != 0 {
+                                needed_hashes.insert(name_hash);
+                            }
+                            let mtype = peek(data + 0x1c, 1).unwrap_or(0xff) as u8;
+                            let Some(value) = read_tunable_value(obj, offset, root_size, mtype) else {
+                                continue;
+                            };
+                            let original = originals.entry((obj, offset)).or_insert_with(|| value.clone()).clone();
+                            fields.push(TunableField {
+                                obj_ptr: obj,
+                                obj_index: oi,
+                                obj_hash,
+                                obj_name: String::new(),
+                                struct_hash,
+                                offset,
+                                name_hash,
+                                name: String::new(),
+                                value,
+                                original,
+                            });
+                        }
+                    }
+                    cur_struct = peek(cur_struct + 8, 8).unwrap_or(0) as usize;
+                }
+            }
+        }
+        fields.sort_by_key(|f| (f.obj_index, f.offset));
+        total_fields += fields.len();
+        groups.push(TunableGroup {
+            name,
+            flag,
+            object_count: items_count,
+            fields,
+        });
+    }
+    drop(originals);
+
+    // Resolve names via 4-layer resolver: custom/tunable_names.txt -> RAGE obfuscated
+    // parser names -> RAGE atHashString namespaces -> one-time `.rdata` identifier harvest.
+    let custom = feed::reload_custom_tunable_names();
+    let harvested = HARVESTED_TUNABLE_NAMES.get_or_init(|| harvest_image_identifiers(base, &needed_hashes));
+    let ns_ready = peek(base + AT_HASH_NS_TABLES, 8).unwrap_or(0) != 0
+        && peek(base + AT_HASH_NS_INFO, 8).unwrap_or(0) != 0;
+    let mut resolve_cache: HashMap<u32, String> = HashMap::with_capacity(needed_hashes.len());
+    let mut named_fields = 0usize;
+
+    for g in &mut groups {
+        for f in &mut g.fields {
+            f.name = resolve_tunable_hash(base, f.name_hash, ns_ready, &custom, harvested, &mut resolve_cache);
+            if !f.name.is_empty() {
+                named_fields += 1;
+            }
+            let mut oname = resolve_tunable_hash(base, f.obj_hash, ns_ready, &custom, harvested, &mut resolve_cache);
+            if oname.is_empty() {
+                oname = resolve_tunable_hash(base, f.struct_hash, ns_ready, &custom, harvested, &mut resolve_cache);
+            }
+            f.obj_name = oname;
+        }
+    }
+
+    groups.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    let n_groups = groups.len();
+    feed::publish_tunables(groups);
+    Ok(format!("Loaded {n_groups} tunable groups ({total_fields} fields, {named_fields} named)."))
+}
+
+fn apply_tunable_edits(base: usize) -> Result<String, String> {
+    let edits = feed::take_tunable_edits();
+    if edits.is_empty() {
+        return Ok("No pending tunable edits.".to_owned());
+    }
+    let mgr = peek(base + TUNABLE_MGR, 8).unwrap_or(0) as usize;
+    if mgr == 0 {
+        return Err("Live Tunable Manager is not initialized yet.".to_owned());
+    }
+    let groups_ptr = peek(mgr, 8).unwrap_or(0) as usize;
+    let groups_count = (peek(mgr + 8, 2).unwrap_or(0) as u16).min(2048);
+    if groups_ptr == 0 || groups_count == 0 {
+        return Err("No tunable groups registered.".to_owned());
+    }
+
+    // Build a verified map of every currently live object pointer -> (group_name, struct_size).
+    type GetParStruct = unsafe extern "system" fn(usize) -> usize;
+    let mut live_objs: HashMap<usize, (String, u32)> = HashMap::new();
+    for gi in 0..groups_count {
+        let group_ptr = peek(groups_ptr + gi as usize * 8, 8).unwrap_or(0) as usize;
+        if group_ptr == 0 {
+            continue;
+        }
+        let name_ptr = peek(group_ptr + 8, 8).unwrap_or(0) as usize;
+        let name = read_cstr(name_ptr, 128).unwrap_or_else(|| format!("Group #{gi}"));
+        let items_ptr = peek(group_ptr + 0x10, 8).unwrap_or(0) as usize;
+        let items_count = (peek(group_ptr + 0x18, 2).unwrap_or(0) as u16).min(512);
+        if items_ptr == 0 {
+            continue;
+        }
+        for oi in 0..items_count {
+            let obj = peek(items_ptr + oi as usize * 8, 8).unwrap_or(0) as usize;
+            if obj == 0 {
+                continue;
+            }
+            let par_struct = unsafe { game::<GetParStruct>(base, TUNABLE_GET_PAR_STRUCT)(obj) };
+            let size = if par_struct != 0 { peek(par_struct + 0x70, 4).unwrap_or(0) as u32 } else { 0 };
+            if size > 0 && size <= 0x10_0000 {
+                live_objs.insert(obj, (name.clone(), size));
+            }
+        }
+    }
+
+    let mut touched_objs: HashSet<usize> = HashSet::new();
+    let mut applied = 0usize;
+    let originals = tunable_originals().lock().unwrap_or_else(|e| e.into_inner());
+
+    for edit in edits {
+        match edit {
+            TunableEdit::SetField { obj_ptr, offset, value } => {
+                if let Some((_, size)) = live_objs.get(&obj_ptr)
+                    && offset.checked_add(tunable_value_size(&value)).is_some_and(|end| end <= *size)
+                {
+                    unsafe { write_tunable_value(obj_ptr + offset as usize, &value) };
+                    touched_objs.insert(obj_ptr);
+                    applied += 1;
+                }
+            }
+            TunableEdit::ResetGroup { group_name } => {
+                for (&(obj_ptr, offset), orig_val) in originals.iter() {
+                    if let Some((gname, size)) = live_objs.get(&obj_ptr)
+                        && *gname == group_name
+                        && offset.checked_add(tunable_value_size(orig_val)).is_some_and(|end| end <= *size)
+                    {
+                        unsafe { write_tunable_value(obj_ptr + offset as usize, orig_val) };
+                        touched_objs.insert(obj_ptr);
+                        applied += 1;
+                    }
+                }
+            }
+        }
+    }
+    drop(originals);
+
+    // Notify each modified tunable object via `vtable[1]` (`PostLoad` / `OnTunablesChanged`,
+    // matching `FUN_141b56690` — no-op `ret` on objects that don't override it).
+    type NotifyFn = unsafe extern "system" fn(usize);
+    for obj in touched_objs {
+        if let Some(vt) = peek(obj, 8).filter(|&v| v != 0)
+            && let Some(notify) = peek(vt as usize + 8, 8).filter(|&f| f != 0)
+        {
+            unsafe { std::mem::transmute::<usize, NotifyFn>(notify as usize)(obj) };
+        }
+    }
+
+    let _ = scan_tunables(base);
+    if applied == 0 {
+        Err("Tunable object is no longer live; click Refresh.".to_owned())
+    } else {
+        Ok(format!("Applied {applied} live tunable change{}.", if applied == 1 { "" } else { "s" }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1470,12 +3274,7 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
             return;
         }
         let base = BASE.load(Relaxed);
-        let warp_in = if capture.is_null() {
-            false
-        } else {
-            // SAFETY: non-null 4-byte capture copied by `COPY_U32` when queueing the spawn closure.
-            unsafe { *capture != 0 }
-        };
+        let warp_in = !capture.is_null() && unsafe { *capture } != 0;
         if let Some(id) = peek(vehicle + ENTITY_ID, 4) {
             LAST_SPAWNED_VEH_ID.store(id as u32, Relaxed);
         }
@@ -1483,7 +3282,6 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
         if let Some(flags) = peek(vehicle + ENTITY_FROZEN_BYTE, 1)
             && flags & 1 != 0
         {
-            // SAFETY: `vehicle` is a live spawned entity on the game thread and `ENTITY_FROZEN_BYTE` was just read.
             unsafe {
                 let p = (vehicle + ENTITY_FROZEN_BYTE) as *mut u8;
                 std::ptr::write_volatile(p, (flags as u8) & !1);
@@ -1494,7 +3292,6 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
             if ped != 0 {
                 type WarpSeat = unsafe extern "system" fn(usize, usize, u8, i32);
                 // Seat 0 = driver seat (verified in `FUN_144c03030` -> `FUN_144c03280`).
-                // SAFETY: `WARP_PED_INTO_VEHICLE` is byte-verified at load; `ped` and `vehicle` are live on the game thread.
                 unsafe { game::<WarpSeat>(base, WARP_PED_INTO_VEHICLE)(ped, vehicle, 0, 0) };
                 feed::cheat_outcome(
                     Cheat::SpawnVehicle { hash: 0, warp_in: true },
@@ -1528,7 +3325,6 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     }
     type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
     let mut index = NO_MODEL;
-    // SAFETY: `MODEL_LOOKUP` is byte-verified at load and `&mut index` is a valid out pointer.
     let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(hash, &mut index, 0) };
     let model_idx = index & NO_MODEL;
     if model_idx == NO_MODEL || info == 0 {
@@ -1544,12 +3340,9 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     type ReqLoad = unsafe extern "system" fn(*mut u8, u32);
     type IsLoaded = unsafe extern "system" fn(*const u8) -> u8;
     type ReleaseReq = unsafe extern "system" fn(*mut u8);
-    // SAFETY: `STREAMING_REQUEST_LOAD` is byte-verified at load; `stream_req` is a 16-byte request buffer on the stack.
     unsafe { game::<ReqLoad>(base, STREAMING_REQUEST_LOAD)(stream_req.as_mut_ptr(), model_idx) };
-    // SAFETY: `STREAMING_IS_LOADED` is byte-verified at load; `stream_req` was initialized above.
     let loaded = unsafe { game::<IsLoaded>(base, STREAMING_IS_LOADED)(stream_req.as_ptr()) } != 0;
     if !loaded {
-        // SAFETY: `STREAMING_RELEASE_REQ` is byte-verified at load; releases `stream_req` initialized above.
         unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
         return Err("Model is still streaming in — click Spawn again in a moment.".to_owned());
     }
@@ -1557,7 +3350,6 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     // Read player world position and horizontal forward direction.
     let mut player_pos = [0.0f32; 4];
     type GetPos = unsafe extern "system" fn(*mut [f32; 4]);
-    // SAFETY: `PLAYER_WORLD_POS` is byte-verified at load and writes a 4-float vector into `player_pos`.
     unsafe { game::<GetPos>(base, PLAYER_WORLD_POS)(&mut player_pos) };
 
     let mut fwd_x = peek(ped + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
@@ -1581,7 +3373,6 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     // Ground Z query (`FUN_140fdba70(x, y)`) + vehicle bbox bottom offset (`model_info + 0x38`),
     // matching script `CREATE_VEHICLE` (`FUN_144ab8920`).
     type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
-    // SAFETY: `GET_GROUND_Z` is byte-verified at load and called on the game thread.
     let ground_z = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(spawn_x, spawn_y) };
     let bbox_min_z = peek(info + 0x38, 4)
         .map(|v| f32::from_bits(v as u32))
@@ -1600,7 +3391,6 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     type DescClean2 = unsafe extern "system" fn(u64);
     type QueueSpawn = unsafe extern "system" fn(*const Closure, *const Closure, *mut u8, *const [u64; 4]) -> i32;
 
-    // SAFETY: `SPAWN_DESC_INIT` is byte-verified at load; `desc` is 16-byte aligned and 0x740 bytes wide.
     unsafe { game::<DescInit>(base, SPAWN_DESC_INIT)(desc.bytes.as_mut_ptr()) };
     desc.write_u16(0x730, 0x10);
     desc.write_u32(0x630, model_idx);
@@ -1645,18 +3435,14 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     };
     let zero_extra = [0u64; 4];
 
-    // SAFETY: `VEHFACTORY_QUEUE_SPAWN` is byte-verified at load; closures copy their captures before returning and `desc` is initialized.
     let req_id = unsafe { game::<QueueSpawn>(base, VEHFACTORY_QUEUE_SPAWN)(&on_spawn, &on_fail, desc.bytes.as_mut_ptr(), &zero_extra) };
 
     // Clean up descriptor & streaming request just like `CHEAT_SpawnVehicleByModelHash`.
     desc.write_u64(0x350, 0x16);
-    // SAFETY: `SPAWN_DESC_CLEANUP1` is byte-verified at load; offset `0x280` is within `desc.bytes` (0x740 bytes).
     unsafe { game::<DescClean1>(base, SPAWN_DESC_CLEANUP1)(desc.bytes.as_mut_ptr().add(0x280)) };
     desc.write_u64(0x158, 0x10);
     let sub_obj = u64::from_le_bytes(desc.bytes[0x130..0x138].try_into().unwrap_or_default());
-    // SAFETY: `SPAWN_DESC_CLEANUP2` is byte-verified at load; `sub_obj` is the descriptor's sub-object pointer.
     unsafe { game::<DescClean2>(base, SPAWN_DESC_CLEANUP2)(sub_obj) };
-    // SAFETY: `STREAMING_RELEASE_REQ` is byte-verified at load; releases `stream_req` initialized above.
     unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
 
     if req_id == -1 {
@@ -1713,7 +3499,6 @@ fn flip_vehicle(base: usize) -> Result<String, String> {
     if let Some(flags) = peek(vehicle + ENTITY_FROZEN_BYTE, 1)
         && flags & 1 != 0
     {
-        // SAFETY: `vehicle` is the live player vehicle on the game thread and `ENTITY_FROZEN_BYTE` was just read.
         unsafe { std::ptr::write_volatile((vehicle + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) & !1) };
     }
     Ok("Flipped vehicle upright.".to_owned())
@@ -1725,7 +3510,6 @@ fn delete_vehicle(base: usize) -> Result<String, String> {
     if vehicle == 0 {
         let last_id = LAST_SPAWNED_VEH_ID.load(Relaxed);
         if last_id != 0 {
-            // SAFETY: `RESOLVE_ENTITY_ID` is byte-verified at load and called on the game thread.
             vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
             label = "last spawned vehicle";
         }
@@ -1734,7 +3518,6 @@ fn delete_vehicle(base: usize) -> Result<String, String> {
         return Err("No current or last spawned vehicle to delete.".to_owned());
     }
     type DelEntity = unsafe extern "system" fn(usize, u8);
-    // SAFETY: `ENTITY_DELETE_DEFERRED` is byte-verified at load and called on the game thread with a live vehicle pointer.
     unsafe { game::<DelEntity>(base, ENTITY_DELETE_DEFERRED)(vehicle, 0) };
     if label == "last spawned vehicle" {
         LAST_SPAWNED_VEH_ID.store(0, Relaxed);
@@ -1747,16 +3530,191 @@ fn warp_into_last_vehicle(base: usize, ped: usize) -> Result<String, String> {
     if last_id == 0 {
         return Err("No spawned vehicle recorded yet.".to_owned());
     }
-    // SAFETY: `RESOLVE_ENTITY_ID` is byte-verified at load and called on the game thread.
     let vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
     if vehicle == 0 {
         LAST_SPAWNED_VEH_ID.store(0, Relaxed);
         return Err("Last spawned vehicle no longer exists.".to_owned());
     }
     type WarpSeat = unsafe extern "system" fn(usize, usize, u8, i32);
-    // SAFETY: `WARP_PED_INTO_VEHICLE` is byte-verified at load; `ped` and `vehicle` are live on the game thread.
     unsafe { game::<WarpSeat>(base, WARP_PED_INTO_VEHICLE)(ped, vehicle, 0, 0) };
     Ok("Seated in last spawned vehicle.".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Give Weapons (`CPedWeaponInventory::GiveWeapon` + `SET_CURRENT_PED_WEAPON`)
+// ---------------------------------------------------------------------------
+
+/// `CWeaponGiveRequest` passed to `FUN_142ee4c60` (layout verified from `FUN_142d2f810`,
+/// `FUN_14296c680`, `FUN_14192da80`, `FUN_142ee4920`, and `FUN_141819a70`).
+#[repr(C, align(16))]
+struct WeaponGiveRequest {
+    bytes: [u8; 0x90],
+}
+
+impl WeaponGiveRequest {
+    fn new(weapon_hash: u32, ammo_count: i32, equip: bool, to_storage: bool) -> Self {
+        let mut req = Self { bytes: [0u8; 0x90] };
+        // +0x28: equip_override_flag (`1` uses +0x2c), +0x2c: `1` = equip in hand, `2` = holster/equip on body.
+        if to_storage {
+            req.bytes[0x81] = 1;
+        } else {
+            req.bytes[0x28] = 1;
+            let equip_mode: u32 = if equip { 1 } else { 2 };
+            req.bytes[0x2c..0x30].copy_from_slice(&equip_mode.to_le_bytes());
+        }
+        // +0x64: base weapon hash (resolved in `DAT_14a922fc0` when preset hash at +0x60 == 0).
+        req.bytes[0x64..0x68].copy_from_slice(&weapon_hash.to_le_bytes());
+        // +0x70: grant reason hash (`FUN_14296c680`).
+        req.bytes[0x70..0x74].copy_from_slice(&GIVE_WEAPON_REASON.to_le_bytes());
+        // +0x74: ammo count (`0` for weapons without an inventory ammo item).
+        req.bytes[0x74..0x78].copy_from_slice(&ammo_count.to_le_bytes());
+        // +0x78: `INVENTORY_AUTO_SLOT` (`0xa1212100`) tells `FUN_141819a70` to resolve the slot via `FUN_142ebdc40`.
+        req.bytes[0x78..0x7c].copy_from_slice(&INVENTORY_AUTO_SLOT.to_le_bytes());
+        // +0x7c: carry-limit overflow policy (`2` = stow/replace existing slot weapon via `FUN_145d192e0`).
+        req.bytes[0x7c..0x80].copy_from_slice(&2u32.to_le_bytes());
+        req
+    }
+}
+
+/// Reads `(ammo_hash, default_clip)` from a `CWeaponMetaEntry*` in `DAT_14a922fc0`.
+fn weapon_entry_ammo_info(entry: usize) -> (u32, i32) {
+    let weapon_info = peek(entry + 0x28, 8).unwrap_or(0) as usize;
+    if weapon_info == 0 {
+        return (0, 0);
+    }
+    let inner = peek(weapon_info + 0x10, 8).unwrap_or(0) as usize;
+    let default_clip = if inner != 0 {
+        (peek(inner + 0x2f0, 4).unwrap_or(0) as u32 as i32).clamp(0, 500)
+    } else {
+        0
+    };
+    let ammo_count = peek(weapon_info + 0x118, 2).unwrap_or(0) as u16;
+    let ammo_arr = peek(weapon_info + 0x110, 8).unwrap_or(0) as usize;
+    let ammo_hash = if ammo_count > 0 && ammo_arr != 0 {
+        let first = peek(ammo_arr, 8).unwrap_or(0) as usize;
+        let meta = if first != 0 { peek(first + 0x28, 8).unwrap_or(0) as usize } else { 0 };
+        if meta != 0 { peek(meta + 0x20, 4).unwrap_or(0) as u32 } else { 0 }
+    } else {
+        0
+    };
+    (ammo_hash, default_clip)
+}
+
+/// Checks whether `ammo_hash` is a grantable inventory ammo item (mirrors `FUN_142ebdc10`).
+fn is_grantable_ammo_item(base: usize, ammo_hash: u32) -> bool {
+    if ammo_hash == 0 {
+        return false;
+    }
+    let item_db = peek(base + ITEM_DATABASE, 8).unwrap_or(0) as usize;
+    if item_db == 0 {
+        return false;
+    }
+    type ItemLookup = unsafe extern "system" fn(usize, u32) -> usize;
+    // SAFETY: verified at load (`ITEMDB_ITEM_LOOKUP` = `FUN_140b1ed80`).
+    let item = unsafe { game::<ItemLookup>(base, ITEMDB_ITEM_LOOKUP)(item_db, ammo_hash) };
+    item != 0 && peek(item + 0x18, 1).is_some_and(|flags| (flags & 1) == 0)
+}
+
+fn weapon_label_by_hash(hash: u32) -> String {
+    feed::weapons()
+        .iter()
+        .find(|w| w.hash == hash)
+        .map(|w| w.name.clone())
+        .unwrap_or_else(|| format!("{hash:#010x}"))
+}
+
+fn give_weapon(base: usize, ped: usize, hash: u32, equip: bool) -> Result<String, String> {
+    if hash == 0 {
+        return Err("Select a weapon first.".to_owned());
+    }
+    let label = weapon_label_by_hash(hash);
+    let ped_id = peek(ped + ENTITY_ID, 4).ok_or("Player ped id unreadable.")? as u32;
+
+    // SAFETY: verified at load (`PED_GET_INVENTORY` = `FUN_1404dd470`).
+    let ped_inv = unsafe { game::<EntityToComponent>(base, PED_GET_INVENTORY)(ped_id) };
+    if ped_inv == 0 {
+        return Err("Player inventory is not ready yet.".to_owned());
+    }
+    let weapon_inv = ped_inv + 0x190;
+
+    type MetaLookup = unsafe extern "system" fn(u32) -> usize;
+    // SAFETY: verified at load (`WEAPON_META_LOOKUP` = `FUN_140081790`).
+    let meta_entry = unsafe { game::<MetaLookup>(base, WEAPON_META_LOOKUP)(hash) };
+    if meta_entry == 0 {
+        return Err(format!("{label} ({hash:#010x}) is not registered in the weapon metadata store."));
+    }
+
+    // Compute exact ammo count to grant; pass 0 for melee / non-ammo weapons so `FUN_141819a70` accepts them.
+    let (ammo_hash, default_clip) = weapon_entry_ammo_info(meta_entry);
+    let ammo_count: i32 = if is_grantable_ammo_item(base, ammo_hash) {
+        // SAFETY: verified at load (`PED_WEAPON_MGR` = `FUN_1450ab0d0`, `WEAPON_MAX_AMMO` = `FUN_14149e500`).
+        let weapon_mgr = unsafe { game::<EntityToComponent>(base, PED_WEAPON_MGR)(ped_id) };
+        let max_ammo = if weapon_mgr != 0 {
+            type MaxAmmo = unsafe extern "system" fn(usize, u32, usize) -> u32;
+            unsafe { game::<MaxAmmo>(base, WEAPON_MAX_AMMO)(weapon_mgr, ammo_hash, 0) }
+        } else {
+            0
+        };
+        if max_ammo > 0 && max_ammo <= 9999 {
+            max_ammo as i32
+        } else if default_clip > 0 {
+            default_clip.saturating_mul(4).clamp(1, 250)
+        } else {
+            25
+        }
+    } else {
+        0
+    };
+
+    let refused_id = peek(base + NO_TRANSACTION, 4).map(|v| v as u32).unwrap_or(0);
+    type GiveWeaponFn = unsafe extern "system" fn(usize, *mut u32, *mut WeaponGiveRequest, *const [u8; 0x68]);
+    let zero_cb = [0u8; 0x68];
+
+    let mut req = WeaponGiveRequest::new(hash, ammo_count, equip, false);
+    let mut tx_id = refused_id;
+    // SAFETY: verified at load (`GIVE_WEAPON_TO_INVENTORY` = `FUN_142ee4c60`), matching `FUN_142d2f810`.
+    unsafe { game::<GiveWeaponFn>(base, GIVE_WEAPON_TO_INVENTORY)(weapon_inv, &mut tx_id, &mut req, &zero_cb) };
+
+    let mut stored_fallback = false;
+    if tx_id == refused_id {
+        // Carry slots may be locked/full — retry directly into inventory/storage (`req[0x81] = 1`).
+        let mut req_store = WeaponGiveRequest::new(hash, ammo_count, false, true);
+        unsafe { game::<GiveWeaponFn>(base, GIVE_WEAPON_TO_INVENTORY)(weapon_inv, &mut tx_id, &mut req_store, &zero_cb) };
+        stored_fallback = tx_id != refused_id;
+    }
+
+    // If requested, also force-equip in right hand (handles already-owned weapons cleanly).
+    if equip {
+        type SetCurrentWeapon = unsafe extern "system" fn(usize, u32, u8, u32, u8, u8, i32);
+        // SAFETY: verified at load (`SET_CURRENT_PED_WEAPON` = `FUN_144aa2e50`, attach_point 0 = right hand).
+        unsafe { game::<SetCurrentWeapon>(base, SET_CURRENT_PED_WEAPON)(ped, hash, 1, 0, 0, 1, 0) };
+    }
+
+    tracing::info!(
+        weapon = %label,
+        hash = format_args!("{hash:#010x}"),
+        ammo_hash = format_args!("{ammo_hash:#010x}"),
+        ammo_count,
+        equip,
+        stored_fallback,
+        tx_id = format_args!("{tx_id:#x}"),
+        refused_id = format_args!("{refused_id:#x}"),
+        "title cheats: give weapon"
+    );
+
+    if tx_id == refused_id {
+        return Err(format!("Game refused {label} (inventory full or weapon restricted right now)."));
+    }
+
+    let detail = match (ammo_count > 0, equip, stored_fallback) {
+        (true, true, false) => format!("{ammo_count} ammo, equipped"),
+        (true, false, false) => format!("{ammo_count} ammo"),
+        (true, _, true) => format!("{ammo_count} ammo, added to inventory"),
+        (false, true, false) => "equipped".to_owned(),
+        (false, false, false) => "added".to_owned(),
+        (false, _, true) => "added to inventory".to_owned(),
+    };
+    Ok(format!("Gave {label} ({detail})."))
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,9 +3729,7 @@ fn current_ped_bucket(base: usize, ped: usize) -> Option<u8> {
     let model_info = peek(ped + 0x20, 8).filter(|&p| p != 0)? as usize;
     let model_hash = peek(model_info + 0x60, 8)?;
     type GetBucket = unsafe extern "system" fn(u64) -> u8;
-    // SAFETY: `PED_CLOTHING_BUCKET` is byte-verified at load and called on the game thread.
-    let bucket = unsafe { game::<GetBucket>(base, PED_CLOTHING_BUCKET)(model_hash) };
-    Some(bucket & 1)
+    Some(unsafe { game::<GetBucket>(base, PED_CLOTHING_BUCKET)(model_hash) } & 1)
 }
 
 fn apply_clothing_id_now(base: usize, ped: usize, item_id: &ClothingItemId) -> bool {
@@ -1807,7 +3763,6 @@ extern "system" fn on_clothing_streamed(item_id_ptr: *const ClothingItemId) {
         if ped == 0 {
             return;
         }
-        // SAFETY: non-null 12-byte capture copied by `COPY_12_BYTES` when queueing the clothing stream closure.
         let item_id = unsafe { *item_id_ptr };
         let label = clothing_label_by_hash(item_id.0[0], false);
         let ok = apply_clothing_id_now(base, ped, &item_id);
@@ -1823,12 +3778,7 @@ extern "system" fn on_clothing_streamed(item_id_ptr: *const ClothingItemId) {
 
 extern "system" fn on_clothing_stream_failed(item_id_ptr: *const ClothingItemId) {
     let _ = std::panic::catch_unwind(|| {
-        let hash = if item_id_ptr.is_null() {
-            0
-        } else {
-            // SAFETY: non-null 12-byte capture copied by `COPY_12_BYTES` when queueing the clothing stream closure.
-            unsafe { (*item_id_ptr).0[0] }
-        };
+        let hash = if item_id_ptr.is_null() { 0 } else { unsafe { (*item_id_ptr).0[0] } };
         let label = clothing_label_by_hash(hash, false);
         feed::cheat_outcome(
             Cheat::EquipClothing { hash, is_outfit: false },
@@ -1853,7 +3803,6 @@ fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result
     }
 
     type IsLoaded = unsafe extern "system" fn(*const ClothingItemId) -> u8;
-    // SAFETY: `CLOTHING_IS_LOADED` is byte-verified at load and `item_id` was initialized by `CLOTHING_BUILD_ID`.
     let loaded = unsafe { game::<IsLoaded>(base, CLOTHING_IS_LOADED)(&item_id) } != 0;
     if loaded {
         if apply_clothing_id_now(base, ped, &item_id) {
@@ -1878,7 +3827,6 @@ fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result
     let mut out_id = ClothingItemId([0; 3]);
     let zero_ctx = [0u64; 2];
     type StreamAsync = unsafe extern "system" fn(*mut ClothingItemId, *const ClothingItemId, u32, *const [u64; 2], *const Closure, *const Closure);
-    // SAFETY: `CLOTHING_STREAM_ASYNC` is byte-verified at load; closures copy their 12-byte captures before returning.
     unsafe { game::<StreamAsync>(base, CLOTHING_STREAM_ASYNC)(&mut out_id, &item_id, 6, &zero_ctx, &on_ok, &on_fail) };
     if out_id.0[0] == 0 {
         return Err(format!("Game could not queue streaming for {label}."));
@@ -1894,12 +3842,10 @@ fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Resul
     let ped_id = peek(ped + ENTITY_ID, 4).ok_or("Player ped id unreadable.")? as u32;
     if is_outfit {
         type RemoveOutfit = unsafe extern "system" fn(u32, u32);
-        // SAFETY: `CLOTHING_REMOVE_OUTFIT` is byte-verified at load and called on the game thread with the player's ped id.
         unsafe { game::<RemoveOutfit>(base, CLOTHING_REMOVE_OUTFIT)(ped_id, hash) };
         Ok(format!("Removed outfit {label}."))
     } else {
         type RemoveItem = unsafe extern "system" fn(u32, u32, u32);
-        // SAFETY: `CLOTHING_REMOVE_ITEM` is byte-verified at load and called on the game thread with the player's ped id.
         unsafe { game::<RemoveItem>(base, CLOTHING_REMOVE_ITEM)(ped_id, hash, 0) };
         Ok(format!("Removed {label}."))
     }
@@ -1911,14 +3857,15 @@ fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Resul
 
 fn refresh_all_catalogs(base: usize, manual: bool) -> String {
     let veh_count = refresh_vehicle_catalog(base);
+    let weap_count = refresh_weapon_catalog(base);
     let weather_count = refresh_weather_catalog(base);
     let (outfit_count, item_count) = refresh_clothing_catalog(base);
-    if veh_count > FALLBACK_VEHICLES.len() && weather_count > 0 && (outfit_count > 0 || item_count > 0 || manual) {
+    if veh_count > FALLBACK_VEHICLES.len() && weap_count > 0 && weather_count > 0 && (outfit_count > 0 || item_count > 0 || manual) {
         CATALOGS_LOADED.store(true, Relaxed);
         sync_ticking();
     }
-    tracing::info!(veh_count, weather_count, outfit_count, item_count, "title cheats: refreshed live catalogs");
-    format!("Loaded {veh_count} vehicles, {weather_count} weathers, {outfit_count} outfits, {item_count} clothing items.")
+    tracing::info!(veh_count, weap_count, weather_count, outfit_count, item_count, "title cheats: refreshed live catalogs");
+    format!("Loaded {veh_count} vehicles, {weap_count} weapons, {weather_count} weathers, {outfit_count} outfits, {item_count} clothing items.")
 }
 
 /// Resolves the RAGE `eVehicleClass` byte (`*(u8*)(CVehicleModelInfo + 0x3da) & 0x1f`,
@@ -1977,8 +3924,8 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
         {
             type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
             let mut seen = std::collections::HashSet::with_capacity(store_count);
-            for chunk in raw_offsets.as_chunks::<4>().0 {
-                let off = u32::from_le_bytes(*chunk) as usize;
+            for chunk in raw_offsets.chunks_exact(4) {
+                let off = u32::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
                 if off == 0 {
                     continue;
                 }
@@ -1994,7 +3941,6 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
                 }
                 // Look up `CVehicleModelInfo*` in the live model hash table.
                 let mut idx = NO_MODEL;
-                // SAFETY: `MODEL_LOOKUP` is byte-verified at load and `&mut idx` is a valid out pointer.
                 let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(model_hash, &mut idx, 0) };
                 if (idx & NO_MODEL) == NO_MODEL || info == 0 {
                     continue;
@@ -2111,6 +4057,155 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
     n
 }
 
+fn resolve_weapon_category_hash(base: usize, item_db: &ItemDbIndex, hash: u32) -> Option<String> {
+    if hash == 0 {
+        return None;
+    }
+    item_db
+        .display_name(base, hash)
+        .or_else(|| localized_string(base, hash))
+        .or_else(|| known_weapon_category_label(hash).map(str::to_owned))
+}
+
+fn disambiguate_weapon_names(entries: &mut [WeaponEntry]) {
+    let mut totals: HashMap<(String, String), usize> = HashMap::new();
+    for e in entries.iter() {
+        *totals.entry((e.category.to_ascii_lowercase(), e.name.to_ascii_lowercase())).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
+    for e in entries.iter_mut() {
+        let key = (e.category.to_ascii_lowercase(), e.name.to_ascii_lowercase());
+        if totals.get(&key).copied().unwrap_or(0) > 1 {
+            let n = seen.entry(key).or_insert(0);
+            *n += 1;
+            if *n > 1 {
+                e.name = format!("{} ({n})", e.name);
+            }
+        }
+    }
+}
+
+fn refresh_weapon_catalog(base: usize) -> usize {
+    let mut localized_out: Vec<WeaponEntry> = Vec::new();
+    let mut fallback_out: Vec<WeaponEntry> = Vec::new();
+    let store = peek(base + WEAPONMETA_STORE, 8).unwrap_or(0) as usize;
+    let pool_base = peek(base + METADATA_POOL_BASE, 8).unwrap_or(0) as usize;
+    let item_db = ItemDbIndex::load(base);
+    let catalog = WardrobeCatalogMap::load(base, &item_db, None);
+
+    let mut store_count = 0usize;
+    let mut valid_entries = 0usize;
+    let mut in_itemdb = 0usize;
+    let mut samples: Vec<String> = Vec::new();
+
+    if store != 0 && pool_base != 0 {
+        store_count = (peek(store + 0x14, 4).unwrap_or(0) as usize).min(4096);
+        let offsets_ptr = peek(store + 0x18, 8).unwrap_or(0) as usize;
+        if store_count > 0 && offsets_ptr != 0
+            && let Some(raw_offsets) = read(offsets_ptr, store_count * 4)
+        {
+            let mut seen = HashSet::with_capacity(store_count);
+            for chunk in raw_offsets.chunks_exact(4) {
+                let off = u32::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
+                if off == 0 {
+                    continue;
+                }
+                let entry = pool_base.wrapping_add(off);
+                let Some(header) = read(entry, 0x30) else { continue };
+                if header[0x19] != 1 {
+                    continue;
+                }
+                valid_entries += 1;
+                let hash = u32::from_le_bytes(header[0x20..0x24].try_into().unwrap_or_default());
+                let weapon_info = u64::from_le_bytes(header[0x28..0x30].try_into().unwrap_or_default()) as usize;
+                if hash == 0 || weapon_info == 0 || !seen.insert(hash) {
+                    continue;
+                }
+                // `FUN_141819a70` requires `FUN_140b1ed80(DAT_14abb75a0, hash) != 0`; filtering by
+                // `CItemDatabase` cleanly drops non-player vehicle/animal/internal weapon entries.
+                let Some(&(item_cat, item_group)) = item_db.item_cats.get(&hash) else {
+                    continue;
+                };
+                in_itemdb += 1;
+
+                let (ammo_hash, _) = weapon_entry_ammo_info(entry);
+                let has_ammo = ammo_hash != 0;
+                let inner = peek(weapon_info + 0x10, 8).unwrap_or(0) as usize;
+                let (winfo_group, equip_slot) = if inner != 0 {
+                    (
+                        peek(inner + 0x20, 4).unwrap_or(0) as u32,
+                        peek(inner + 0x30, 4).unwrap_or(0) as u32 as i32,
+                    )
+                } else {
+                    (0, 0)
+                };
+
+                let category = catalog
+                    .item_categories
+                    .get(&hash)
+                    .cloned()
+                    .or_else(|| resolve_weapon_category_hash(base, &item_db, item_group))
+                    .or_else(|| resolve_weapon_category_hash(base, &item_db, item_cat))
+                    .or_else(|| resolve_weapon_category_hash(base, &item_db, winfo_group))
+                    .unwrap_or_else(|| match equip_slot {
+                        1 => "Sidearms".to_owned(),
+                        2 => "Longarms".to_owned(),
+                        3 => if has_ammo { "Throwables".to_owned() } else { "Melee".to_owned() },
+                        _ => if has_ammo { "Firearms".to_owned() } else { "Other".to_owned() },
+                    });
+
+                let loc_name = item_db.display_name(base, hash).or_else(|| localized_string(base, hash));
+                if let Some(name) = loc_name {
+                    if samples.len() < 6 {
+                        samples.push(format!(
+                            "{hash:#010x}={name:?}[{category}] (slot={equip_slot} grp={winfo_group:#x} icat={item_cat:#x} igrp={item_group:#x} ammo={ammo_hash:#x})"
+                        ));
+                    }
+                    localized_out.push(WeaponEntry {
+                        hash,
+                        name,
+                        category,
+                        has_ammo,
+                    });
+                } else if fallback_out.len() < 512 {
+                    fallback_out.push(WeaponEntry {
+                        hash,
+                        name: format!("{category} #{:03} ({hash:#010x})", fallback_out.len() + 1),
+                        category,
+                        has_ammo,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut out = if !localized_out.is_empty() { localized_out } else { fallback_out };
+    out.sort_by(|a, b| {
+        a.category
+            .to_ascii_lowercase()
+            .cmp(&b.category.to_ascii_lowercase())
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
+    disambiguate_weapon_names(&mut out);
+
+    let cats: std::collections::BTreeSet<&str> = out.iter().map(|w| w.category.as_str()).collect();
+    tracing::info!(
+        store = format_args!("{store:#x}"),
+        store_count,
+        valid_entries,
+        in_itemdb,
+        published = out.len(),
+        categories = ?cats,
+        samples = %samples.join(" | "),
+        "title cheats: weapon metadata scan"
+    );
+
+    let n = out.len();
+    feed::publish_weapons(out);
+    n
+}
+
 fn refresh_weather_catalog(base: usize) -> usize {
     let count = (peek(base + WEATHER_COUNT, 4).unwrap_or(0) as usize).min(128);
     let table = peek(base + WEATHER_TABLE, 8).unwrap_or(0) as usize;
@@ -2171,7 +4266,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(item_ptr, item_count * 0x68)
         {
             idx.item_cats.reserve(item_count);
-            for e in raw.as_chunks::<0x68>().0 {
+            for e in raw.chunks_exact(0x68) {
                 let key = u32_at(e, 0x00);
                 if key != 0 {
                     idx.item_cats.insert(key, (u32_at(e, 0x14), u32_at(e, 0x18)));
@@ -2186,7 +4281,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(bundle_ptr, bundle_count * 0x20)
         {
             idx.bundle_ui_keys.reserve(bundle_count);
-            for e in raw.as_chunks::<0x20>().0 {
+            for e in raw.chunks_exact(0x20) {
                 let key = u32_at(e, 0x00);
                 let ui_key = u32_at(e, 0x08);
                 if key != 0 && ui_key != 0 {
@@ -2202,7 +4297,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(ui_ptr, ui_count * 0x30)
         {
             idx.item_ui.reserve(ui_count);
-            for e in raw.as_chunks::<0x30>().0 {
+            for e in raw.chunks_exact(0x30) {
                 let key = u32_at(e, 0x00);
                 if key != 0 {
                     idx.item_ui.insert(key, (u32_at(e, 0x08), u64_at(e, 0x10) as usize, u16_at(e, 0x18)));
@@ -2217,7 +4312,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(bui_ptr, bui_count * 0x30)
         {
             idx.bundle_ui.reserve(bui_count);
-            for e in raw.as_chunks::<0x30>().0 {
+            for e in raw.chunks_exact(0x30) {
                 let key = u32_at(e, 0x00);
                 if key != 0 {
                     idx.bundle_ui.insert(key, (u32_at(e, 0x08), u64_at(e, 0x10) as usize, u16_at(e, 0x18)));
@@ -2238,7 +4333,7 @@ impl ItemDbIndex {
         if groups_ptr != 0 && count > 0
             && let Some(raw) = read(groups_ptr, count * 0x18)
         {
-            for g in raw.as_chunks::<0x18>().0 {
+            for g in raw.chunks_exact(0x18) {
                 let label_type = u32::from_le_bytes(g[0x00..0x04].try_into().unwrap_or_default());
                 let hashes_ptr = u64::from_le_bytes(g[0x08..0x10].try_into().unwrap_or_default()) as usize;
                 let hash_count = u16::from_le_bytes(g[0x10..0x12].try_into().unwrap_or_default());
@@ -2374,8 +4469,8 @@ impl WardrobeCatalogMap {
             if children_ptr != 0 && children_count > 0
                 && let Some(raw_children) = read(children_ptr, children_count * 8)
             {
-                for chunk in raw_children.as_chunks::<8>().0 {
-                    let node_ptr = u64::from_le_bytes(*chunk) as usize;
+                for chunk in raw_children.chunks_exact(8) {
+                    let node_ptr = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
                     Self::walk_node(
                         base,
                         item_db,
@@ -2407,7 +4502,7 @@ impl WardrobeCatalogMap {
             return;
         }
         let Some(raw) = read(items_ptr, items_count * 0x18) else { return };
-        for chunk in raw.as_chunks::<0x18>().0 {
+        for chunk in raw.chunks_exact(0x18) {
             let item_hash = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default());
             if item_hash == 0 {
                 continue;
@@ -2465,8 +4560,8 @@ impl WardrobeCatalogMap {
         if sub_ptr != 0 && sub_count > 0
             && let Some(raw_sub) = read(sub_ptr, sub_count * 8)
         {
-            for chunk in raw_sub.as_chunks::<8>().0 {
-                let child = u64::from_le_bytes(*chunk) as usize;
+            for chunk in raw_sub.chunks_exact(8) {
+                let child = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
                 Self::walk_node(
                     base,
                     item_db,
@@ -2564,7 +4659,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
         {
             total_outfits = count;
             let mut seen = std::collections::HashSet::with_capacity(count);
-            for chunk in raw.as_chunks::<0x50>().0 {
+            for chunk in raw.chunks_exact(0x50) {
                 let hash = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default());
                 if hash == 0 || !seen.insert(hash) || filter_opposite_gender(hash) {
                     continue;
@@ -2617,7 +4712,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
             // `parent_hash` whenever `entry + 0x18 == 0` (matching `FUN_143e4ada0`).
             let mut hierarchy: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::with_capacity(count);
             let mut ordered_hashes: Vec<u32> = Vec::with_capacity(count);
-            for chunk in raw.as_chunks::<0x58>().0 {
+            for chunk in raw.chunks_exact(0x58) {
                 let hash = u32::from_le_bytes(chunk[0x00..0x04].try_into().unwrap_or_default());
                 if hash == 0 {
                     continue;
@@ -2767,7 +4862,7 @@ fn cash_packages(base: usize) -> Vec<CashPackage> {
     let Some(all) = read(entries as usize, count as usize * 0x70) else { return Vec::new() };
     let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let mut out = Vec::new();
-    for entry in all.as_chunks::<0x70>().0 {
+    for entry in all.chunks_exact(0x70) {
         let id = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());
         let package = &entry[8..];
         if u16_at(package, 0x20) != 1 || u16_at(package, 0x30) != 0 || u16_at(package, 0x40) != 0 || u16_at(package, 0x50) != 0 {
@@ -2822,13 +4917,11 @@ fn add_cash(base: usize) -> Result<String, String> {
     type InventoryId = unsafe extern "system" fn(usize) -> u32;
     type CashIn = unsafe extern "system" fn(u32, u32) -> i64;
     type Grant = unsafe extern "system" fn(usize, *mut u32, *const RewardRequest, *mut u8);
-    // SAFETY: `PLAYER_INVENTORY` is byte-verified at load and called on the game thread.
     let inventory = unsafe { game::<Inventory>(base, PLAYER_INVENTORY)() };
     if inventory == 0 {
         return Err("The player has no inventory yet.".to_owned());
     }
     let id_fn = peek(inventory, 8).and_then(|vtable| peek(vtable as usize + 8, 8)).filter(|f| *f != 0).ok_or("Inventory unreadable.")?;
-    // SAFETY: `id_fn` is virtual slot `+8` of the live player inventory object on the game thread.
     let inventory_id = unsafe { std::mem::transmute::<usize, InventoryId>(id_fn as usize)(inventory) };
     let Some((package, times)) = pick_cash_package(&cash_packages(base)) else {
         return Err("No cash-only reward package available right now.".to_owned());
@@ -2837,15 +4930,7 @@ fn add_cash(base: usize) -> Result<String, String> {
     if package.area != 0 && !areas.contains(&package.area) {
         areas.push(package.area);
     }
-    let cash = || {
-        areas
-            .iter()
-            .map(|area| {
-                // SAFETY: `CASH_IN` is byte-verified at load and called on the game thread with the live inventory id.
-                unsafe { game::<CashIn>(base, CASH_IN)(inventory_id, *area) }
-            })
-            .sum::<i64>()
-    };
+    let cash = || areas.iter().map(|area| unsafe { game::<CashIn>(base, CASH_IN)(inventory_id, *area) }).sum::<i64>();
     let before = cash();
     let refused_id = peek(base + NO_TRANSACTION, 4).map(|v| v as u32);
     let request = RewardRequest {
@@ -2861,7 +4946,6 @@ fn add_cash(base: usize) -> Result<String, String> {
     for _ in 0..times {
         let mut transaction = 0u32;
         let mut flags = 0u8;
-        // SAFETY: `GRANT_REWARD` is byte-verified at load; `inventory`, `&request`, and out pointers are valid on the game thread.
         unsafe { game::<Grant>(base, GRANT_REWARD)(inventory, &mut transaction, &request, &mut flags) };
         if Some(transaction) != refused_id {
             taken += 1;
@@ -2935,6 +5019,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RewardRequest, package), 0x18);
         assert_eq!(std::mem::size_of::<ClothingItemId>(), 12);
         assert_eq!(std::mem::size_of::<VehicleSpawnDesc>(), 0x740);
+        // Weapon metadata store (`FUN_140081790` reads `DAT_14a922fc0` at +0x15..+0x1c)
+        assert_eq!(target(WEAPON_META_LOOKUP, 0x18, 0x1c), WEAPONMETA_STORE);
+        assert_eq!(std::mem::size_of::<WeaponGiveRequest>(), 0x90);
     }
 
     #[test]
@@ -2963,6 +5050,19 @@ mod tests {
         assert_eq!(list[0].name, "White Tee");
         assert_eq!(list[1].name, "White Tee (2)");
         assert_eq!(list[2].name, "Blue Jeans");
+
+        let mut weapons = vec![
+            WeaponEntry { hash: 1, name: "Pistol".into(), category: "Pistols".into(), has_ammo: true },
+            WeaponEntry { hash: 2, name: "Pistol".into(), category: "Pistols".into(), has_ammo: true },
+            WeaponEntry { hash: 3, name: "Knife".into(), category: "Melee".into(), has_ammo: false },
+        ];
+        disambiguate_weapon_names(&mut weapons);
+        assert_eq!(weapons[0].name, "Pistol");
+        assert_eq!(weapons[1].name, "Pistol (2)");
+        assert_eq!(weapons[2].name, "Knife");
+        assert_eq!(known_weapon_category_label(joaat("GROUP_PISTOL")), Some("Pistols"));
+        assert_eq!(known_weapon_category_label(joaat("GROUP_SHOTGUN")), Some("Shotguns"));
+        assert_eq!(known_weapon_category_label(joaat("GROUP_MELEE")), Some("Melee"));
     }
 
     #[test]
@@ -2989,7 +5089,6 @@ mod tests {
 
     impl Fake {
         fn new() -> Fake {
-            // SAFETY: reserving a private virtual address range for the synthetic test image.
             let base = unsafe { VirtualAlloc(std::ptr::null(), SPAWN_POOL + 0x1000, MEM_RESERVE, PAGE_READWRITE) } as usize;
             assert_ne!(base, 0);
             Fake { base }
@@ -2998,7 +5097,6 @@ mod tests {
         fn write(&self, at: usize, bytes: &[u8]) {
             let start = (self.base + at) & !0xfff;
             let end = (self.base + at + bytes.len() + 0xfff) & !0xfff;
-            // SAFETY: committing pages inside `self.base`'s reservation and writing `bytes` into them.
             unsafe {
                 assert!(!VirtualAlloc(start as *const _, end - start, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + at) as *mut u8, bytes.len());
@@ -3008,7 +5106,6 @@ mod tests {
 
     impl Drop for Fake {
         fn drop(&mut self) {
-            // SAFETY: `self.base` was reserved by `VirtualAlloc` in `Fake::new` and is released once on drop.
             unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
         }
     }
@@ -3031,7 +5128,6 @@ mod tests {
             }
         }
         let n = bytes(CHECKS[0].hex).len();
-        // SAFETY: `fake.write` committed `n` writable bytes at `fake.base + RUN_IN_PHASE` with exclusive test access.
         let code = unsafe { std::slice::from_raw_parts_mut((fake.base + RUN_IN_PHASE) as *mut u8, n) };
         assert_eq!(victory_loader::redirect_code(code, fake.base + RUN_IN_PHASE, 12).unwrap(), 2);
         assert_ne!(code, &bytes(CHECKS[0].hex)[..]);
@@ -3097,5 +5193,28 @@ mod tests {
         fake.write(PLAYER_PED, &[0; 8]);
         queue(b, Cheat::ClearWanted);
         assert_eq!(feed::last_cheat_outcome(Cheat::ClearWanted).map(|d| d.0), Some(Outcome::Refused));
+    }
+
+    #[test]
+    fn obfuscated_infinite_ammo_round_trips_for_all_keys() {
+        for key in 0u8..=255 {
+            let enc_on = encode_obfuscated_inf_ammo(key, true);
+            assert!(decode_obfuscated_inf_ammo(key, enc_on), "key={key:#x} on");
+            let enc_off = encode_obfuscated_inf_ammo(key, false);
+            assert!(!decode_obfuscated_inf_ammo(key, enc_off), "key={key:#x} off");
+            // Verify `b & 1 == 0` when ON so `FUN_1414f2070` skips the vtable+0xa8 call.
+            let c = key.rotate_left(1);
+            let b_on = (enc_on ^ c).rotate_left(4).rotate_left(u32::from((c & 3) + 5));
+            assert_eq!(b_on & 1, 0, "key={key:#x} b_on={b_on:#x}");
+        }
+    }
+
+    #[test]
+    fn gravity_jump_height_scaling_preserves_launch_speed_in_low_and_zero_g() {
+        assert_eq!(gravity_jump_height_scale(-9.8), 1.0);
+        assert_eq!(gravity_jump_height_scale(-19.6), 1.0);
+        assert!((gravity_jump_height_scale(-1.62) - (9.8 / 1.62)).abs() < 1e-3);
+        assert_eq!(gravity_jump_height_scale(0.0), 120.0);
+        assert_eq!(gravity_jump_height_scale(9.8), 8.0);
     }
 }

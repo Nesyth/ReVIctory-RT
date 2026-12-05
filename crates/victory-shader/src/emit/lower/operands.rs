@@ -1800,8 +1800,8 @@ impl<'a> Lower<'a> {
         let scale = bias.map(|b| self.unary(21, b)); // 2^bias
         // The coordinates a texture has none of stay undefined (as DXIL wants).
         let mut g = vec![self.s.m.undef(self.s.t.f32); 6];
-        for (k, &coord) in cs[..spatial.min(3)].iter().enumerate() {
-            let x = self.as_int(coord);
+        for k in 0..spatial.min(3) {
+            let x = self.as_int(cs[k]);
             let [x0, x1, x2] = [base, across, down].map(|at| {
                 let r = self.read_lane(x, at);
                 self.as_float(r)

@@ -26,6 +26,7 @@
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use victory_dxil::bitcode::{Cast, Tag};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -166,6 +167,18 @@ impl<'a> Lower<'a> {
                         .read(Reg::S(code + k as u8))
                         .ok_or("an unread operand")?;
                     *w = self.i32_of(v)?;
+                }
+                let hw_op = super::host_hw_bvh();
+                if hw_op != 0 {
+                    let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                    let ray_bits = &x[1 + usize::from(wide)..];
+                    let results = self.bvh_hw(
+                        low, high, pointer, ray_bits, &ray, sort, guard, hw_op,
+                    );
+                    for (k, &r) in results.iter().enumerate() {
+                        self.write(inst, Reg::V(dst + k as u8), r, guard);
+                    }
+                    return Ok(());
                 }
                 Some(words)
             }
@@ -940,6 +953,277 @@ impl<'a> Lower<'a> {
         [zero; 4]
     }
 
+    /// Hardware BVH ray-node intersection via AMD D3D12 shader intrinsics
+    /// (`AmdExtD3DShaderIntrinsics_IntersectBvhNode`, opcode `0x22`).
+    ///
+    /// Translates the guest 64-bit node address to a 64-bit host GPU VA via a
+    /// per-lane 1-entry 64 KiB page-VA cache backed by `SLOT_MEMORY_VAS`. Bit 0
+    /// of `va_lo` (`NEXT_PAGE_CONTIGUOUS`) lets contiguous straddling 128-byte
+    /// `BOX32` nodes stay on the hardware path; unmapped nodes record a fault
+    /// in `SLOT_FAULTS` and return `NONE`/`MISS` directly; only non-contiguous
+    /// straddling `BOX32` nodes fall back to software [`Self::bvh_boxes`].
+    #[allow(clippy::too_many_arguments)]
+    fn bvh_hw(
+        &mut self,
+        low: V,
+        high: V,
+        pointer: V,
+        ray_bits: &[V],
+        ray: &Ray,
+        sort: bool,
+        guard: Option<V>,
+        opcode: u8,
+    ) -> Vec<V> {
+        use super::super::shader::{MEMORY_PAGES, SLOT_MEMORY_VAS};
+
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let two = self.s.m.i32(2);
+        let i32t = self.s.t.i32;
+        let gate = self.begin_guarded(guard);
+        let head = self.cur;
+        let (k3, k4, k5, k6, k7) = (
+            self.s.m.i32(3),
+            self.s.m.i32(4),
+            self.s.m.i32(5),
+            self.s.m.i32(6),
+            self.s.m.i32(7),
+        );
+        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let is_valid = self.s.m.cmp(head, pred::IULT, kind, k6);
+        let lookup_block = self.s.m.new_block();
+        let hw_block = self.s.m.new_block();
+        let slow_block = self.s.m.new_block();
+        let fault_block = self.s.m.new_block();
+        let straddle_box32_block = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(head, Term::CondBr(is_valid, lookup_block, join));
+
+        // Look up the 64-bit host GPU VA for this 64 KiB guest page, checking
+        // the per-lane 1-entry cache first when `bvh_va_cache_on()` is enabled.
+        self.cur = lookup_block;
+        let lc = lookup_block;
+        let (k16, k8) = (self.s.m.i32(16), self.s.m.i32(0xFF));
+        let page_lo = self.s.m.bin(lc, Bin::LShr, low, k16);
+        let page_hi = self.s.m.bin(lc, Bin::And, high, k8);
+        let page_hi = self.s.m.bin(lc, Bin::Shl, page_hi, k16);
+        let page = self.s.m.bin(lc, Bin::Or, page_lo, page_hi);
+        let last = self.s.m.i32(MEMORY_PAGES - 1);
+        let page = self
+            .s
+            .op(lc, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        self.s.m.tag(page, Tag::Clamp);
+        let (iu, both, align) = (
+            self.s.m.undef(i32t),
+            self.s.m.i8(3),
+            self.s.m.i32(4),
+        );
+
+        let (cc, va_lo, va_hi) = if super::bvh_va_cache_on() {
+            let cache_hit_block = self.s.m.new_block();
+            let cache_miss_block = self.s.m.new_block();
+            let check_block = self.s.m.new_block();
+            let cache = self.s.bvh_va_cache();
+            let p_page = self.s.m.element(lc, cache, zero);
+            let cached_page = self.s.m.load(lc, p_page);
+            let cache_hit = self.s.m.cmp(lc, pred::EQ, page, cached_page);
+            self.s
+                .m
+                .terminate(lc, Term::CondBr(cache_hit, cache_hit_block, cache_miss_block));
+
+            self.cur = cache_hit_block;
+            let hit_p_lo = self.s.m.element(cache_hit_block, cache, one);
+            let hit_p_hi = self.s.m.element(cache_hit_block, cache, two);
+            let hit_va_lo = self.s.m.load(cache_hit_block, hit_p_lo);
+            let hit_va_hi = self.s.m.load(cache_hit_block, hit_p_hi);
+            self.s.m.terminate(cache_hit_block, Term::Br(check_block));
+
+            self.cur = cache_miss_block;
+            let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
+            let va_off = self.s.m.bin(cache_miss_block, Bin::Shl, page, k3);
+            let loaded = self.s.op(
+                cache_miss_block,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[vas, va_off, iu, both, align],
+            );
+            let f_lo = self.s.m.extract(cache_miss_block, loaded, 0);
+            let miss_va_lo = self.as_int(f_lo);
+            let f_hi = self.s.m.extract(cache_miss_block, loaded, 1);
+            let miss_va_hi = self.as_int(f_hi);
+            let miss_p_page = self.s.m.element(cache_miss_block, cache, zero);
+            self.s.m.store(cache_miss_block, miss_p_page, page);
+            let miss_p_lo = self.s.m.element(cache_miss_block, cache, one);
+            self.s.m.store(cache_miss_block, miss_p_lo, miss_va_lo);
+            let miss_p_hi = self.s.m.element(cache_miss_block, cache, two);
+            self.s.m.store(cache_miss_block, miss_p_hi, miss_va_hi);
+            self.s.m.terminate(cache_miss_block, Term::Br(check_block));
+
+            self.cur = check_block;
+            let va_lo = self.s.m.phi(check_block, i32t);
+            self.s.m.set_phi(
+                va_lo,
+                vec![(hit_va_lo, cache_hit_block), (miss_va_lo, cache_miss_block)],
+            );
+            let va_hi = self.s.m.phi(check_block, i32t);
+            self.s.m.set_phi(
+                va_hi,
+                vec![(hit_va_hi, cache_hit_block), (miss_va_hi, cache_miss_block)],
+            );
+            (check_block, va_lo, va_hi)
+        } else {
+            let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
+            let va_off = self.s.m.bin(lc, Bin::Shl, page, k3);
+            let loaded = self.s.op(
+                lc,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[vas, va_off, iu, both, align],
+            );
+            let f_lo = self.s.m.extract(lc, loaded, 0);
+            let va_lo = self.as_int(f_lo);
+            let f_hi = self.s.m.extract(lc, loaded, 1);
+            let va_hi = self.as_int(f_hi);
+            (lc, va_lo, va_hi)
+        };
+
+        let mask16 = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(cc, Bin::And, low, mask16);
+        let max_hi = self.s.m.i32(MEMORY_PAGES >> 16);
+        let in_dir = self.s.m.cmp(cc, pred::IULT, high, max_hi);
+        let not1 = self.s.m.i32(!1u32);
+        let va_lo_addr = self.s.m.bin(cc, Bin::And, va_lo, not1);
+        let next_bit = self.s.m.bin(cc, Bin::And, va_lo, one);
+        let next_contig = self.s.m.cmp(cc, pred::NE, next_bit, zero);
+        let va_or = self.s.m.bin(cc, Bin::Or, va_lo_addr, va_hi);
+        let mapped = self.s.m.cmp(cc, pred::NE, va_or, zero);
+        let is_box32 = self.s.m.cmp(cc, pred::EQ, kind, k5);
+        let btrue = self.s.m.bool(true);
+        let not_contig = self.s.m.bin(cc, Bin::Xor, next_contig, btrue);
+        let need_box32_fit = self.s.m.bin(cc, Bin::And, is_box32, not_contig);
+        let last_slot = self.s.m.i32(0xFFC0);
+        let at_end = self.s.m.cmp(cc, pred::EQ, within, last_slot);
+        let straddles = self.s.m.bin(cc, Bin::And, need_box32_fit, at_end);
+        let fits_in_page = self.s.m.bin(cc, Bin::Xor, straddles, btrue);
+        let ok0 = self.s.m.bin(cc, Bin::And, mapped, in_dir);
+        let use_hw = self.s.m.bin(cc, Bin::And, ok0, fits_in_page);
+        self.s
+            .m
+            .terminate(cc, Term::CondBr(use_hw, hw_block, slow_block));
+
+        // Hardware BVH4 intersection via AMD's shader-intrinsics magic UAV.
+        self.cur = hw_block;
+        let node_lo = self.s.m.bin(hw_block, Bin::Add, va_lo_addr, within);
+        let carry_bit = self.s.m.cmp(hw_block, pred::IULT, node_lo, va_lo_addr);
+        let carry = self.s.m.cast(hw_block, Cast::ZExt, carry_bit, i32t);
+        let node_hi = self.s.m.bin(hw_block, Bin::Add, va_hi, carry);
+        let k29 = self.s.m.i32(29);
+        let sh_lo = self.s.m.bin(hw_block, Bin::LShr, node_lo, k3);
+        let hi_bits = self.s.m.bin(hw_block, Bin::Shl, node_hi, k29);
+        let ptr_lo_raw = self.s.m.bin(hw_block, Bin::Or, sh_lo, hi_bits);
+        let ptr_lo = self.s.m.bin(hw_block, Bin::Or, ptr_lo_raw, kind);
+        let ptr_hi = self.s.m.bin(hw_block, Bin::LShr, node_hi, k3);
+
+        let amd_uav = self.s.amd_ext_handle();
+        let phase0 = self.s.m.i32(0x5000_0000 | u32::from(opcode));
+        let phase1 = self.s.m.i32(0x5100_0000 | u32::from(opcode));
+        // AmdExtIntersectBvhNodeFlag: BoxSortEnable (1) | ReturnBarycentrics (2).
+        let flags_val = self.s.m.i32(u32::from(sort) | 2);
+        let args: [V; 14] = [
+            ptr_lo,
+            ptr_hi,
+            ray_bits[0],
+            ray_bits[1],
+            ray_bits[2],
+            ray_bits[3],
+            ray_bits[4],
+            ray_bits[5],
+            ray_bits[6],
+            ray_bits[7],
+            ray_bits[8],
+            ray_bits[9],
+            flags_val,
+            zero,
+        ];
+        for (idx, &val) in args.iter().enumerate() {
+            let idx_c = self.s.m.i32(idx as u32);
+            self.s.op(
+                hw_block,
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                79,
+                &[amd_uav, phase0, iu, iu, idx_c, val],
+            );
+        }
+        let mut hw_res = [zero; 4];
+        for (idx, dst_val) in hw_res.iter_mut().enumerate() {
+            let idx_c = self.s.m.i32(idx as u32);
+            *dst_val = self.s.op(
+                hw_block,
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                79,
+                &[amd_uav, phase1, iu, iu, idx_c, zero],
+            );
+        }
+        self.s.m.terminate(hw_block, Term::Br(join));
+
+        // Split `!use_hw` into `fault_block` (unmapped/out-of-directory) and
+        // `straddle_box32_block` (only non-contiguous straddling `BOX32`).
+        self.s.m.terminate(
+            slow_block,
+            Term::CondBr(ok0, straddle_box32_block, fault_block),
+        );
+
+        // Unmapped or out-of-directory node: record deferred fault (if `in_dir`)
+        // and return `NONE` (box) or `MISS` (triangle) directly.
+        self.cur = fault_block;
+        self.record_memory_fault(in_dir, page);
+        let fault_end = self.cur;
+        let pair = self.s.m.bin(fault_end, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(fault_end, pred::EQ, pair, k4);
+        let none_v = self.s.m.i32(bvh::NONE);
+        let fault_res: [V; 4] = std::array::from_fn(|k| {
+            let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+            self.s.m.select(fault_end, is_box, none_v, miss)
+        });
+        self.s.m.terminate(fault_end, Term::Br(join));
+
+        // Non-contiguous straddling `BOX32`: software box fallback.
+        self.cur = straddle_box32_block;
+        let at = self.bvh_memory(low, high, None);
+        let first_all = self.bvh_node_words(at, None, 0, 16);
+        let straddle_res = self.bvh_boxes(at, &first_all, kind, ray, sort);
+        let straddle_end = self.cur;
+        self.s.m.terminate(straddle_end, Term::Br(join));
+
+        self.cur = join;
+        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let mut results = Vec::with_capacity(4);
+        for k in 0..4 {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(
+                phi,
+                vec![
+                    (other[k], head),
+                    (hw_res[k], hw_block),
+                    (fault_res[k], fault_end),
+                    (straddle_res[k], straddle_end),
+                ],
+            );
+            results.push((phi, zero));
+        }
+        self.end_guarded(gate, &results)
+    }
+
     /// Title memory at `low`/`high` for a node's bytes: one non-uniform heap
     /// handle per node lookup (`ArenaPool 0` puts all BVH arenas in one slot,
     /// so AMD's waterfall finishes in 1 iteration without duplicating loads).
@@ -1410,7 +1694,7 @@ impl<'a> Lower<'a> {
         let verts = self.bvh_triangle_words(first_all, kind);
         let c = self.cur;
         let mut p = Vec::with_capacity(3);
-        for v in verts.as_chunks::<3>().0 {
+        for v in verts.chunks_exact(3) {
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

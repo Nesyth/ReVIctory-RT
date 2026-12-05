@@ -560,8 +560,9 @@ impl HostPipeline {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
-                    // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // table of strides, the directory and VA table of title
+                    // memory by address, its fault notes, and the AMD HW BVH
+                    // shader extension magic UAV.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_AMD_EXT
@@ -569,6 +570,7 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_MEMORY_VAS
                             || victory_shader::emit::SLOT_RT_SCENES.contains(&slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {

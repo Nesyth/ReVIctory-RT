@@ -1691,10 +1691,8 @@ fn a_frame_is_recorded_and_replayed() {
     );
     let colors: std::collections::HashSet<[u8; 4]> = without
         .picture
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
         .collect();
     assert!(colors.len() > 30, "{}", colors.len());
 

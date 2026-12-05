@@ -261,8 +261,8 @@ mod x86 {
             assert_eq!(l.model[j], model);
         }
         let mut decoded = Vec::with_capacity(x.len());
-        for x in x.as_chunks::<16>().0 {
-            let (sym, next) = rans(&l.bounds, &l.freqs, load(x));
+        for x in x.chunks_exact(16) {
+            let (sym, next) = rans(&l.bounds, &l.freqs, load(x.try_into().unwrap()));
             let (mut a, mut b) = ([0; 16], [0; 16]);
             store(&mut a, sym);
             store(&mut b, next);

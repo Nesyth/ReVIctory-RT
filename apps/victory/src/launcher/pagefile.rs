@@ -352,8 +352,8 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
     } else if sei.hProcess.is_null() {
         ApplyOutcome::Applied
     } else {
-        let mut exit_code = 1u32;
         // SAFETY: valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
+        let mut exit_code = 1u32;
         unsafe {
             WaitForSingleObject(sei.hProcess, INFINITE);
             GetExitCodeProcess(sei.hProcess, &mut exit_code);

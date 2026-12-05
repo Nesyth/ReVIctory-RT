@@ -108,7 +108,7 @@ fn render(host: &Host, (width, height): (u32, u32), passes: &mut [Pass<'_>]) -> 
         let rows = std::slice::from_raw_parts(mapped.cast::<u8>(), (pitch * height) as usize);
         let mut rgb = Vec::with_capacity((width * height * 3) as usize);
         for y in 0..height as usize {
-            for p in rows[y * pitch as usize..][..width as usize * 4].as_chunks::<4>().0 {
+            for p in rows[y * pitch as usize..][..width as usize * 4].chunks_exact(4) {
                 rgb.extend_from_slice(&p[..3]);
             }
         }

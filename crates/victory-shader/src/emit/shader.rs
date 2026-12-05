@@ -137,6 +137,11 @@ pub fn root_uav_binding(slot: u8) -> (u32, u32) {
 /// bits of the GPU address of the BVH arena pool (copy 1 of [`SLOT_MEMORY`]);
 /// [`USER_ARENA_ADDRESS`] + 1: its bits from 32 up.
 pub const USER_ARENA_ADDRESS: u32 = 0x108;
+/// The root SRV `t<SLOT_MEMORY_VAS>` in [`ROOT_CBV_SPACE`] of a shader using
+/// AMD's hardware BVH ray-node intersection (`VICTORY_HW_BVH`):
+/// [`MEMORY_PAGES`] entries of two dwords holding the 64-bit host GPU virtual
+/// address of each 64 KiB page (0 when unmapped, partial, or unaligned).
+pub const SLOT_MEMORY_VAS: u8 = 252;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -355,6 +360,8 @@ pub(crate) struct Shader {
     /// lowering adds its own dwords (exchanges, counters) on top.
     pub title_lds_dwords: u32,
     lds: Option<V>,
+    bvh_va_cache: Option<V>,
+    fault_slot: Option<V>,
     main: V,
     pub entry: usize,
 }
@@ -423,6 +430,8 @@ impl Shader {
             lds_dwords: 0,
             title_lds_dwords: 0,
             lds: None,
+            bvh_va_cache: None,
+            fault_slot: None,
             main,
             entry,
         }
@@ -438,6 +447,55 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// Per-lane 1-entry 64 KiB page-VA cache `[cached_page, cached_va_lo, cached_va_hi]`
+    /// in address space 0, created lazily on first `bvh_hw()` call and initialized
+    /// at the start of `self.entry` to `[0xFFFF_FFFF, 0, 0]`.
+    pub fn bvh_va_cache(&mut self) -> V {
+        if let Some(g) = self.bvh_va_cache {
+            return g;
+        }
+        let arr = self.m.array(3, self.t.i32);
+        let undef = self.m.undef(arr);
+        let g = self.m.private_global("bvh_va_cache", undef);
+        let e = self.entry;
+        let mark = self.m.block_len(e);
+        let (k0, k1, k2) = (self.m.i32(0), self.m.i32(1), self.m.i32(2));
+        let sentinel = self.m.i32(0xFFFF_FFFF);
+        let p0 = self.m.element(e, g, k0);
+        self.m.store(e, p0, sentinel);
+        let p1 = self.m.element(e, g, k1);
+        self.m.store(e, p1, k0);
+        let p2 = self.m.element(e, g, k2);
+        self.m.store(e, p2, k0);
+        self.m.prepend_from(e, mark);
+        self.bvh_va_cache = Some(g);
+        g
+    }
+
+    /// Per-lane deferred memory-fault page slot `[page]` in address space 0,
+    /// created lazily on the first memory/BVH fault check and initialized to
+    /// `0` at the start of `self.entry` (`0` = no unmapped non-zero page hit).
+    pub fn fault_slot(&mut self) -> V {
+        if let Some(g) = self.fault_slot {
+            return g;
+        }
+        let arr = self.m.array(1, self.t.i32);
+        let undef = self.m.undef(arr);
+        let g = self.m.private_global("fault_page", undef);
+        let e = self.entry;
+        let mark = self.m.block_len(e);
+        let zero = self.m.i32(0);
+        let p0 = self.m.element(e, g, zero);
+        self.m.store(e, p0, zero);
+        self.m.prepend_from(e, mark);
+        self.fault_slot = Some(g);
+        g
+    }
+
+    pub fn fault_slot_if_any(&self) -> Option<V> {
+        self.fault_slot
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -596,6 +654,32 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// The handle of AMD's shader-intrinsics magic UAV (`u0` in
+    /// [`AMD_EXT_SPACE`]), made in the entry block and recorded under
+    /// [`SLOT_AMD_EXT`] in `root_uavs`.
+    pub fn amd_ext_handle(&mut self) -> V {
+        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == SLOT_AMD_EXT) {
+            return h;
+        }
+        let r = self.m.i32(0);
+        let bind = [r, r, self.m.i32(AMD_EXT_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.root_uavs.push((SLOT_AMD_EXT, h));
         h
     }
 

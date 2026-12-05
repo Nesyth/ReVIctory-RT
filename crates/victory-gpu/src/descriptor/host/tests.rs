@@ -1880,3 +1880,93 @@ fn raw_layouts_are_found_or_left_alone() {
     let [a, b, c] = raw_three(twice, start, bytes);
     assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), None);
 }
+
+#[test]
+fn claim_free_runs_skips_taken_and_coalesces() {
+    let mut taken = vec![false; 140];
+    taken[0..60].fill(true);
+    taken[70..80].fill(true);
+    let (runs, claimed) = claim_free_runs_in(&mut taken, 0, 140, |i| (58..72).contains(&i) || i == 100);
+    assert_eq!(claimed, 11);
+    assert_eq!(runs, vec![(60, 10), (100, 1)]);
+    for i in 60..70 {
+        assert!(taken[i]);
+    }
+    assert!(taken[100]);
+    for (first, len) in runs {
+        taken[first..first + len].fill(false);
+    }
+    assert!(taken[59]);
+    assert!(!taken[60]);
+    assert!(taken[70]);
+    assert!(!taken[100]);
+}
+
+#[test]
+fn unpin_free_dynamic_slots_clears_released_and_preserves_live() {
+    use std::sync::atomic::Ordering;
+    let Some(host) = host() else { return };
+    let Some(heap) = HostHeap::new(false, 64) else { return };
+    let Some((buf, _)) = host.shared_buffer(4096) else { return };
+    let Some((live_buf, _)) = host.shared_buffer(4096) else { return };
+    // SAFETY: live D3D12 buffers.
+    let gpu = unsafe { buf.GetGPUVirtualAddress() };
+
+    let base = heap.dynamic(3).expect("allocate 3 dynamic slots");
+    let live_slot = heap.dynamic(1).expect("allocate 1 live dynamic slot");
+    assert!(base >= heap.count);
+    let (s0, s1, s2) = (base, base + 1, base + 2);
+
+    heap.raw_at(s0, &buf, 0, 4096);
+    heap.raw_uav_at(s1, &buf, 0, 4096);
+    heap.constant_at(s2, &buf, gpu, 256, None);
+    heap.raw_at(live_slot, &live_buf, 0, 4096);
+
+    // Before release, all 4 dynamic slots are taken so sweep must touch 0.
+    assert_eq!(heap.unpin_free_dynamic_slots(), 0);
+    assert!(!heap.kept[s0 as usize].load(Ordering::Acquire).is_null());
+    assert!(!heap.kept[live_slot as usize].load(Ordering::Acquire).is_null());
+
+    // Release only [base..base+3); keep `live_slot` allocated.
+    heap.release(base, 3);
+    let free_before = heap.free.load(Ordering::Relaxed);
+    assert_eq!(heap.unpin_free_dynamic_slots(), 3);
+    assert_eq!(heap.free.load(Ordering::Relaxed), free_before);
+
+    // Released slots are nulled and unpinned; live slot stays untouched.
+    assert!(heap.kept[s0 as usize].load(Ordering::Acquire).is_null());
+    assert!(heap.kept[s1 as usize].load(Ordering::Acquire).is_null());
+    assert!(heap.kept[s2 as usize].load(Ordering::Acquire).is_null());
+    assert!(!heap.kept[live_slot as usize].load(Ordering::Acquire).is_null());
+
+    // Second sweep is an idempotent no-op.
+    assert_eq!(heap.unpin_free_dynamic_slots(), 0);
+
+    // Drain retire queue so references drop cleanly when no GPU work is in flight.
+    crate::host::drain_retired_for_test();
+    assert_eq!(crate::host::references(&buf), 1);
+    assert!(crate::host::references(&live_buf) >= 2);
+
+    // Exercise multi-chunk (> 256) batched nulling and COM pointer dedup.
+    const WIDE: u32 = 300;
+    if let Some(wide_base) = heap.dynamic(WIDE) {
+        for off in 0..WIDE {
+            heap.constant_at(wide_base + off, &buf, gpu, 256, None);
+        }
+        assert!(crate::host::references(&buf) > WIDE);
+        heap.release(wide_base, WIDE);
+        assert_eq!(heap.unpin_free_dynamic_slots(), WIDE as usize);
+        for off in 0..WIDE {
+            let idx = (wide_base + off) as usize;
+            assert!(heap.kept[idx].load(Ordering::Acquire).is_null());
+        }
+        crate::host::drain_retired_for_test();
+        assert_eq!(crate::host::references(&buf), 1);
+    }
+    heap.release(live_slot, 1);
+    assert_eq!(heap.unpin_free_dynamic_slots(), 1);
+    crate::host::drain_retired_for_test();
+    assert_eq!(crate::host::references(&live_buf), 1);
+    // SAFETY: plain device query.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+}

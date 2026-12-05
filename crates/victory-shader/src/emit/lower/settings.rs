@@ -188,6 +188,67 @@ pub fn host_settings() -> [u32; 4] {
 pub(super) static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub(super) static HOST_HW_BVH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tells the translator that AMD hardware BVH ray-node intersection
+/// (`IAmdExtD3DShaderIntrinsics::IntersectBvhNode`) is active on this device
+/// with the given opcode (`0x22`), or `0` when unavailable.
+pub fn set_host_hw_bvh(opcode: u8) {
+    HOST_HW_BVH.store(opcode, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `VICTORY_HW_BVH` is enabled (on by default on AMD RDNA 2/3/4 GPUs;
+/// set `VICTORY_HW_BVH=0` to force software BVH emulation).
+pub fn hw_bvh_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HW_BVH")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Active AMD hardware BVH intrinsic opcode (`0x22`), or `0` when inactive.
+pub fn host_hw_bvh_opcode() -> u8 {
+    if hw_bvh_switch() {
+        HOST_HW_BVH.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// Whether AMD hardware BVH ray-node intersection is active on this host.
+pub fn host_hw_bvh_active() -> bool {
+    host_hw_bvh_opcode() != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_hw_bvh`], for its thread only (`0` = off).
+    pub(crate) static TEST_HW_BVH: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// Override for [`bvh_va_cache_on`] in unit tests.
+    pub(crate) static TEST_BVH_VA_CACHE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hardware BVH opcode active for lowering (`0` = software BVH fallback).
+pub(crate) fn host_hw_bvh() -> u8 {
+    #[cfg(test)]
+    if let Some(op) = TEST_HW_BVH.get() {
+        return op;
+    }
+    host_hw_bvh_opcode()
+}
+
+/// Whether hardware BVH lowering uses a per-lane 1-entry 64 KiB page-VA cache
+/// (`VICTORY_BVH_VA_CACHE=0` disables; on by default).
+pub fn bvh_va_cache_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BVH_VA_CACHE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_VA_CACHE").is_none_or(|v| v != "0"))
+}
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::super::rdna_float`]).

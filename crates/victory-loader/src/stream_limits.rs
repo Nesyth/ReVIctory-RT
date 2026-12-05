@@ -265,9 +265,11 @@ fn log(what: &str, offset: usize, done: Patched) {
     match done {
         Patched::Done => tracing::info!(%site, "texture streaming: the title's {what} at title+site patched"),
         Patched::Differs => {
+            println!("texture streaming: {what} not patched (another build of the title?)");
             tracing::warn!(%site, "texture streaming: {what} not patched, the title's bytes there are not the ones expected (another build?)");
         }
         Patched::Failed(why) => {
+            println!("texture streaming: {what} not patched ({why})");
             tracing::warn!(%site, why, "texture streaming: {what} not patched");
         }
     }
@@ -282,35 +284,37 @@ fn log(what: &str, offset: usize, done: Patched) {
 pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Ok(spec) = std::env::var("VICTORY_TITLE_STREAM_RING") {
         match parse_ring(&spec) {
-            None => tracing::warn!(spec, "VICTORY_TITLE_STREAM_RING: expected 16 to 64 batches"),
+            None => eprintln!("VIctory: VICTORY_TITLE_STREAM_RING={spec}: expected 16 to 64 batches"),
             Some(16) => {}
             Some(n) => {
                 // SAFETY: as the caller says.
                 let done = unsafe { apply(base, size, &RING, &ring_values(n)) };
                 log("streaming batch ring size", RING.at, done);
                 if done == Patched::Done {
-                    tracing::info!(batches = n, "texture streaming: the title's batch ring holds {n} batches (vs its own 16; VICTORY_TITLE_STREAM_RING)");
+                    println!("texture streaming: the title's batch ring holds {n} batches (its own 16)");
+                    tracing::info!(batches = n, "texture streaming: the title's batch ring made bigger (VICTORY_TITLE_STREAM_RING)");
                 }
             }
         }
     }
     if let Ok(spec) = std::env::var("VICTORY_TITLE_TEX_POOL_MB") {
         match parse_pool(&spec) {
-            None => tracing::warn!(spec, "VICTORY_TITLE_TEX_POOL_MB: expected 1024 to 6236 (MB)"),
+            None => eprintln!("VIctory: VICTORY_TITLE_TEX_POOL_MB={spec}: expected 1024 to 6236 (MB)"),
             Some(6_236) => {}
             Some(mb) => {
                 // SAFETY: as the caller says.
                 let done = unsafe { apply(base, size, &POOL, &pool_values(mb)) };
                 log("texture level pool limit", POOL.at, done);
                 if done == Patched::Done {
-                    tracing::info!(mb, "texture streaming: the title holds at most {mb} MB of texture levels (vs its own 6236; VICTORY_TITLE_TEX_POOL_MB)");
+                    println!("texture streaming: the title holds at most {mb} MB of texture levels (its own 6236)");
+                    tracing::info!(mb, "texture streaming: the title's texture level pool made smaller (VICTORY_TITLE_TEX_POOL_MB)");
                 }
             }
         }
     }
     if let Ok(spec) = std::env::var("VICTORY_TITLE_TEX_JOB_CAPS") {
         match parse_caps(&spec) {
-            None => tracing::warn!(spec, "VICTORY_TITLE_TEX_JOB_CAPS: expected 1 to 4 (times the title's caps)"),
+            None => eprintln!("VIctory: VICTORY_TITLE_TEX_JOB_CAPS={spec}: expected 1 to 4 (times the title's caps)"),
             Some(1) => {}
             Some(x) => {
                 let [pages, changes, new] = caps_values(x);
@@ -318,12 +322,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                 let done = unsafe { apply(base, size, &CAPS, &[pages, changes, new]) };
                 log("texture job list caps", CAPS.at, done);
                 if done == Patched::Done {
-                    tracing::info!(
-                        pages,
-                        changes,
-                        new,
-                        "texture streaming: job list caps raised to {pages} pages, {changes} changes, {new} new textures/frame (vs 1024, 512, 128; VICTORY_TITLE_TEX_JOB_CAPS)"
+                    println!(
+                        "texture streaming: a texture job list takes up to {pages} pages, {changes} changes and {new} new textures a frame (the title's 1024, 512, 128)"
                     );
+                    tracing::info!(pages, changes, new, "texture streaming: the title's job list caps raised (VICTORY_TITLE_TEX_JOB_CAPS)");
                 }
             }
         }

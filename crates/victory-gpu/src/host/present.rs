@@ -126,8 +126,6 @@ pub(super) struct Meter {
     pub(super) copy_stats_frames: u64,
     pub(super) drawn: u64,
     pub(super) logged: std::time::Instant,
-    /// The caption the window had, once read.
-    pub(super) caption: Option<Vec<u16>>,
 }
 
 impl Meter {
@@ -143,7 +141,6 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
-            caption: None,
         }
     }
 
@@ -284,6 +281,7 @@ impl Meter {
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
+            super::gpu_timings::line(frames);
             upq::line(frames);
             rec::line(frames);
             joints::line(frames);
@@ -356,6 +354,10 @@ impl Meter {
             let drops = crate::pipeline::take_drops();
             if !five {
                 return;
+            }
+            if super::mem_breakdown_on() {
+                crate::descriptor::views_line();
+                crate::descriptor::kept_line();
             }
                 tracing::info!(
                     target: victory_core::logging::STATS_TARGET,
@@ -547,40 +549,66 @@ impl Meter {
                     }
                 }
         });
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
+        ensure_window_title(hwnd);
+    }
+}
+
+/// Ensures the game window displays `"Revictory"` (without frame stats) without
+/// blocking the presenting thread.
+fn ensure_window_title(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    const WANT: &[u16] = &[
+        b'R' as u16, b'e' as u16, b'v' as u16, b'i' as u16, b'c' as u16,
+        b't' as u16, b'o' as u16, b'r' as u16, b'y' as u16,
+    ];
+    let mut buffer = [0u16; 64];
+    // SAFETY: reads the window's own text without sending a cross-thread message.
+    let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) }.max(0) as usize;
+    if buffer.get(..n) == Some(WANT) {
+        return;
+    }
+    // Setting the text waits for the window's thread (a title thread, which
+    // may not pump for a while), so a background thread performs it and
+    // presenting never waits.
+    static PENDING: Mutex<Option<usize>> = Mutex::new(None);
+    static SETTER: std::sync::Once = std::sync::Once::new();
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd.0 as usize);
+    SETTER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-caption".into())
+            .spawn(|| {
+                loop {
+                    let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match next {
+                        // SAFETY: a window handle and a static NUL-terminated caption.
+                        Some(hwnd) => unsafe {
+                            let _ = SetWindowTextW(HWND(hwnd as *mut _), w!("Revictory"));
+                        },
+                        None => std::thread::sleep(std::time::Duration::from_millis(100)),
                     }
-                });
-        });
+                }
+            });
+    });
+}
+
+/// Applies the embedded application icon (resource ID 1) to `hwnd` without
+/// blocking the presenting thread.
+fn apply_window_icon(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let big = load_app_icon(false);
+    let small = load_app_icon(true);
+    // SAFETY: `SendNotifyMessageW` returns immediately across threads.
+    unsafe {
+        if !big.0.is_null() {
+            let _ = SendNotifyMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big.0 as isize));
+        }
+        if !small.0.is_null() {
+            let _ = SendNotifyMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small.0 as isize));
+        }
     }
 }
 
@@ -674,12 +702,12 @@ impl Host {
             if let Some(fg) = p.dlss_fg.as_mut() {
                 fg.resizing();
             }
+            // SAFETY: no back buffer is held; every submission was waited for.
             let flags = if p.allow_tearing {
                 DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
             } else {
                 DXGI_SWAP_CHAIN_FLAG(0)
             };
-            // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
                     BUFFERS,
@@ -1083,6 +1111,8 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        apply_window_icon(hwnd);
+        ensure_window_title(hwnd);
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {

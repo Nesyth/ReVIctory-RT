@@ -130,9 +130,9 @@ pub fn text_labels(res: &[u8]) -> Option<Vec<(u32, String)>> {
     let strings: Vec<&[u8]> = pool.split(|&b| b == 0).collect();
     let table = res.get(table..table.checked_add(table_len)?)?;
     let mut labels = Vec::new();
-    for group in table.as_chunks::<{ 16 + 16 * 16 }>().0 {
+    for group in table.chunks_exact(16 + 16 * 16) {
         let (control, slots) = group.split_at(16);
-        for (i, slot) in slots.as_chunks::<16>().0.iter().enumerate() {
+        for (i, slot) in slots.chunks_exact(16).enumerate() {
             if control[i] & 0x80 != 0 {
                 continue;
             }

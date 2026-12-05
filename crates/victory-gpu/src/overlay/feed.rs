@@ -16,7 +16,7 @@
 //!   what the game did is said back ([`cheat_outcome`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
 struct Section {
@@ -189,11 +189,34 @@ pub enum Cheat {
     /// Spawn a vehicle by its 64-bit model hash, optionally warping the
     /// player straight into the driver seat.
     SpawnVehicle { hash: u64, warp_in: bool },
+    /// Give a weapon by its 32-bit weapon hash (with full ammo when applicable),
+    /// optionally equipping it straight into the player's hand.
+    GiveWeapon { hash: u32, equip: bool },
     /// Cash added to the player's inventory by the game's own reward path.
     AddCash,
     /// God mode turned on (`true`) or off: the player's health refilled on
     /// the game's update while on.
     GodMode(bool),
+    /// Infinite ammo & bottomless clip for equipped weapons and vehicle weapons.
+    InfiniteAmmo(bool),
+    /// Infinite stamina: pins the player's sprint/motion stamina on the game's update.
+    InfiniteStamina(bool),
+    /// Teleport the player (or their current vehicle) to the active map GPS waypoint.
+    TeleportWaypoint,
+    /// Global game simulation time scale (`f32::to_bits`, e.g. `0.25x` slow-mo to `3.0x` fast-forward).
+    SetTimeScale(u32),
+    /// Global world Z-gravity (`f32::to_bits`, default `-9.8`, Moon `-1.62`, Zero-G `0.0`, Reverse `+9.8`).
+    SetGravity(u32),
+    /// Instant full-map Fog-of-War reveal on pause map & minimap.
+    RevealMap(bool),
+    /// Toggle Free-Cam mode (flies camera independently via camera frame hook).
+    FreeCam(bool),
+    /// Teleport the player (or active vehicle) to the current Free-Cam position.
+    TeleportToFreeCam,
+    /// Scan all registered Live Tunable Manager groups and `parStructure` fields.
+    RefreshTunables,
+    /// Drain and apply queued live tunable edits/resets on the game thread.
+    ApplyTunableEdit,
     /// Stream (if needed) and equip a clothing item or full outfit live.
     EquipClothing { hash: u32, is_outfit: bool },
     /// Remove a clothing item or outfit from the player ped.
@@ -220,6 +243,15 @@ impl VehicleEntry {
             format!("{} {}", self.make, self.name)
         }
     }
+}
+
+/// A weapon discovered live from the game's weapon metadata store (`DAT_14a922fc0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponEntry {
+    pub hash: u32,
+    pub name: String,
+    pub category: String,
+    pub has_ammo: bool,
 }
 
 /// A weather type discovered live from `g_pWeatherTypeTable`.
@@ -259,9 +291,105 @@ pub struct ClothingCatalog {
     pub categories: Vec<String>,
 }
 
+/// A live typed value inside a RAGE `parStructure` tunable object.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TunableValue {
+    Bool(bool),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+}
+
+impl TunableValue {
+    pub fn type_tag(&self) -> &'static str {
+        match self {
+            Self::Bool(_) => "BOOL",
+            Self::I8(_) => "I8",
+            Self::U8(_) => "U8",
+            Self::I16(_) => "I16",
+            Self::U16(_) => "U16",
+            Self::I32(_) => "I32",
+            Self::U32(_) => "U32",
+            Self::I64(_) => "I64",
+            Self::U64(_) => "U64",
+            Self::F32(_) => "F32",
+            Self::F64(_) => "F64",
+            Self::Vec2(_) => "VEC2",
+            Self::Vec3(_) => "VEC3",
+            Self::Vec4(_) => "VEC4",
+        }
+    }
+
+    pub fn format_short(&self) -> String {
+        match self {
+            Self::Bool(v) => if *v { "true" } else { "false" }.to_owned(),
+            Self::I8(v) => v.to_string(),
+            Self::U8(v) => v.to_string(),
+            Self::I16(v) => v.to_string(),
+            Self::U16(v) => v.to_string(),
+            Self::I32(v) => v.to_string(),
+            Self::U32(v) => v.to_string(),
+            Self::I64(v) => v.to_string(),
+            Self::U64(v) => v.to_string(),
+            Self::F32(v) => format!("{v:.3}"),
+            Self::F64(v) => format!("{v:.3}"),
+            Self::Vec2(v) => format!("({:.2}, {:.2})", v[0], v[1]),
+            Self::Vec3(v) => format!("({:.2}, {:.2}, {:.2})", v[0], v[1], v[2]),
+            Self::Vec4(v) => format!("({:.2}, {:.2}, {:.2}, {:.2})", v[0], v[1], v[2], v[3]),
+        }
+    }
+}
+
+/// A single reflected field inside a registered Live Tunable Manager object.
+#[derive(Clone, Debug)]
+pub struct TunableField {
+    pub obj_ptr: usize,
+    pub obj_index: u16,
+    pub obj_hash: u32,
+    pub obj_name: String,
+    pub struct_hash: u32,
+    pub offset: u32,
+    pub name_hash: u32,
+    pub name: String,
+    pub value: TunableValue,
+    pub original: TunableValue,
+}
+
+impl TunableField {
+    pub fn is_modified(&self) -> bool {
+        self.value != self.original
+    }
+}
+
+/// A tunable group registered in `DAT_14875b708` (e.g. `"Wanted Tuning"`, `"Ped Population"`).
+#[derive(Clone, Debug)]
+pub struct TunableGroup {
+    pub name: String,
+    pub flag: u32,
+    pub object_count: u16,
+    pub fields: Vec<TunableField>,
+}
+
+/// Queued live edit or reset sent from the Tunables tab to the game thread.
+#[derive(Clone, Debug)]
+pub enum TunableEdit {
+    SetField { obj_ptr: usize, offset: u32, value: TunableValue },
+    ResetGroup { group_name: String },
+}
+
 impl Cheat {
     /// Each kind of cheat once (parameterized variants carry default values).
-    pub const ALL: [Cheat; 21] = [
+    pub const ALL: [Cheat; 32] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -278,8 +406,19 @@ impl Cheat {
         Cheat::SetTime { hour: 0, minute: 0 },
         Cheat::FreezeTime(false),
         Cheat::SpawnVehicle { hash: 0, warp_in: false },
+        Cheat::GiveWeapon { hash: 0, equip: false },
         Cheat::AddCash,
         Cheat::GodMode(false),
+        Cheat::InfiniteAmmo(false),
+        Cheat::InfiniteStamina(false),
+        Cheat::TeleportWaypoint,
+        Cheat::SetTimeScale(0),
+        Cheat::SetGravity(0),
+        Cheat::RevealMap(false),
+        Cheat::FreeCam(false),
+        Cheat::TeleportToFreeCam,
+        Cheat::RefreshTunables,
+        Cheat::ApplyTunableEdit,
         Cheat::EquipClothing { hash: 0, is_outfit: false },
         Cheat::RemoveClothing { hash: 0, is_outfit: false },
         Cheat::RefreshCatalogs,
@@ -296,7 +435,14 @@ impl Cheat {
             Cheat::SetTime { .. } => Cheat::SetTime { hour: 0, minute: 0 },
             Cheat::FreezeTime(_) => Cheat::FreezeTime(false),
             Cheat::SpawnVehicle { .. } => Cheat::SpawnVehicle { hash: 0, warp_in: false },
+            Cheat::GiveWeapon { .. } => Cheat::GiveWeapon { hash: 0, equip: false },
             Cheat::GodMode(_) => Cheat::GodMode(false),
+            Cheat::InfiniteAmmo(_) => Cheat::InfiniteAmmo(false),
+            Cheat::InfiniteStamina(_) => Cheat::InfiniteStamina(false),
+            Cheat::SetTimeScale(_) => Cheat::SetTimeScale(0),
+            Cheat::SetGravity(_) => Cheat::SetGravity(0),
+            Cheat::RevealMap(_) => Cheat::RevealMap(false),
+            Cheat::FreeCam(_) => Cheat::FreeCam(false),
             Cheat::EquipClothing { .. } => Cheat::EquipClothing { hash: 0, is_outfit: false },
             Cheat::RemoveClothing { .. } => Cheat::RemoveClothing { hash: 0, is_outfit: false },
             c => c,
@@ -328,8 +474,19 @@ impl Cheat {
             Cheat::SetTime { .. } => "Set clock time",
             Cheat::FreezeTime(_) => "Freeze time",
             Cheat::SpawnVehicle { .. } => "Spawn vehicle",
+            Cheat::GiveWeapon { .. } => "Give weapon",
             Cheat::AddCash => "Add cash",
             Cheat::GodMode(_) => "God mode",
+            Cheat::InfiniteAmmo(_) => "Infinite ammo",
+            Cheat::InfiniteStamina(_) => "Infinite stamina",
+            Cheat::TeleportWaypoint => "Teleport to waypoint",
+            Cheat::SetTimeScale(_) => "Time scale",
+            Cheat::SetGravity(_) => "World gravity",
+            Cheat::RevealMap(_) => "Reveal full map",
+            Cheat::FreeCam(_) => "Free-Cam",
+            Cheat::TeleportToFreeCam => "Teleport to Free-Cam",
+            Cheat::RefreshTunables => "Refresh tunables",
+            Cheat::ApplyTunableEdit => "Edit tunable",
             Cheat::EquipClothing { is_outfit: true, .. } => "Equip outfit",
             Cheat::EquipClothing { is_outfit: false, .. } => "Equip clothing",
             Cheat::RemoveClothing { is_outfit: true, .. } => "Remove outfit",
@@ -364,8 +521,26 @@ static GOD_MODE: AtomicBool = AtomicBool::new(false);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static VEHICLE_GOD_MODE: AtomicBool = AtomicBool::new(false);
 static FREEZE_TIME: AtomicBool = AtomicBool::new(false);
+static INFINITE_AMMO: AtomicBool = AtomicBool::new(false);
+static INFINITE_STAMINA: AtomicBool = AtomicBool::new(false);
+static TIME_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static GRAVITY_BITS: AtomicU32 = AtomicU32::new((-9.8_f32).to_bits());
+static REVEAL_MAP: AtomicBool = AtomicBool::new(false);
+static CAMERA_HOOKED: AtomicBool = AtomicBool::new(false);
+static CAMERA_NATIVE_FOV: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static CAMERA_FOV_OVERRIDE: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static FREECAM_ON: AtomicBool = AtomicBool::new(false);
+static FREECAM_FREEZE_PLAYER: AtomicBool = AtomicBool::new(true);
+static FREECAM_SPEED: AtomicU32 = AtomicU32::new(18.0_f32.to_bits());
+static FREECAM_POS: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Live Tunable Manager snapshot and queued edits.
+static TUNABLE_GROUPS: Mutex<Vec<TunableGroup>> = Mutex::new(Vec::new());
+static TUNABLE_EDITS: Mutex<Vec<TunableEdit>> = Mutex::new(Vec::new());
+static TUNABLE_CUSTOM_NAMES: std::sync::OnceLock<Mutex<std::collections::HashMap<u32, String>>> = std::sync::OnceLock::new();
 /// Live game catalogs discovered on the game thread.
 static VEHICLE_CATALOG: Mutex<Vec<VehicleEntry>> = Mutex::new(Vec::new());
+static WEAPON_CATALOG: Mutex<Vec<WeaponEntry>> = Mutex::new(Vec::new());
 static WEATHER_CATALOG: Mutex<WeatherCatalog> = Mutex::new(WeatherCatalog {
     entries: Vec::new(),
     current_from: 0,
@@ -428,6 +603,287 @@ pub fn freeze_time() -> bool {
     FREEZE_TIME.load(Relaxed)
 }
 
+pub fn set_infinite_ammo(on: bool) {
+    INFINITE_AMMO.store(on, Relaxed);
+}
+
+pub fn infinite_ammo() -> bool {
+    INFINITE_AMMO.load(Relaxed)
+}
+
+pub fn set_infinite_stamina(on: bool) {
+    INFINITE_STAMINA.store(on, Relaxed);
+}
+
+pub fn infinite_stamina() -> bool {
+    INFINITE_STAMINA.load(Relaxed)
+}
+
+pub fn set_time_scale(scale: f32) {
+    TIME_SCALE_BITS.store(scale.to_bits(), Relaxed);
+}
+
+pub fn time_scale() -> f32 {
+    f32::from_bits(TIME_SCALE_BITS.load(Relaxed))
+}
+
+pub fn set_gravity(gz: f32) {
+    GRAVITY_BITS.store(gz.to_bits(), Relaxed);
+}
+
+pub fn gravity() -> f32 {
+    f32::from_bits(GRAVITY_BITS.load(Relaxed))
+}
+
+pub fn set_reveal_map(on: bool) {
+    REVEAL_MAP.store(on, Relaxed);
+}
+
+pub fn reveal_map() -> bool {
+    REVEAL_MAP.load(Relaxed)
+}
+
+pub fn set_camera_hooked(on: bool) {
+    CAMERA_HOOKED.store(on, Relaxed);
+}
+
+pub fn camera_hooked() -> bool {
+    CAMERA_HOOKED.load(Relaxed)
+}
+
+/// Whether `VICTORY_MENU_PASSTHROUGH` ("Move: ON") is enabled.
+pub fn menu_passthrough() -> bool {
+    crate::live::MENU_PASSTHROUGH.get()
+}
+
+pub fn set_camera_native_fov(fov: f32) {
+    CAMERA_NATIVE_FOV.store(fov.to_bits(), Relaxed);
+}
+
+pub fn camera_native_fov() -> f32 {
+    f32::from_bits(CAMERA_NATIVE_FOV.load(Relaxed))
+}
+
+/// `0.0` disables the override (game's native FOV is used); otherwise degrees (`25..=120`).
+pub fn set_camera_fov_override(fov: f32) {
+    let clamped = if fov <= 0.0 || !fov.is_finite() { 0.0 } else { fov.clamp(25.0, 120.0) };
+    CAMERA_FOV_OVERRIDE.store(clamped.to_bits(), Relaxed);
+}
+
+pub fn camera_fov_override() -> f32 {
+    f32::from_bits(CAMERA_FOV_OVERRIDE.load(Relaxed))
+}
+
+pub fn set_freecam_enabled(on: bool) {
+    FREECAM_ON.store(on, Relaxed);
+}
+
+pub fn freecam_enabled() -> bool {
+    FREECAM_ON.load(Relaxed)
+}
+
+pub fn set_freecam_freeze_player(on: bool) {
+    FREECAM_FREEZE_PLAYER.store(on, Relaxed);
+}
+
+pub fn freecam_freeze_player() -> bool {
+    FREECAM_FREEZE_PLAYER.load(Relaxed)
+}
+
+pub fn set_freecam_speed(mps: f32) {
+    let clamped = if mps.is_finite() { mps.clamp(1.0, 200.0) } else { 18.0 };
+    FREECAM_SPEED.store(clamped.to_bits(), Relaxed);
+}
+
+pub fn freecam_speed() -> f32 {
+    f32::from_bits(FREECAM_SPEED.load(Relaxed))
+}
+
+pub fn set_freecam_pos(pos: [f32; 3]) {
+    *FREECAM_POS.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+}
+
+pub fn freecam_pos() -> [f32; 3] {
+    *FREECAM_POS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_menu_open(open: bool) {
+    MENU_OPEN.store(open, Relaxed);
+}
+
+pub fn menu_open() -> bool {
+    MENU_OPEN.load(Relaxed)
+}
+
+/// Publishes the live Tunable Manager groups discovered on the game thread.
+pub fn publish_tunables(groups: Vec<TunableGroup>) {
+    *TUNABLE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()) = groups;
+}
+
+pub fn tunables() -> Vec<TunableGroup> {
+    TUNABLE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Queues a live tunable field edit (or group reset) and asks the game thread to apply it.
+pub fn request_tunable_edit(edit: TunableEdit) {
+    {
+        let mut q = TUNABLE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        // Coalesce repeated edits to the exact same field while dragging a slider.
+        if let TunableEdit::SetField { obj_ptr, offset, .. } = &edit {
+            q.retain(|e| !matches!(e, TunableEdit::SetField { obj_ptr: p, offset: o, .. } if p == obj_ptr && o == offset));
+        }
+        q.push(edit);
+    }
+    request_cheat(Cheat::ApplyTunableEdit);
+}
+
+/// Drains all queued live tunable edits on the game thread.
+pub fn take_tunable_edits() -> Vec<TunableEdit> {
+    let mut q = TUNABLE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
+}
+
+/// Standard RAGE case-insensitive JOAAT-32 (`atStringHash`).
+pub fn joaat_lower(s: &str) -> u32 {
+    let mut h = 0u32;
+    for b in s.bytes() {
+        let c = match b {
+            b'A'..=b'Z' => b + 32,
+            b'\\' => b'/',
+            _ => b,
+        };
+        h = h.wrapping_add(u32::from(c));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// RAGE case-sensitive signed-char JOAAT-32 (`atLiteralStringHash` / `parMember` names).
+pub fn joaat_literal(s: &str) -> u32 {
+    let mut h = 0u32;
+    for b in s.bytes() {
+        h = h.wrapping_add((b as i8) as i32 as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Path to the user's persistent tunable field name dictionary (`%LOCALAPPDATA%\revictory\tunable_names.txt`).
+pub fn tunable_names_path() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("tunable_names.txt"))
+}
+
+fn parse_tunable_names_text(text: &str, out: &mut std::collections::HashMap<u32, String>) {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let lhs = lhs.trim();
+            let val = rhs.trim();
+            if val.is_empty() {
+                continue;
+            }
+            let parsed = lhs
+                .strip_prefix("0x")
+                .or_else(|| lhs.strip_prefix("0X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| lhs.parse::<u32>().ok());
+            if let Some(hash) = parsed {
+                out.insert(hash, val.to_owned());
+            } else {
+                out.insert(joaat_literal(lhs), val.to_owned());
+                out.entry(joaat_lower(lhs)).or_insert_with(|| val.to_owned());
+            }
+        } else {
+            // Plain wordlist entry: hash with both literal (case-sensitive) and lower JOAAT.
+            out.insert(joaat_literal(line), line.to_owned());
+            out.entry(joaat_lower(line)).or_insert_with(|| line.to_owned());
+        }
+    }
+}
+
+fn custom_names_lock() -> &'static Mutex<std::collections::HashMap<u32, String>> {
+    TUNABLE_CUSTOM_NAMES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        if let Some(path) = tunable_names_path()
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            parse_tunable_names_text(&text, &mut map);
+        }
+        Mutex::new(map)
+    })
+}
+
+/// Reloads `tunable_names.txt` (picking up any externally added wordlist lines)
+/// and returns a snapshot of all custom hash -> name mappings.
+pub fn reload_custom_tunable_names() -> std::collections::HashMap<u32, String> {
+    let mut map = custom_names_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = tunable_names_path()
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        parse_tunable_names_text(&text, &mut map);
+    }
+    map.clone()
+}
+
+/// Saves a custom label for `hash` to `%LOCALAPPDATA%\revictory\tunable_names.txt`
+/// and updates all matching fields in the live tunable list immediately.
+pub fn set_custom_tunable_name(hash: u32, label: String) {
+    let trimmed = label.trim().to_owned();
+    {
+        let mut map = custom_names_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if trimmed.is_empty() {
+            map.remove(&hash);
+        } else {
+            map.insert(hash, trimmed.clone());
+        }
+    }
+    // Immediately update live published snapshot so the UI reflects the new name at once.
+    {
+        let mut groups = TUNABLE_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        for g in groups.iter_mut() {
+            for f in g.fields.iter_mut() {
+                if f.name_hash == hash {
+                    f.name = trimmed.clone();
+                }
+                if f.obj_hash == hash || f.struct_hash == hash {
+                    f.obj_name = trimmed.clone();
+                }
+            }
+        }
+    }
+    // Persist explicit `0xhash=Label` entry to `tunable_names.txt`, preserving all other lines.
+    if let Some(path) = tunable_names_path() {
+        let key = format!("{hash:#010x}");
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<String> = old
+            .lines()
+            .filter(|l| {
+                l.split_once('=')
+                    .is_none_or(|(k, _)| !k.trim().eq_ignore_ascii_case(&key))
+            })
+            .map(str::to_owned)
+            .collect();
+        if !trimmed.is_empty() {
+            lines.push(format!("{key}={trimmed}"));
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
+            tracing::warn!(error = %e, path = %path.display(), "tunables: could not save tunable_names.txt");
+        }
+    }
+}
+
 /// Publishes the live vehicle list discovered from the game's metadata store.
 pub fn publish_vehicles(entries: Vec<VehicleEntry>) {
     *VEHICLE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
@@ -435,6 +891,15 @@ pub fn publish_vehicles(entries: Vec<VehicleEntry>) {
 
 pub fn vehicles() -> Vec<VehicleEntry> {
     VEHICLE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Publishes the live weapon list discovered from the game's weapon metadata store.
+pub fn publish_weapons(entries: Vec<WeaponEntry>) {
+    *WEAPON_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+}
+
+pub fn weapons() -> Vec<WeaponEntry> {
+    WEAPON_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Publishes the live weather list and active indices.
@@ -675,7 +1140,14 @@ mod tests {
         }
         assert_eq!(Cheat::SetHour(7).kind(), Cheat::SetHour(0));
         assert_eq!(Cheat::SpawnVehicle { hash: 0x1234, warp_in: true }.kind(), Cheat::SpawnVehicle { hash: 0, warp_in: false });
+        assert_eq!(Cheat::GiveWeapon { hash: 0x5678, equip: true }.kind(), Cheat::GiveWeapon { hash: 0, equip: false });
         assert_eq!(Cheat::GodMode(true).kind(), Cheat::GodMode(false));
+        assert_eq!(Cheat::InfiniteAmmo(true).kind(), Cheat::InfiniteAmmo(false));
+        assert_eq!(Cheat::InfiniteStamina(true).kind(), Cheat::InfiniteStamina(false));
+        assert_eq!(Cheat::SetTimeScale(0.5_f32.to_bits()).kind(), Cheat::SetTimeScale(0));
+        assert_eq!(Cheat::SetGravity((-1.62_f32).to_bits()).kind(), Cheat::SetGravity(0));
+        assert_eq!(Cheat::RevealMap(true).kind(), Cheat::RevealMap(false));
+        assert_eq!(Cheat::FreeCam(true).kind(), Cheat::FreeCam(false));
         assert_eq!(Cheat::SetWeather { index: 3, lock: true }.kind(), Cheat::SetWeather { index: 0, lock: false });
         assert_eq!(Cheat::EquipClothing { hash: 42, is_outfit: true }.kind(), Cheat::EquipClothing { hash: 0, is_outfit: false });
 

@@ -300,19 +300,16 @@ pub unsafe fn install(base: usize, size: usize, layout: &Layout, vignette: bool,
             vignette_stub(stub, site, vig_ptr, zero_ptr)
         })
     };
-    // SAFETY: as documented.
     let d_main = unsafe {
         install_one(base, size, layout.dof_at, layout.dof_head, &DOF_PROLOGUE, |stub, site| {
             dof_stub(stub, site, dof_ptr)
         })
     };
-    // SAFETY: as documented.
     let d_range = unsafe {
         install_one(base, size, layout.dof_range_at, layout.dof_range_head, &DOF_RANGE_PROLOGUE, |stub, site| {
             dof_range_stub(stub, site, dof_ptr)
         })
     };
-    // SAFETY: as documented.
     let d_focus = unsafe {
         install_one(base, size, layout.dof_focus_at, layout.dof_focus_head, &DOF_FOCUS_PROLOGUE, |stub, site| {
             dof_focus_stub(stub, site, dof_ptr)

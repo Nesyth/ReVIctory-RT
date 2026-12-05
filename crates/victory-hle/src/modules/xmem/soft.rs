@@ -1668,9 +1668,6 @@ fn thread_name(id: u32) -> String {
 /// if it does and nothing is mapped there yet. Called first by the GPU
 /// side's exception handler.
 fn fault(at: usize, write: bool, pc: usize) -> bool {
-    if super::commit_gpu_only_fault(at) {
-        return true;
-    }
     if CHANGING.get() || !ANY.load(Ordering::Acquire) {
         return false;
     }

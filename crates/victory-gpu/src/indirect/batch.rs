@@ -192,25 +192,34 @@ RWByteAddressBuffer budget : register(u1);
 /// Groups of 64, each charging the budget with a compare and swap (after
 /// [`OUT`] and [`BOUND`]).
 const BODY: &str = r#"
+#if CHECK_BUDGET
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
     bool active = id.x < count;
+#if !CHECK_BUDGET
+    if (!active) {
+        return;
+    }
+#endif
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
+#if CHECK_BUDGET
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
@@ -221,6 +230,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bound(kind, record, cost, asked);
         cost *= job.x >> 16;
     }
+#if CHECK_BUDGET
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -288,6 +298,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
+#endif
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
@@ -298,6 +309,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 /// [`OUT`] and [`BOUND`]). Sums saturate at `SAT`, one past the budget: two
 /// of them still fit 32 bits.
 const SCAN_BODY: &str = r#"
+#if CHECK_BUDGET
 static const uint SAT = BUDGET + 1u;
 groupshared uint sums[JOBS];
 groupshared uint before_all;
@@ -305,15 +317,19 @@ groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint refused_all;
 groupshared uint biggest_all;
+#endif
 [RootSignature(RS)]
 [numthreads(JOBS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
-    // The count and the job at once (the table is JOBS jobs long, so the
-    // job is there to read whatever the count), and the budget's words
-    // beside them. One group charges: lists recorded for passes of groups
-    // of 64 dispatch more, which do nothing.
     uint count = jobs.Load(0);
+    bool active = group.x == 0 && gi < count;
+#if !CHECK_BUDGET
+    if (!active) {
+        return;
+    }
+#endif
     uint4 job = jobs.Load4(16 + gi * 16);
+#if CHECK_BUDGET
     uint4 noted = uint4(0, 0, 0, 0);
     uint biggest_noted = 0;
     if (gi == 0) {
@@ -324,7 +340,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         refused_all = 0;
         biggest_all = 0;
     }
-    bool active = group.x == 0 && gi < count;
+#endif
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -337,6 +353,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         bound(kind, record, cost, asked);
         cost *= job.x >> 16;
     }
+#if CHECK_BUDGET
     sums[gi] = min(cost, SAT);
     if (gi == 0) {
         before_all = noted.x;
@@ -394,6 +411,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
+#endif
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }

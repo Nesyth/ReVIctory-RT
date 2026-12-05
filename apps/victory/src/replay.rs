@@ -722,6 +722,11 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         victory_shader::emit::set_host_rdna(rdna);
         victory_shader::emit::set_host_nvidia(host.is_nvidia());
         victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
+        if victory_shader::emit::hw_bvh_switch()
+            && let Some(guard) = victory_shader::emit::host::enable_amd_bvh(&host.device)
+        {
+            victory_shader::emit::set_host_hw_bvh(guard.opcode);
+        }
     } else {
         victory_shader::emit::set_host_max_wave(64);
         victory_shader::emit::set_host_rdna(true);

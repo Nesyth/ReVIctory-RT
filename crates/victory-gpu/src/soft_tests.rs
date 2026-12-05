@@ -129,9 +129,10 @@ fn copies_of_title_memory_go_through_the_table() {
     let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
         as usize;
     assert_ne!(base, 0);
-    // SAFETY: `base` is the start of the 3-page reservation allocated above.
-    let committed = unsafe { VirtualAlloc(base as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) };
-    assert!(!committed.is_null());
+    // SAFETY: inside the reservation.
+    assert!(
+        !unsafe { VirtualAlloc(base as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    );
     // SAFETY: committed just now.
     unsafe { (base as *mut u8).write_bytes(1, PAGE) };
     FAKE.lock()

@@ -17,6 +17,158 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Active AMD D3D12 shader-intrinsics extension (`IAmdExtD3DShaderIntrinsics`)
+/// keeping hardware BVH ray-node intersection (`IntersectBvhNode`) enabled for
+/// the lifetime of its `ID3D12Device`.
+pub struct AmdExtGuard {
+    /// Opcode emitted in the magic UAV atomic phases (`0x22` for `IntersectBvhNode`).
+    pub opcode: u8,
+    /// `CheckSupport` capability code that succeeded (`0x19` on RDNA 2/3, `0x0D` on RDNA 4).
+    pub support_code: u32,
+    intrinsics: *mut std::ffi::c_void,
+    factory: *mut std::ffi::c_void,
+}
+
+// SAFETY: AMD D3D12 extension COM interfaces are device-scoped and released
+// only on drop; the pointers are never dereferenced concurrently.
+unsafe impl Send for AmdExtGuard {}
+// SAFETY: as above.
+unsafe impl Sync for AmdExtGuard {}
+
+impl Drop for AmdExtGuard {
+    fn drop(&mut self) {
+        // SAFETY: `intrinsics` and `factory` are valid COM `IUnknown*` pointers
+        // obtained from `AmdExtD3DCreateInterface` / `CreateInterface`.
+        unsafe {
+            type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+            let release = |obj: *mut std::ffi::c_void| {
+                if !obj.is_null() {
+                    let vtbl = *(obj as *const *const usize);
+                    let f: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+                    f(obj);
+                }
+            };
+            release(self.intrinsics);
+            release(self.factory);
+        }
+    }
+}
+
+/// Enables AMD's D3D12 `IntersectBvhNode` hardware ray-node intersection shader
+/// intrinsic on `device` via the already-loaded `amdxc64.dll` driver module.
+///
+/// Returns `None` on NVIDIA, Intel, WARP, pre-RDNA 2 AMD GPUs, or drivers
+/// without hardware BVH intrinsic support so callers fall back silently to
+/// software BVH emulation.
+pub fn enable_amd_bvh(device: &ID3D12Device) -> Option<AmdExtGuard> {
+    use windows::core::{GUID, HRESULT};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    // IID_IAmdExtD3DFactory: {014937EC-9288-446F-A9AC-D75A8E3A984F}
+    const IID_FACTORY: GUID = GUID::from_u128(0x0149_37EC_9288_446F_A9AC_D75A8E3A984F);
+    // IID_IAmdExtD3DShaderIntrinsics: {BA019D53-CCAB-4CBD-B56A-7230ED4330AD}
+    const IID_INTRINSICS: GUID = GUID::from_u128(0xBA01_9D53_CCAB_4CBD_B56A_7230ED4330AD);
+    const SUPPORT_INTERSECT_INTERNAL: u32 = 0x0D;
+    const SUPPORT_INTERSECT_BVH_NODE: u32 = 0x19;
+    const OPCODE_INTERSECT_BVH_NODE: u8 = 0x22;
+
+    type CreateFactoryFn = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+    type CreateInterfaceFn = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+    type CheckSupportFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> HRESULT;
+    type EnableFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> HRESULT;
+    type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+
+    // SAFETY: queries DXGI/D3D12 feature support on `device`, then resolves
+    // `amdxc64.dll` (already loaded by the AMD D3D12 driver on a verified AMD
+    // hardware RT adapter); all vtable slots follow the AMD AGS / `AmdExtD3D` ABI.
+    unsafe {
+        let desc = adapter_desc(device).ok()?;
+        if desc.VendorId != VENDOR_AMD || software(&desc) {
+            return None;
+        }
+        let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut opts5).cast(),
+                size_of_val(&opts5) as u32,
+            )
+            .is_err()
+            || opts5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_0.0
+        {
+            return None;
+        }
+
+        let hmod = GetModuleHandleA(c"amdxc64.dll".as_ptr().cast());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"AmdExtD3DCreateInterface".as_ptr().cast())?;
+        let create_factory: CreateFactoryFn = std::mem::transmute(proc);
+
+        let dev_ptr = device.as_raw();
+        let mut factory: *mut std::ffi::c_void = std::ptr::null_mut();
+        if create_factory(dev_ptr, &IID_FACTORY, &mut factory).is_err() || factory.is_null() {
+            return None;
+        }
+        let release = |obj: *mut std::ffi::c_void| {
+            let vtbl = *(obj as *const *const usize);
+            let f: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+            f(obj);
+        };
+
+        // IAmdExtD3DFactory::CreateInterface is vtable slot 3 (after IUnknown).
+        let f_vtbl = *(factory as *const *const usize);
+        let create_iface: CreateInterfaceFn = std::mem::transmute(*f_vtbl.add(3));
+        let mut intrinsics: *mut std::ffi::c_void = std::ptr::null_mut();
+        if create_iface(factory, dev_ptr, &IID_INTRINSICS, &mut intrinsics).is_err()
+            || intrinsics.is_null()
+        {
+            release(factory);
+            return None;
+        }
+
+        // IAmdExtD3DShaderIntrinsics: CheckSupport is slot 4, Enable is slot 5.
+        let i_vtbl = *(intrinsics as *const *const usize);
+        let check_support: CheckSupportFn = std::mem::transmute(*i_vtbl.add(4));
+        let enable: EnableFn = std::mem::transmute(*i_vtbl.add(5));
+
+        let support_code = if check_support(intrinsics, SUPPORT_INTERSECT_BVH_NODE) == HRESULT(0) {
+            Some(SUPPORT_INTERSECT_BVH_NODE)
+        } else if check_support(intrinsics, SUPPORT_INTERSECT_INTERNAL) == HRESULT(0) {
+            Some(SUPPORT_INTERSECT_INTERNAL)
+        } else {
+            None
+        };
+        let Some(support_code) = support_code else {
+            release(intrinsics);
+            release(factory);
+            return None;
+        };
+        if enable(intrinsics).is_err() {
+            release(intrinsics);
+            release(factory);
+            return None;
+        }
+
+        Some(AmdExtGuard {
+            opcode: OPCODE_INTERSECT_BVH_NODE,
+            support_code,
+            intrinsics,
+            factory,
+        })
+    }
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -611,6 +763,11 @@ impl Host {
         views.sort_unstable();
         views.dedup();
         for (slot, kind) in views {
+            let (register, space) = if kind == 2 && slot == super::SLOT_AMD_EXT {
+                (0, super::AMD_EXT_SPACE)
+            } else {
+                (u32::from(slot), super::ROOT_CBV_SPACE)
+            };
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -619,8 +776,8 @@ impl Host {
                 },
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: u32::from(slot),
-                        RegisterSpace: super::ROOT_CBV_SPACE,
+                        ShaderRegister: register,
+                        RegisterSpace: space,
                         Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
                     },
                 },

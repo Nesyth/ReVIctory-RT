@@ -260,7 +260,8 @@ fn add(marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
 /// Adds one list's pairs.
 fn sum(s: &mut Sums, marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
     s.lists += 1;
-    for ((kind, name), &[start, end]) in marks.iter().zip(stamps.as_chunks::<2>().0) {
+    for ((kind, name), pair) in marks.iter().zip(stamps.chunks_exact(2)) {
+        let (start, end) = (pair[0], pair[1]);
         if start == 0 || end < start {
             s.unwritten += 1;
             continue;

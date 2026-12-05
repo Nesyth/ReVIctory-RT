@@ -86,22 +86,13 @@ fn lines_for(target: Option<u64>, room: Option<u64>, gap: bool) -> (u64, u64) {
     (drain, room.map_or(93, |p| p.clamp(50, 97)).max(drain + LEAST_GAP))
 }
 
-/// [`lines_for`] with what the environment says, scaling defaults down on
-/// `<= 12 GB` GPUs so lower-VRAM cards start evicting before hitting WDDM
-/// paging limits.
+/// [`lines_for`] with what the environment says.
 fn lines() -> (u64, u64) {
     static SET: OnceLock<[Option<u64>; 2]> = OnceLock::new();
     let [target, room] = *SET.get_or_init(|| {
         ["VICTORY_VRAM_TARGET_PERCENT", "VICTORY_TEXTURE_ROOM_PERCENT"]
             .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()))
     });
-    if target.is_none() && room.is_none() && gap_on() {
-        return match crate::host::dedicated_vram_mb() {
-            1..=8192 => (80, 88),
-            8193..=12288 => (82, 90),
-            _ => lines_for(None, None, true),
-        };
-    }
     lines_for(target, room, gap_on())
 }
 
@@ -852,12 +843,13 @@ fn priority_on() -> bool {
 /// Textures given the high priority ([`keep_first`]), and those refused.
 static KEPT_FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Makes `object` (a render target, depth or a texture the card writes) one
-/// of the last the system moves out of the card's memory when it has to
-/// (`ID3D12Device1::SetResidencyPriority`, high). Textures the title fills
+/// Makes `object` (a render target, depth, BVH arena heap/buffer, or texture
+/// the card writes) one of the last the system moves out of the card's memory
+/// when it has to (`ID3D12Device1::SetResidencyPriority`, high). Never call on
+/// placed or reserved resources or descriptor heaps. Textures the title fills
 /// stay at the normal priority: they can be read over the bus a while, and
 /// the policy lets them go first.
-pub(crate) fn keep_first(device: &ID3D12Device, object: &ID3D12Resource) {
+pub(crate) fn keep_first(device: &ID3D12Device, object: &impl Interface) {
     if !on() || !priority_on() {
         return;
     }
@@ -1190,9 +1182,9 @@ mod tests {
     #[test]
     fn under_the_line_the_rule_of_before_with_only_usable_room_free() {
         // 10,000 MB of 15,000: under 90 %; with 3,000 usable, 7,000 by the
-        // rule of before: under 85 %, kept three minutes.
+        // rule of before: under 85 %, kept ten minutes.
         let p = plan(15_000 * MB, 10_000 * MB, 3_000 * MB, 0, 0, 90);
-        assert_eq!(p, Plan { idle_ms: 180_000, most: u64::MAX, drain: false, empties_only: false });
+        assert_eq!(p, Plan { idle_ms: 600_000, most: u64::MAX, drain: false, empties_only: false });
         // Holes in sparse blocks are not usable: 13,000 is past 85 % of
         // 15,000, under the line of 13,500.
         let p = plan(15_000 * MB, 13_000 * MB, 0, 0, 0, 90);

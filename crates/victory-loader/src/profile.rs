@@ -110,7 +110,7 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     let start = Instant::now();
     let (all, unread) = schedule(&list);
     for entry in unread {
-        tracing::warn!(entry, "profile: entry was not understood and is skipped");
+        eprintln!("VIctory: a profile was not understood and is skipped: {entry}");
     }
     std::thread::spawn(move || {
         for one in all {
@@ -127,34 +127,31 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
             // run's, and is left as it is — but then the message must
             // not claim the name is empty.
             if std::path::Path::new(&file).exists() {
-                tracing::warn!(
-                    file,
-                    from_s = from.as_secs_f64(),
-                    to_s = to.as_secs_f64(),
-                    "profile: window had already passed when its turn came; existing file from an earlier run was not touched"
+                eprintln!(
+                    "VIctory: no new profile is in {file}: its window ({:.3} to {:.3} s) had already passed when its turn came; the file there is from an earlier run and was not touched",
+                    from.as_secs_f64(),
+                    to.as_secs_f64()
                 );
             } else {
-                tracing::warn!(
-                    file,
-                    from_s = from.as_secs_f64(),
-                    to_s = to.as_secs_f64(),
-                    "profile: window had already passed when its turn came; no profile written"
+                eprintln!(
+                    "VIctory: no profile is in {file}: its window ({:.3} to {:.3} s) had already passed when its turn came",
+                    from.as_secs_f64(),
+                    to.as_secs_f64()
                 );
             }
             return;
         }
         Turn::Late => {
-            tracing::warn!(
-                file,
-                now_s = start.elapsed().as_secs_f64(),
-                from_s = from.as_secs_f64(),
-                to_s = to.as_secs_f64(),
-                "profile: begins late; covers only the rest of its window"
+            eprintln!(
+                "VIctory: the profile in {file} begins late (at {:.3} s of {:.3} to {:.3} s): it covers only the rest of its window",
+                start.elapsed().as_secs_f64(),
+                from.as_secs_f64(),
+                to.as_secs_f64()
             );
         }
         Turn::OnTime => {}
     }
-    tracing::info!(file, "profile: sampling begins");
+    eprintln!("VIctory: the profile begins");
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
@@ -183,9 +180,9 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     }
     choose(&mut threads, &mut chosen);
     if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
-        tracing::warn!(file, error = %e, "profile: failed to write profile");
+        eprintln!("VIctory: the profile was not written: {e}");
     } else {
-        tracing::info!(file, "profile: written");
+        eprintln!("VIctory: the profile is in {file}");
     }
 }
 

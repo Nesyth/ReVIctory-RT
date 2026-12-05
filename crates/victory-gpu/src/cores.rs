@@ -57,7 +57,6 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
         if info.Relationship == RelationCache {
             // SAFETY: a cache record (asked for), with at least its first group mask.
             let cache = unsafe { &info.Anonymous.Cache };
-            // SAFETY: `Cache` records always carry at least the initial `GroupMask` union member.
             let mask = unsafe { cache.Anonymous.GroupMask };
             if mask.Group == 0 {
                 for (p, size) in by_processor.iter_mut().enumerate() {
@@ -437,7 +436,6 @@ fn mask_of_sets(ids: &[u32]) -> usize {
     // SAFETY: size query then buffer fill for current process CPU sets.
     unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
     let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
-    // SAFETY: `buffer` holds at least `bytes` bytes, aligned for `SYSTEM_CPU_SET_INFORMATION`.
     let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
     let mut mask = 0usize;
     let mut at = 0usize;

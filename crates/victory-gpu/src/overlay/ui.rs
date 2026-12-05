@@ -7,7 +7,7 @@
 //!   `overlay.txt`.
 //! - **F1 Menu:** Sharp matte obsidian **Tactical Slate** side drawer so the
 //!   live game world remains visible on the right while tweaking Display,
-//!   Graphics, Lighting, Overlay, and opt-in Cheats and Dev tabs.
+//!   Graphics, Overlay, and opt-in Cheats, Tunables, and Dev tabs.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -139,8 +139,8 @@ pub(crate) fn apply_style(ctx: &egui::Context) {
         sp.button_padding = vec2(10.0, 5.0);
         sp.window_margin = Margin::same(0);
         sp.interact_size = vec2(32.0, 24.0);
-        sp.slider_width = 112.0;
-        sp.combo_width = 166.0;
+        sp.slider_width = 148.0;
+        sp.combo_width = 210.0;
         sp.icon_width = 14.0;
         sp.scroll.bar_width = 4.0;
         sp.scroll.floating = false;
@@ -330,28 +330,29 @@ pub(crate) enum Tab {
     #[default]
     Display,
     Graphics,
-    Lighting,
     Overlay,
     Cheats,
+    Tunables,
     Dev,
 }
 
 const TABS: [(Tab, &str); 6] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
-    (Tab::Lighting, "Lighting"),
     (Tab::Overlay, "Overlay"),
     (Tab::Cheats, "Cheats"),
+    (Tab::Tunables, "Tunables"),
     (Tab::Dev, "Dev"),
 ];
 
-/// Tabs shown: 4 clean player tabs by default, plus opt-in Cheats and Dev tabs.
+/// Tabs shown: player tabs (`Display`, `Graphics`, `Overlay`), plus opt-in
+/// `Cheats` and Dev (`Tunables`, `Dev`) tabs.
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     let cheats = crate::live::CHEATS.get();
     let dev = crate::live::DEV_MODE.get();
     TABS.into_iter().filter(move |(t, _)| match t {
         Tab::Cheats => cheats,
-        Tab::Dev => dev,
+        Tab::Tunables | Tab::Dev => dev,
         _ => true,
     })
 }
@@ -390,15 +391,29 @@ pub(crate) struct MenuState {
     veh_class: String,
     veh_selected_hash: u64,
     veh_spawn_inside: bool,
+    weap_search: String,
+    weap_category: String,
+    weap_selected_hash: u32,
+    weap_equip_in_hand: bool,
     weather_lock: bool,
     clock_hour: u8,
     clock_minute: u8,
+    time_scale_slider: f32,
+    fov_slider: f32,
     wardrobe_mode_items: bool,
     wardrobe_category: String,
     wardrobe_search: String,
     wardrobe_selected_outfit: u32,
     wardrobe_selected_item: u32,
     cheats_catalog_requested: bool,
+    // Tunables tab state
+    tunable_search: String,
+    tunable_selected_group: String,
+    tunable_modified_only: bool,
+    tunable_named_only: bool,
+    tunable_auto_requested: bool,
+    tunable_renaming_hash: Option<u32>,
+    tunable_rename_buf: String,
 }
 
 impl Default for MenuState {
@@ -417,15 +432,28 @@ impl Default for MenuState {
             veh_class: String::new(),
             veh_selected_hash: 0,
             veh_spawn_inside: true,
+            weap_search: String::new(),
+            weap_category: String::new(),
+            weap_selected_hash: 0,
+            weap_equip_in_hand: true,
             weather_lock: false,
             clock_hour: 12,
             clock_minute: 0,
+            time_scale_slider: 1.0,
+            fov_slider: 65.0,
             wardrobe_mode_items: false,
             wardrobe_category: String::new(),
             wardrobe_search: String::new(),
             wardrobe_selected_outfit: 0,
             wardrobe_selected_item: 0,
             cheats_catalog_requested: false,
+            tunable_search: String::new(),
+            tunable_selected_group: String::new(),
+            tunable_modified_only: false,
+            tunable_named_only: false,
+            tunable_auto_requested: false,
+            tunable_renaming_hash: None,
+            tunable_rename_buf: String::new(),
         }
     }
 }
@@ -1790,69 +1818,7 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
 }
 
 // ============================================================================
-// Tab 3: Lighting (Streamlined 4 Player Controls; 17 Internals in Dev Tab)
-// ============================================================================
-
-fn lighting_tab(ui: &mut egui::Ui, state: &mut MenuState, ambient_on: bool, inspector: &mut InspectorInfo) {
-    if !ambient_on {
-        note(
-            ui,
-            "Indirect light stand-in is inactive this run (ray tracing active or VICTORY_AMBIENT unset at launch).",
-            AMBER,
-        );
-        ui.add_space(6.0);
-    }
-
-    section_label(ui, "Ambient & Crease Lighting");
-    entry_row_by_name(ui, state, "VICTORY_AMBIENT", Some(("Hotkeys: F6 / F7", DIM)), inspector);
-    entry_row_by_name(ui, state, "VICTORY_AMBIENT_SHADE on", Some(("Depth contact AO · Hotkey: F8", DIM)), inspector);
-    if crate::live::AMBIENT_SHADED.get() {
-        entry_row_by_name(ui, state, "VICTORY_AMBIENT_SHADE strength", None, inspector);
-    }
-
-    section_label(ui, "Indoor Reflections");
-    entry_row_by_name(
-        ui,
-        state,
-        "VICTORY_REFLECT_STANDIN",
-        Some(("Prevents sky bleed on indoor floors when RT is off", DIM)),
-        inspector,
-    );
-
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if chip_button(ui, "Restore Launch Lighting (F9)", false, true).clicked() {
-            crate::ambient::reset();
-            tracing::info!("menu: lighting back to what the run started with");
-        }
-    });
-
-    ui.add_space(10.0);
-    egui::Frame::new()
-        .fill(white_alpha(7))
-        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
-        .corner_radius(2.0)
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 2.0).max(160.0));
-            ui.label(
-                RichText::new("17 advanced lighting stand-in parameters (probe settle, ray-miss bounds, glass/water gates, depth collisions) are kept in the opt-in Dev tab.")
-                    .size(10.5)
-                    .color(DIM),
-            );
-            if !crate::live::DEV_MODE.get() {
-                ui.add_space(4.0);
-                if chip_button(ui, "Enable Dev Tab", false, true).clicked() {
-                    crate::live::DEV_MODE.set(true);
-                    crate::overlay::save("dev_mode", "1");
-                    state.tab = Tab::Dev;
-                }
-            }
-        });
-}
-
-// ============================================================================
-// Tab 4: Overlay (F3 HUD Style, Position, Opacity, Scale, Metrics & Tabs)
+// Tab 3: Overlay (F3 HUD Style, Position, Opacity, Scale, Metrics & Tabs)
 // ============================================================================
 
 fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
@@ -1951,8 +1917,9 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
 
     section_label(ui, "Interface & Extra Tabs");
     entry_row_by_name(ui, state, "VICTORY_STARTUP_CARD", None, inspector);
+    entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 drawer is open", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 drawer", DIM)), inspector);
-    entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev telemetry, tools & deep tuning tab", DIM)), inspector);
+    entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev & Tunables tabs (telemetry, tools & live tunables)", DIM)), inspector);
 }
 
 // ============================================================================
@@ -1977,15 +1944,36 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::SetHour(_) | Cheat::SetTime { .. } => "Sets the in-game clock to the chosen time of day.",
         Cheat::FreezeTime(_) => "Pauses or resumes the in-game time-of-day clock.",
         Cheat::SpawnVehicle { .. } => "Spawns any vehicle from the game's live catalog on the ground with active physics, optionally seating you inside.",
+        Cheat::GiveWeapon { .. } => "Grants any weapon from the game's live weapon catalog with full ammo (when applicable), optionally equipping it straight into your hand.",
         Cheat::AddCash => "Grants ~$100,000 through the game's reward transaction.",
         Cheat::GodMode(_) => "Continuously refills player health while enabled.",
+        Cheat::InfiniteAmmo(_) => "Continuously refills the active clip and reserve ammo for equipped firearms, throwables, and mounted vehicle weapons.",
+        Cheat::InfiniteStamina(_) => "Continuously pins player sprint and motion stamina so it never drains.",
+        Cheat::TeleportWaypoint => "Teleports your active vehicle (or player ped) directly to your GPS map waypoint with ground-height lookup.",
+        Cheat::SetTimeScale(_) => "Changes global simulation speed from 0.1x slow-motion up to 3.0x fast-forward.",
+        Cheat::SetGravity(_) => "Changes global world Z-gravity across physics, vehicles, peds, jump arcs, and cloth (default -9.8 m/s²).",
+        Cheat::RevealMap(_) => "Instantly reveals the entire pause map and minimap by disabling Fog-of-War compositing live.",
+        Cheat::FreeCam(_) => "Detaches the camera via the per-frame camera hook. Close F1 for direct mouse aim + WASD (or hold RMB to aim with Move: ON). E/Space up, Q/Ctrl down, Shift 4×, Alt 0.2×.",
+        Cheat::TeleportToFreeCam => "Warps your current vehicle (or player ped) straight to the current Free-Cam world position.",
+        Cheat::RefreshTunables => "Scans all Live Tunable Manager groups and their RAGE parStructure fields from memory.",
+        Cheat::ApplyTunableEdit => "Applies queued live tunable edits directly into the game's registered tuning objects.",
         Cheat::EquipClothing { .. } => "Streams (if needed) and equips an outfit or individual clothing item live on your active character.",
         Cheat::RemoveClothing { .. } => "Removes the selected outfit or clothing item from your active character.",
-        Cheat::RefreshCatalogs => "Re-scans the game's live vehicle, weather, and active character wardrobe catalogs.",
+        Cheat::RefreshCatalogs => "Re-scans the game's live vehicle, weapon, weather, and active character wardrobe catalogs.",
     }
 }
 
 const CHEAT_HOURS: [(u8, &str); 4] = [(6, "06:00"), (12, "12:00"), (18, "18:00"), (0, "00:00")];
+const CHEAT_TIME_SCALES: [(f32, &str); 4] = [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1.0×"), (2.0, "2.0×")];
+const CHEAT_FOV_PRESETS: [(f32, &str); 4] = [(55.0, "55°"), (70.0, "70°"), (85.0, "85°"), (100.0, "100°")];
+const CHEAT_GRAVITY_PRESETS: [(f32, &str); 6] = [
+    (-9.8, "Normal"),
+    (-1.62, "Moon"),
+    (-3.5, "Low"),
+    (0.0, "Zero-G"),
+    (-20.0, "Heavy"),
+    (9.8, "Reverse"),
+];
 
 fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     use super::feed::{Cheat, Outcome};
@@ -1997,12 +1985,16 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     let allowed_of = |c: Cheat| each.iter().find(|e| e.0 == c.kind()).map_or(Err("Not checked.".to_owned()), |e| e.1.clone());
 
     let vehicles = super::feed::vehicles();
+    let weapons = super::feed::weapons();
     let weather_cat = super::feed::weathers();
     let clothing_cat = super::feed::clothing();
 
     // Auto-request live catalogs the first time the tab is opened while empty.
     if !state.cheats_catalog_requested
-        && (vehicles.is_empty() || weather_cat.entries.is_empty() || (clothing_cat.outfits.is_empty() && clothing_cat.items.is_empty()))
+        && (vehicles.is_empty()
+            || weapons.is_empty()
+            || weather_cat.entries.is_empty()
+            || (clothing_cat.outfits.is_empty() && clothing_cat.items.is_empty()))
         && allowed_of(Cheat::RefreshCatalogs).is_ok()
     {
         state.cheats_catalog_requested = true;
@@ -2066,6 +2058,81 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         *inspector = InspectorInfo {
             title: "Never Wanted".to_owned(),
             body: cheat_description(Cheat::NeverWanted(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let ammo_ok = allowed_of(Cheat::InfiniteAmmo(false)).is_ok();
+    let mut inf_ammo = super::feed::infinite_ammo();
+    let ammo_active = glass_row(
+        ui,
+        state,
+        "cheat.inf_ammo",
+        "Infinite ammo",
+        Some(("Bottomless clip & reserve (on-foot + vehicle)", DIM)),
+        None,
+        inf_ammo,
+        |ui| {
+            ui.add_enabled_ui(ammo_ok, |ui| {
+                if vice_toggle(ui, &mut inf_ammo).changed() {
+                    super::feed::request_cheat(Cheat::InfiniteAmmo(inf_ammo));
+                }
+            });
+        },
+    );
+    if ammo_active {
+        *inspector = InspectorInfo {
+            title: "Infinite Ammo".to_owned(),
+            body: cheat_description(Cheat::InfiniteAmmo(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let stam_ok = allowed_of(Cheat::InfiniteStamina(false)).is_ok();
+    let mut inf_stamina = super::feed::infinite_stamina();
+    let stam_active = glass_row(
+        ui,
+        state,
+        "cheat.inf_stamina",
+        "Infinite stamina",
+        Some(("Pins player sprint & motion stamina", DIM)),
+        None,
+        inf_stamina,
+        |ui| {
+            ui.add_enabled_ui(stam_ok, |ui| {
+                if vice_toggle(ui, &mut inf_stamina).changed() {
+                    super::feed::request_cheat(Cheat::InfiniteStamina(inf_stamina));
+                }
+            });
+        },
+    );
+    if stam_active {
+        *inspector = InspectorInfo {
+            title: "Infinite Stamina".to_owned(),
+            body: cheat_description(Cheat::InfiniteStamina(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let wp_ok = allowed_of(Cheat::TeleportWaypoint).is_ok();
+    let wp_active = glass_row(
+        ui,
+        state,
+        "cheat.tp_waypoint",
+        "Map waypoint",
+        Some(("Teleports vehicle or ped to GPS marker", DIM)),
+        None,
+        false,
+        |ui| {
+            if chip_button(ui, "Teleport", wp_ok, wp_ok).clicked() {
+                super::feed::request_cheat(Cheat::TeleportWaypoint);
+            }
+        },
+    );
+    if wp_active {
+        *inspector = InspectorInfo {
+            title: "Teleport to Map Waypoint".to_owned(),
+            body: cheat_description(Cheat::TeleportWaypoint).to_owned(),
             reset_entry: None,
         };
     }
@@ -2264,6 +2331,137 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     }
 
     // ------------------------------------------------------------------------
+    // 2b. Give Weapons (Live Catalog + Categories + Search + Equip in Hand)
+    // ------------------------------------------------------------------------
+    section_label(ui, &format!("Give Weapons ({})", weapons.len()));
+
+    let give_weap_ok = allowed_of(Cheat::GiveWeapon { hash: 0, equip: false }).is_ok();
+    let mut weap_cats: Vec<String> = Vec::new();
+    for w in &weapons {
+        if !w.category.is_empty() && !weap_cats.contains(&w.category) {
+            weap_cats.push(w.category.clone());
+        }
+    }
+    weap_cats.sort();
+    if !state.weap_category.is_empty() && !weap_cats.iter().any(|c| c == &state.weap_category) {
+        state.weap_category.clear();
+    }
+
+    let weap_needle = state.weap_search.trim().to_ascii_lowercase();
+    let filtered_weapons: Vec<&super::feed::WeaponEntry> = weapons
+        .iter()
+        .filter(|w| {
+            let cat_ok = state.weap_category.is_empty() || w.category == state.weap_category;
+            let text_ok = weap_needle.is_empty()
+                || w.name.to_ascii_lowercase().contains(&weap_needle)
+                || w.category.to_ascii_lowercase().contains(&weap_needle);
+            cat_ok && text_ok
+        })
+        .collect();
+
+    if (state.weap_selected_hash == 0 || !filtered_weapons.iter().any(|w| w.hash == state.weap_selected_hash))
+        && let Some(first) = filtered_weapons.first()
+    {
+        state.weap_selected_hash = first.hash;
+    }
+    let selected_weap_label = filtered_weapons
+        .iter()
+        .find(|w| w.hash == state.weap_selected_hash)
+        .map(|w| format!("{}  [{}]", w.name, w.category))
+        .unwrap_or_else(|| {
+            if weapons.is_empty() {
+                "Waiting for game weapon catalog...".to_owned()
+            } else {
+                "No matching weapons".to_owned()
+            }
+        });
+
+    let weap_frame = egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+            // Row 1: Search box + Category dropdown
+            ui.horizontal(|ui| {
+                let search_w = (ui.available_width() - 146.0).max(110.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.weap_search)
+                        .hint_text("Search weapon...")
+                        .desired_width(search_w),
+                );
+                let cat_text = if state.weap_category.is_empty() {
+                    "All categories"
+                } else {
+                    state.weap_category.as_str()
+                };
+                egui::ComboBox::from_id_salt("cheat weap cat")
+                    .selected_text(RichText::new(cat_text).size(11.0).color(TEXT))
+                    .width(134.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(state.weap_category.is_empty(), "All categories").clicked() {
+                            state.weap_category.clear();
+                        }
+                        for cat in &weap_cats {
+                            if ui.selectable_label(state.weap_category == *cat, cat).clicked() {
+                                state.weap_category = cat.clone();
+                            }
+                        }
+                    });
+            });
+
+            // Row 2: Weapon dropdown (localized display names + categories)
+            let combo_w = (ui.available_width() - 4.0).max(160.0);
+            egui::ComboBox::from_id_salt("cheat weap select")
+                .selected_text(RichText::new(&selected_weap_label).size(11.5).strong().color(TEXT))
+                .width(combo_w)
+                .height(260.0)
+                .show_ui(ui, |ui| {
+                    for w in &filtered_weapons {
+                        let label = format!("{}  ·  {}", w.name, w.category);
+                        if ui.selectable_label(state.weap_selected_hash == w.hash, label).clicked() {
+                            state.weap_selected_hash = w.hash;
+                        }
+                    }
+                });
+
+            // Row 4: Equip in hand toggle + Refresh + Give Weapon button
+            ui.horizontal(|ui| {
+                vice_toggle(ui, &mut state.weap_equip_in_hand);
+                ui.label(
+                    RichText::new("Equip in hand")
+                        .size(11.5)
+                        .color(if state.weap_equip_in_hand { TEXT } else { DIM }),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_give = give_weap_ok && state.weap_selected_hash != 0;
+                    if chip_button(ui, "Give Weapon", can_give, can_give).clicked() {
+                        super::feed::request_cheat(Cheat::GiveWeapon {
+                            hash: state.weap_selected_hash,
+                            equip: state.weap_equip_in_hand,
+                        });
+                    }
+                    if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok())
+                        .on_hover_text("Refresh live catalogs")
+                        .clicked()
+                    {
+                        super::feed::request_cheat(Cheat::RefreshCatalogs);
+                    }
+                });
+            });
+        });
+    if weap_frame.response.hovered() {
+        *inspector = InspectorInfo {
+            title: "Give Weapons".to_owned(),
+            body: cheat_description(Cheat::GiveWeapon { hash: 0, equip: false }).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    // ------------------------------------------------------------------------
     // 3. Wardrobe — Live Clothing & Outfit Changer
     // ------------------------------------------------------------------------
     let wardrobe_title = if clothing_cat.character_label.is_empty() {
@@ -2435,9 +2633,9 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         });
 
     // ------------------------------------------------------------------------
-    // 4. World, Weather Dropdown & Time
+    // 4. World, Weather Dropdown, Time & Physics
     // ------------------------------------------------------------------------
-    section_label(ui, "World · Weather & Time");
+    section_label(ui, "World · Weather, Time & Physics");
 
     let set_weather_ok = allowed_of(Cheat::SetWeather { index: 0, lock: false }).is_ok();
     let next_weather_ok = allowed_of(Cheat::NextWeather).is_ok();
@@ -2598,13 +2796,728 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
             reset_entry: None,
         };
     }
+
+    // Time scale (Slow-Mo & Fast-Forward)
+    let ts_ok = allowed_of(Cheat::SetTimeScale(0)).is_ok();
+    let live_scale = super::feed::time_scale();
+    let ts_sub = format!("Active: {live_scale:.2}×");
+    let ts_non_default = (live_scale - 1.0).abs() > 0.02;
+    let mut ts_slider = state.time_scale_slider;
+    let ts_active = glass_row(
+        ui,
+        state,
+        "cheat.time_scale",
+        "Time scale",
+        Some((&ts_sub, if ts_non_default { ROSE_TEXT } else { DIM })),
+        None,
+        ts_non_default,
+        |ui| {
+            for (scale, text) in CHEAT_TIME_SCALES.into_iter().rev() {
+                let is_cur = (live_scale - scale).abs() < 0.03;
+                if chip_button(ui, text, is_cur, ts_ok).clicked() {
+                    ts_slider = scale;
+                    super::feed::request_cheat(Cheat::SetTimeScale(scale.to_bits()));
+                }
+            }
+        },
+    );
+    if ts_active {
+        *inspector = InspectorInfo {
+            title: "Time Scale".to_owned(),
+            body: cheat_description(Cheat::SetTimeScale(0)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let ts_custom_label = format!("Custom speed  {ts_slider:.2}×");
+    let ts_custom_active = glass_row(
+        ui,
+        state,
+        "cheat.time_scale_custom",
+        &ts_custom_label,
+        None,
+        None,
+        false,
+        |ui| {
+            if chip_button(ui, "Set", false, ts_ok).clicked() {
+                super::feed::request_cheat(Cheat::SetTimeScale(ts_slider.to_bits()));
+            }
+            if vice_slider(ui, &mut ts_slider, 0.1, 3.0).changed() {
+                ts_slider = (ts_slider * 20.0).round() / 20.0;
+            }
+        },
+    );
+    state.time_scale_slider = ts_slider;
+    if ts_custom_active {
+        *inspector = InspectorInfo {
+            title: "Custom Simulation Speed".to_owned(),
+            body: "Drag between 0.10× (slow-motion) and 3.00× (fast-forward) and press Set.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    // Global World Gravity (6 presets in a compact 2-row card so chips never clip)
+    let grav_ok = allowed_of(Cheat::SetGravity(0)).is_ok();
+    let live_grav = super::feed::gravity();
+    let grav_non_default = (live_grav - (-9.8)).abs() > 0.05;
+    let grav_frame = egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, if grav_non_default { ROSE_BORDER } else { BORDER_SUBTLE }))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("World gravity").size(12.0).strong().color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{live_grav:+.2} m/s²"))
+                            .size(11.0)
+                            .color(if grav_non_default { ROSE_TEXT } else { DIM }),
+                    );
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (gz, label) in CHEAT_GRAVITY_PRESETS {
+                    let is_cur = (live_grav - gz).abs() < 0.05;
+                    if chip_button(ui, label, is_cur, grav_ok).clicked() {
+                        super::feed::request_cheat(Cheat::SetGravity(gz.to_bits()));
+                    }
+                }
+            });
+        });
+    if grav_frame.response.hovered() {
+        *inspector = InspectorInfo {
+            title: "World Gravity".to_owned(),
+            body: cheat_description(Cheat::SetGravity(0)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    // Instant Full-Map Fog-of-War Reveal
+    let fog_ok = allowed_of(Cheat::RevealMap(false)).is_ok();
+    let mut reveal_map = super::feed::reveal_map();
+    let fog_active = glass_row(
+        ui,
+        state,
+        "cheat.reveal_map",
+        "Reveal full map",
+        Some(("Disables Fog-of-War on pause map & minimap", DIM)),
+        None,
+        reveal_map,
+        |ui| {
+            ui.add_enabled_ui(fog_ok, |ui| {
+                if vice_toggle(ui, &mut reveal_map).changed() {
+                    super::feed::request_cheat(Cheat::RevealMap(reveal_map));
+                }
+            });
+        },
+    );
+    if fog_active {
+        *inspector = InspectorInfo {
+            title: "Instant Full-Map Fog-of-War Reveal".to_owned(),
+            body: cheat_description(Cheat::RevealMap(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Camera · Live FOV Slider & Free-Cam Hook
+    // ------------------------------------------------------------------------
+    section_label(ui, "Camera · Live FOV & Free-Cam");
+
+    let cam_hooked = super::feed::camera_hooked();
+    let native_fov = super::feed::camera_native_fov();
+    let cur_fov_override = super::feed::camera_fov_override();
+    let fov_active_override = cur_fov_override > 0.0;
+    let fov_sub = if !cam_hooked {
+        "Camera hook inactive on this build".to_owned()
+    } else if fov_active_override {
+        format!("Override: {cur_fov_override:.0}° (native {native_fov:.0}°)")
+    } else if native_fov > 0.0 {
+        format!("Auto · game native {native_fov:.0}°")
+    } else {
+        "Auto · waiting for active camera".to_owned()
+    };
+
+    let mut fov_slider = if fov_active_override { cur_fov_override } else { state.fov_slider };
+    let fov_row_active = glass_row(
+        ui,
+        state,
+        "cheat.cam_fov",
+        "Camera FOV",
+        Some((&fov_sub, if fov_active_override { ROSE_TEXT } else { DIM })),
+        None,
+        fov_active_override,
+        |ui| {
+            if chip_button(ui, "Auto", !fov_active_override, cam_hooked).clicked() {
+                super::feed::set_camera_fov_override(0.0);
+            }
+            for (deg, text) in CHEAT_FOV_PRESETS.into_iter().rev() {
+                let is_cur = fov_active_override && (cur_fov_override - deg).abs() < 1.0;
+                if chip_button(ui, text, is_cur, cam_hooked).clicked() {
+                    fov_slider = deg;
+                    super::feed::set_camera_fov_override(deg);
+                }
+            }
+        },
+    );
+    if fov_row_active {
+        *inspector = InspectorInfo {
+            title: "Live Camera FOV".to_owned(),
+            body: "Overrides vertical field of view live every frame (25°–120°). Click Auto to return control to the game.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let fov_slider_label = format!("FOV slider  {fov_slider:.0}°");
+    let fov_slider_active = glass_row(
+        ui,
+        state,
+        "cheat.cam_fov_slider",
+        &fov_slider_label,
+        None,
+        None,
+        false,
+        |ui| {
+            ui.add_enabled_ui(cam_hooked, |ui| {
+                if vice_slider(ui, &mut fov_slider, 25.0, 120.0).changed() {
+                    fov_slider = fov_slider.round();
+                    super::feed::set_camera_fov_override(fov_slider);
+                }
+            });
+        },
+    );
+    state.fov_slider = fov_slider;
+    if fov_slider_active {
+        *inspector = InspectorInfo {
+            title: "Live FOV Slider".to_owned(),
+            body: "Drag continuously between 25° (telephoto) and 120° (ultra-wide). Updates the camera projection live every frame.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let fc_ok = cam_hooked && allowed_of(Cheat::FreeCam(false)).is_ok();
+    let mut freecam = super::feed::freecam_enabled();
+    let fc_pos = super::feed::freecam_pos();
+    let fc_sub = if freecam {
+        if super::feed::menu_passthrough() {
+            format!("Pos ({:.0}, {:.0}, {:.0}) · RMB drag aim · WASD/E/Q active", fc_pos[0], fc_pos[1], fc_pos[2])
+        } else {
+            format!("Pos ({:.0}, {:.0}, {:.0}) · Close F1 for mouse aim + WASD", fc_pos[0], fc_pos[1], fc_pos[2])
+        }
+    } else {
+        "Mouse aim · WASD move · E/Q up/down · Shift 4× · Alt slow".to_owned()
+    };
+    let fc_active = glass_row(
+        ui,
+        state,
+        "cheat.freecam",
+        "Free-Cam",
+        Some((&fc_sub, if freecam { ROSE_TEXT } else { DIM })),
+        None,
+        freecam,
+        |ui| {
+            ui.add_enabled_ui(fc_ok, |ui| {
+                if vice_toggle(ui, &mut freecam).changed() {
+                    super::feed::request_cheat(Cheat::FreeCam(freecam));
+                }
+            });
+            if freecam && chip_button(ui, "TP Player Here", true, allowed_of(Cheat::TeleportToFreeCam).is_ok()).clicked() {
+                super::feed::request_cheat(Cheat::TeleportToFreeCam);
+            }
+        },
+    );
+    if fc_active {
+        *inspector = InspectorInfo {
+            title: "Free-Cam Hook".to_owned(),
+            body: cheat_description(Cheat::FreeCam(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let mut fc_speed = super::feed::freecam_speed();
+    let mut fc_freeze = super::feed::freecam_freeze_player();
+    let fc_opts_label = format!("Fly speed  {fc_speed:.0} m/s");
+    let fc_opts_active = glass_row(
+        ui,
+        state,
+        "cheat.freecam_opts",
+        &fc_opts_label,
+        Some(("Freeze player while flying", DIM)),
+        None,
+        false,
+        |ui| {
+            if vice_toggle(ui, &mut fc_freeze).changed() {
+                super::feed::set_freecam_freeze_player(fc_freeze);
+            }
+            if vice_slider(ui, &mut fc_speed, 2.0, 150.0).changed() {
+                fc_speed = fc_speed.round();
+                super::feed::set_freecam_speed(fc_speed);
+            }
+        },
+    );
+    if fc_opts_active {
+        *inspector = InspectorInfo {
+            title: "Free-Cam Speed & Freeze".to_owned(),
+            body: "Adjust base camera flight speed (Shift = 4× boost, Alt = 0.2× crawl) and choose whether to freeze your ped while flying.".to_owned(),
+            reset_entry: None,
+        };
+    }
+}
+
+// ============================================================================
+// Tab 6: Tunables (Live Tunable Manager Explorer & Real-Time Editor)
+// ============================================================================
+
+fn tunable_type_color(val: &super::feed::TunableValue) -> Color32 {
+    use super::feed::TunableValue;
+    match val {
+        TunableValue::Bool(_) => TEAL,
+        TunableValue::F32(_) | TunableValue::F64(_) => ROSE_TEXT,
+        TunableValue::Vec2(_) | TunableValue::Vec3(_) | TunableValue::Vec4(_) => AMBER,
+        _ => SUBTEXT,
+    }
+}
+
+fn tunables_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    use super::feed::{Cheat, Outcome, TunableEdit, TunableValue};
+
+    let cheats = super::feed::cheats();
+    let Some(each) = cheats.each.as_ref() else {
+        note(ui, "Verifying Live Tunable Manager once loaded...", AMBER);
+        return;
+    };
+    let allowed_of = |c: Cheat| each.iter().find(|e| e.0 == c.kind()).map_or(Err("Not checked.".to_owned()), |e| e.1.clone());
+    let refresh_ok = allowed_of(Cheat::RefreshTunables).is_ok();
+    let edit_ok = allowed_of(Cheat::ApplyTunableEdit).is_ok();
+
+    if let Err(why) = allowed_of(Cheat::RefreshTunables) {
+        note(ui, &why, BAD);
+        return;
+    }
+
+    let groups = super::feed::tunables();
+    if !state.tunable_auto_requested && groups.is_empty() && refresh_ok {
+        state.tunable_auto_requested = true;
+        super::feed::request_cheat(Cheat::RefreshTunables);
+    }
+
+    // Recent tunable action status banner.
+    if let Some((c, outcome, what, at)) = cheats.done.last()
+        && matches!(c.kind(), Cheat::RefreshTunables | Cheat::ApplyTunableEdit)
+        && at.elapsed().as_secs_f32() < 14.0
+    {
+        let col = match outcome {
+            Outcome::Waiting => AMBER,
+            Outcome::Refused => BAD,
+            Outcome::Applied => TEAL,
+        };
+        note(ui, what, col);
+        ui.add_space(2.0);
+    }
+
+    let total_fields: usize = groups.iter().map(|g| g.fields.len()).sum();
+    let named_fields: usize = groups.iter().flat_map(|g| g.fields.iter()).filter(|f| !f.name.is_empty()).count();
+    let modified_fields: usize = groups.iter().flat_map(|g| g.fields.iter()).filter(|f| f.is_modified()).count();
+
+    section_label(
+        ui,
+        &format!("Live Tunable Manager · {} groups · {} fields ({} named)", groups.len(), total_fields, named_fields),
+    );
+
+    // Search, Named/Edited filters, Refresh & Group Selector card.
+    let needle = state.tunable_search.trim().to_ascii_lowercase();
+    let filtered_groups: Vec<&super::feed::TunableGroup> = groups
+        .iter()
+        .filter(|g| {
+            let has_mod = !state.tunable_modified_only || g.fields.iter().any(|f| f.is_modified());
+            let has_named = !state.tunable_named_only || g.fields.iter().any(|f| !f.name.is_empty());
+            if !has_mod || !has_named {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            g.name.to_ascii_lowercase().contains(&needle)
+                || g.fields.iter().any(|f| {
+                    f.name.to_ascii_lowercase().contains(&needle)
+                        || f.obj_name.to_ascii_lowercase().contains(&needle)
+                        || format!("{:#010x}", f.name_hash).contains(&needle)
+                        || format!("{:#010x}", f.obj_hash).contains(&needle)
+                        || f.value.type_tag().to_ascii_lowercase().contains(&needle)
+                })
+        })
+        .collect();
+
+    if (state.tunable_selected_group.is_empty()
+        || !filtered_groups.iter().any(|g| g.name == state.tunable_selected_group))
+        && let Some(first) = filtered_groups.first()
+    {
+        state.tunable_selected_group = first.name.clone();
+    }
+
+    let cur_pos = filtered_groups.iter().position(|g| g.name == state.tunable_selected_group);
+    let selected_group = cur_pos.and_then(|i| filtered_groups.get(i).copied());
+
+    egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+            // Row 1: Search input + Named/Edited filters + Refresh button
+            ui.horizontal(|ui| {
+                let search_w = (ui.available_width() - 252.0).max(120.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.tunable_search)
+                        .hint_text("Search name, group, 0xhash, or type...")
+                        .desired_width(search_w),
+                );
+                if chip_button(ui, "Named", state.tunable_named_only, true)
+                    .on_hover_text("Show only fields with resolved or custom names")
+                    .clicked()
+                {
+                    state.tunable_named_only = !state.tunable_named_only;
+                }
+                let mod_label = if modified_fields > 0 {
+                    format!("Edited ({modified_fields})")
+                } else {
+                    "Edited".to_owned()
+                };
+                if chip_button(ui, &mod_label, state.tunable_modified_only, true).clicked() {
+                    state.tunable_modified_only = !state.tunable_modified_only;
+                }
+                if chip_button(ui, "↻ Scan", false, refresh_ok).on_hover_text("Re-scan live tunable groups & reload tunable_names.txt").clicked() {
+                    super::feed::request_cheat(Cheat::RefreshTunables);
+                }
+            });
+
+            // Row 2: Group dropdown + Prev/Next + Reset Group
+            let combo_label = selected_group
+                .map(|g| format!("{}  ({} fields · {} obj)", g.name, g.fields.len(), g.object_count))
+                .unwrap_or_else(|| {
+                    if groups.is_empty() {
+                        "Click ↻ Scan once in world...".to_owned()
+                    } else {
+                        "No matching tunable groups".to_owned()
+                    }
+                });
+            let combo_w = (ui.available_width() - 4.0).max(160.0);
+            egui::ComboBox::from_id_salt("tunable group select")
+                .selected_text(RichText::new(&combo_label).size(11.5).strong().color(TEXT))
+                .width(combo_w)
+                .height(300.0)
+                .show_ui(ui, |ui| {
+                    for g in &filtered_groups {
+                        let g_mod = g.fields.iter().filter(|f| f.is_modified()).count();
+                        let label = if g_mod > 0 {
+                            format!("{}  ·  {} fields  [{} edited]", g.name, g.fields.len(), g_mod)
+                        } else {
+                            format!("{}  ·  {} fields", g.name, g.fields.len())
+                        };
+                        if ui.selectable_label(state.tunable_selected_group == g.name, label).clicked() {
+                            state.tunable_selected_group = g.name.clone();
+                        }
+                    }
+                });
+
+            ui.horizontal(|ui| {
+                let has_groups = !filtered_groups.is_empty();
+                if chip_button(ui, "‹ Prev", false, has_groups).clicked()
+                    && let Some(pos) = cur_pos
+                {
+                    let next_idx = if pos == 0 { filtered_groups.len() - 1 } else { pos - 1 };
+                    state.tunable_selected_group = filtered_groups[next_idx].name.clone();
+                }
+                if chip_button(ui, "Next ›", false, has_groups).clicked()
+                    && let Some(pos) = cur_pos
+                {
+                    let next_idx = (pos + 1) % filtered_groups.len();
+                    state.tunable_selected_group = filtered_groups[next_idx].name.clone();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let group_has_mods = selected_group.is_some_and(|g| g.fields.iter().any(|f| f.is_modified()));
+                    if chip_button(ui, "Reset Group", group_has_mods, group_has_mods && edit_ok).clicked()
+                        && let Some(g) = selected_group
+                    {
+                        super::feed::request_tunable_edit(TunableEdit::ResetGroup { group_name: g.name.clone() });
+                    }
+                });
+            });
+        });
+
+    let Some(group) = selected_group else {
+        if groups.is_empty() {
+            ui.add_space(6.0);
+            note(ui, "Waiting for the game to register Live Tunable Manager groups, or press ↻ Scan.", DIM);
+        }
+        return;
+    };
+
+    // Filter fields inside the selected group.
+    let group_name_matches = !needle.is_empty() && group.name.to_ascii_lowercase().contains(&needle);
+    let visible_fields: Vec<&super::feed::TunableField> = group
+        .fields
+        .iter()
+        .filter(|f| {
+            if state.tunable_modified_only && !f.is_modified() {
+                return false;
+            }
+            if state.tunable_named_only && f.name.is_empty() {
+                return false;
+            }
+            if needle.is_empty() || group_name_matches {
+                return true;
+            }
+            f.name.to_ascii_lowercase().contains(&needle)
+                || f.obj_name.to_ascii_lowercase().contains(&needle)
+                || format!("{:#010x}", f.name_hash).contains(&needle)
+                || format!("{:#010x}", f.obj_hash).contains(&needle)
+                || format!("+{:#x}", f.offset).contains(&needle)
+                || f.value.type_tag().to_ascii_lowercase().contains(&needle)
+        })
+        .collect();
+
+    section_label(ui, &format!("{} ({} fields)", group.name, visible_fields.len()));
+
+    if visible_fields.is_empty() {
+        note(ui, "No matching scalar/vector parStructure fields in this group.", DIM);
+        return;
+    }
+
+    let multi_obj = group.object_count > 1;
+    let mut last_obj_idx: Option<u16> = None;
+
+    for f in visible_fields.iter().take(250) {
+        if multi_obj && last_obj_idx != Some(f.obj_index) {
+            last_obj_idx = Some(f.obj_index);
+            ui.add_space(3.0);
+            let obj_hdr = if f.obj_name.is_empty() {
+                format!("Object #{}  ·  hash {:#010x}  ·  struct {:#010x}", f.obj_index + 1, f.obj_hash, f.struct_hash)
+            } else {
+                format!("Object #{}  ·  {}  ({:#010x})", f.obj_index + 1, f.obj_name, f.obj_hash)
+            };
+            ui.label(RichText::new(obj_hdr).size(10.5).monospace().color(AMBER));
+        }
+
+        let modified = f.is_modified();
+        let is_renaming = state.tunable_renaming_hash == Some(f.name_hash) && f.name_hash != 0;
+        let row_resp = egui::Frame::new()
+            .fill(if modified { rgba(24, 22, 24, 235) } else { GLASS_PANEL })
+            .stroke(Stroke::new(1.0f32, if modified { ROSE_BORDER } else { BORDER_SUBTLE }))
+            .corner_radius(2.0)
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 2.0).max(160.0));
+                ui.horizontal(|ui| {
+                    // Left: Type pill + Resolved Name (or Offset/Hash) + Inline Rename editor
+                    pill_badge(ui, f.value.type_tag(), GLASS_WELL, tunable_type_color(&f.value));
+                    if is_renaming {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.tunable_rename_buf)
+                                .hint_text("Enter field name...")
+                                .desired_width(180.0),
+                        );
+                        let commit = (resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                            || chip_button(ui, "Save", true, true).clicked();
+                        let cancel = ui.input(|i| i.key_pressed(Key::Escape))
+                            || chip_button(ui, "Cancel", false, true).clicked();
+                        if commit {
+                            super::feed::set_custom_tunable_name(f.name_hash, state.tunable_rename_buf.clone());
+                            state.tunable_renaming_hash = None;
+                        } else if cancel {
+                            state.tunable_renaming_hash = None;
+                        }
+                    } else if !f.name.is_empty() {
+                        ui.label(RichText::new(&f.name).size(11.5).strong().color(TEXT));
+                        ui.label(RichText::new(format!("+{:#04x}", f.offset)).size(10.0).monospace().color(FAINT));
+                    } else {
+                        ui.label(RichText::new(format!("+{:#04x}", f.offset)).size(11.0).monospace().color(TEXT));
+                        ui.label(RichText::new(format!("{:#010x}", f.name_hash)).size(10.5).monospace().color(DIM));
+                    }
+
+                    // Right: Rename button + Reset button (if modified) + Live inline value editor
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !is_renaming
+                            && f.name_hash != 0
+                            && chip_button(ui, "Rename", false, true)
+                                .on_hover_text("Name this field (saved to tunable_names.txt)")
+                                .clicked()
+                        {
+                            state.tunable_renaming_hash = Some(f.name_hash);
+                            state.tunable_rename_buf = f.name.clone();
+                        }
+                        if modified
+                            && chip_button(ui, "Reset", false, edit_ok)
+                                .on_hover_text(format!("Reset to {}", f.original.format_short()))
+                                .clicked()
+                        {
+                            super::feed::request_tunable_edit(TunableEdit::SetField {
+                                obj_ptr: f.obj_ptr,
+                                offset: f.offset,
+                                value: f.original.clone(),
+                            });
+                        }
+
+                        ui.add_enabled_ui(edit_ok, |ui| {
+                            let mut next_val: Option<TunableValue> = None;
+                            match &f.value {
+                                TunableValue::Bool(v) => {
+                                    let mut cur = *v;
+                                    if vice_toggle(ui, &mut cur).changed() {
+                                        next_val = Some(TunableValue::Bool(cur));
+                                    }
+                                }
+                                TunableValue::F32(v) => {
+                                    let mut cur = *v;
+                                    let speed = (cur.abs() * 0.01).clamp(0.01, 5.0);
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(speed).max_decimals(3)).changed() {
+                                        next_val = Some(TunableValue::F32(cur));
+                                    }
+                                }
+                                TunableValue::F64(v) => {
+                                    let mut cur = *v;
+                                    let speed = (cur.abs() * 0.01).clamp(0.01, 5.0);
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(speed).max_decimals(3)).changed() {
+                                        next_val = Some(TunableValue::F64(cur));
+                                    }
+                                }
+                                TunableValue::I8(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(0.5)).changed() {
+                                        next_val = Some(TunableValue::I8(cur));
+                                    }
+                                }
+                                TunableValue::U8(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(0.5)).changed() {
+                                        next_val = Some(TunableValue::U8(cur));
+                                    }
+                                }
+                                TunableValue::I16(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(1.0)).changed() {
+                                        next_val = Some(TunableValue::I16(cur));
+                                    }
+                                }
+                                TunableValue::U16(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(1.0)).changed() {
+                                        next_val = Some(TunableValue::U16(cur));
+                                    }
+                                }
+                                TunableValue::I32(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(1.0)).changed() {
+                                        next_val = Some(TunableValue::I32(cur));
+                                    }
+                                }
+                                TunableValue::U32(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(1.0)).changed() {
+                                        next_val = Some(TunableValue::U32(cur));
+                                    }
+                                }
+                                TunableValue::I64(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(1.0)).changed() {
+                                        next_val = Some(TunableValue::I64(cur));
+                                    }
+                                }
+                                TunableValue::U64(v) => {
+                                    let mut cur = *v;
+                                    if ui.add(egui::DragValue::new(&mut cur).speed(1.0)).changed() {
+                                        next_val = Some(TunableValue::U64(cur));
+                                    }
+                                }
+                                TunableValue::Vec2(v) => {
+                                    let mut cur = *v;
+                                    let mut changed = false;
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[1]).prefix("y:").speed(0.05).max_decimals(2)).changed();
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[0]).prefix("x:").speed(0.05).max_decimals(2)).changed();
+                                    if changed {
+                                        next_val = Some(TunableValue::Vec2(cur));
+                                    }
+                                }
+                                TunableValue::Vec3(v) => {
+                                    let mut cur = *v;
+                                    let mut changed = false;
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[2]).prefix("z:").speed(0.05).max_decimals(2)).changed();
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[1]).prefix("y:").speed(0.05).max_decimals(2)).changed();
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[0]).prefix("x:").speed(0.05).max_decimals(2)).changed();
+                                    if changed {
+                                        next_val = Some(TunableValue::Vec3(cur));
+                                    }
+                                }
+                                TunableValue::Vec4(v) => {
+                                    let mut cur = *v;
+                                    let mut changed = false;
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[3]).prefix("w:").speed(0.05).max_decimals(2)).changed();
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[2]).prefix("z:").speed(0.05).max_decimals(2)).changed();
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[1]).prefix("y:").speed(0.05).max_decimals(2)).changed();
+                                    changed |= ui.add(egui::DragValue::new(&mut cur[0]).prefix("x:").speed(0.05).max_decimals(2)).changed();
+                                    if changed {
+                                        next_val = Some(TunableValue::Vec4(cur));
+                                    }
+                                }
+                            }
+                            if let Some(value) = next_val {
+                                super::feed::request_tunable_edit(TunableEdit::SetField {
+                                    obj_ptr: f.obj_ptr,
+                                    offset: f.offset,
+                                    value,
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+
+        if row_resp.response.hovered() {
+            let title = if f.name.is_empty() {
+                format!("{} · +{:#x} ({:#010x})", group.name, f.offset, f.name_hash)
+            } else {
+                format!("{} · {} (+{:#x}, {:#010x})", group.name, f.name, f.offset, f.name_hash)
+            };
+            *inspector = InspectorInfo {
+                title,
+                body: format!(
+                    "Type {} · Default {} · Click Rename to name this hash (persisted to %LOCALAPPDATA%\\revictory\\tunable_names.txt; also supports wordlists).",
+                    f.value.type_tag(),
+                    f.original.format_short()
+                ),
+                reset_entry: None,
+            };
+        }
+    }
+
+    if visible_fields.len() > 250 {
+        ui.add_space(4.0);
+        note(
+            ui,
+            &format!("Showing first 250 of {} fields — use the search box to narrow down.", visible_fields.len()),
+            DIM,
+        );
+    }
 }
 
 // ============================================================================
 // Tab 6: Dev (Opt-in Deep Telemetry, Tools, Streaming, 17 Lighting Internals)
 // ============================================================================
 
-fn dev_tab(ui: &mut egui::Ui, stats: &Stats, actions: &mut Vec<Action>, state: &mut MenuState, inspector: &mut InspectorInfo) {
+fn dev_tab(
+    ui: &mut egui::Ui,
+    stats: &Stats,
+    actions: &mut Vec<Action>,
+    state: &mut MenuState,
+    ambient_on: bool,
+    inspector: &mut InspectorInfo,
+) {
     // 1. Live Telemetry
     egui::CollapsingHeader::new(RichText::new("LIVE TELEMETRY & MEMORY").size(10.5).strong().color(ROSE_TEXT))
         .default_open(true)
@@ -2778,34 +3691,55 @@ fn dev_tab(ui: &mut egui::Ui, stats: &Stats, actions: &mut Vec<Action>, state: &
             }
         });
 
-    // 4. Advanced Lighting Stand-in Internals (17 controls tucked cleanly here)
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new(RichText::new("LIGHTING STAND-IN INTERNALS (17)").size(10.5).strong().color(ROSE_TEXT))
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for name in [
-                "VICTORY_AMBIENT_CAMERA",
-                "VICTORY_AMBIENT_SHADE radius",
-                "VICTORY_AMBIENT_LIGHTS",
-                "VICTORY_AMBIENT_SECONDARY",
-                "VICTORY_AMBIENT_ALPHA",
-                "VICTORY_AMBIENT_AIR",
-                "VICTORY_AMBIENT_SETTLE ms",
-                "VICTORY_AMBIENT_SETTLE jump",
-                "VICTORY_REFLECT_GLASS",
-                "VICTORY_REFLECT_WATER",
-                "VICTORY_REFLECT_RAYMISS",
-                "VICTORY_REFLECT_STANDIN_MOST",
-                "VICTORY_REFLECT_STANDIN_LEAST",
-                "VICTORY_REFLECT_SKYLIT",
-                "VICTORY_AMBIENT_LOCAL_GATE",
-                "VICTORY_LASER_DEPTH",
-                "VICTORY_PARTICLE_DEPTH",
-            ] {
-                entry_row_by_name(ui, state, name, None, inspector);
-            }
-        });
+    // 4. Lighting Stand-in Tunables (only shown when stand-in is active)
+    if ambient_on {
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new("LIGHTING STAND-IN TUNABLES (21)").size(10.5).strong().color(ROSE_TEXT))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                entry_row_by_name(ui, state, "VICTORY_AMBIENT", Some(("Hotkeys: F6 / F7", DIM)), inspector);
+                entry_row_by_name(ui, state, "VICTORY_AMBIENT_SHADE on", Some(("Depth contact AO · Hotkey: F8", DIM)), inspector);
+                if crate::live::AMBIENT_SHADED.get() {
+                    entry_row_by_name(ui, state, "VICTORY_AMBIENT_SHADE strength", None, inspector);
+                }
+                entry_row_by_name(
+                    ui,
+                    state,
+                    "VICTORY_REFLECT_STANDIN",
+                    Some(("Prevents sky bleed on indoor floors when RT is off", DIM)),
+                    inspector,
+                );
+                ui.horizontal(|ui| {
+                    if chip_button(ui, "Restore Launch Lighting (F9)", false, true).clicked() {
+                        crate::ambient::reset();
+                        tracing::info!("menu: lighting back to what the run started with");
+                    }
+                });
+                ui.add_space(4.0);
+                for name in [
+                    "VICTORY_AMBIENT_CAMERA",
+                    "VICTORY_AMBIENT_SHADE radius",
+                    "VICTORY_AMBIENT_LIGHTS",
+                    "VICTORY_AMBIENT_SECONDARY",
+                    "VICTORY_AMBIENT_ALPHA",
+                    "VICTORY_AMBIENT_AIR",
+                    "VICTORY_AMBIENT_SETTLE ms",
+                    "VICTORY_AMBIENT_SETTLE jump",
+                    "VICTORY_REFLECT_GLASS",
+                    "VICTORY_REFLECT_WATER",
+                    "VICTORY_REFLECT_RAYMISS",
+                    "VICTORY_REFLECT_STANDIN_MOST",
+                    "VICTORY_REFLECT_STANDIN_LEAST",
+                    "VICTORY_REFLECT_SKYLIT",
+                    "VICTORY_AMBIENT_LOCAL_GATE",
+                    "VICTORY_LASER_DEPTH",
+                    "VICTORY_PARTICLE_DEPTH",
+                ] {
+                    entry_row_by_name(ui, state, name, None, inspector);
+                }
+            });
+    }
 
     // 5. Launch Environment
     let env = crate::live::environment();
@@ -2850,7 +3784,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     let mut open = true;
     let screen = ctx.content_rect();
     let margin = 14.0;
-    let drawer_w = (screen.width() * 0.37).clamp(420.0, 520.0).min((screen.width() - 2.0 * margin).max(320.0));
+    let drawer_w = (screen.width() * 0.46).clamp(560.0, 680.0).min((screen.width() - 2.0 * margin).max(320.0));
     let drawer_h = (screen.height() - 2.0 * margin).max(300.0);
     let drawer_rect = Rect::from_min_size(pos2(screen.left() + margin, screen.top() + margin), vec2(drawer_w, drawer_h));
 
@@ -2859,8 +3793,10 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
         state.tab = Tab::Display;
     }
 
-    // Q / E keyboard tab cycling when no text field has focus.
-    if !wants_keyboard() {
+    super::feed::set_menu_open(super::overlay_active());
+
+    // Q / E keyboard tab cycling when no text field has focus and pass-through is off.
+    if !wants_keyboard() && !crate::live::MENU_PASSTHROUGH.get() {
         let prev = ui_key(ctx, Key::Q);
         let next = ui_key(ctx, Key::E);
         if (prev || next) && let Some(pos) = shown.iter().position(|(t, _)| *t == state.tab) {
@@ -2905,6 +3841,17 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 ui.label(RichText::new("CTORY").size(14.0).strong().color(TEXT));
                 ui.add_space(7.0);
                 pill_badge(ui, "F1", GLASS_WELL, DIM);
+                ui.add_space(6.0);
+                let pt = crate::live::MENU_PASSTHROUGH.get();
+                let pt_label = if pt { "Move: ON" } else { "Move: OFF" };
+                if chip_button(ui, pt_label, pt, true)
+                    .on_hover_text("Toggle in-game movement while this menu is open")
+                    .clicked()
+                {
+                    crate::live::MENU_PASSTHROUGH.store(!pt);
+                    crate::live::menu_passthrough_changed();
+                    super::feed::set_menu_open(super::overlay_active());
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -2984,10 +3931,10 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                     match state.tab {
                         Tab::Display => display_tab(ui, stats, state, &mut inspector),
                         Tab::Graphics => graphics_tab(ui, state, &mut inspector),
-                        Tab::Lighting => lighting_tab(ui, state, ambient_on, &mut inspector),
                         Tab::Overlay => overlay_tab(ui, state, &mut inspector),
                         Tab::Cheats => cheats_tab(ui, state, &mut inspector),
-                        Tab::Dev => dev_tab(ui, stats, actions, state, &mut inspector),
+                        Tab::Tunables => tunables_tab(ui, state, &mut inspector),
+                        Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
                     }
                     ui.add_space(6.0);
                 });
@@ -3382,16 +4329,20 @@ pub(crate) mod tests {
             });
             assert!(!out.shapes.is_empty());
         }
-        // Directly exercise Cheats and Dev tabs even when opt-in flags are off.
+        // Directly exercise Cheats, Tunables, and Dev tabs even when opt-in flags are off.
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut insp = InspectorInfo::default();
                 let mut actions = Vec::new();
                 cheats_tab(ui, &mut state, &mut insp);
-                dev_tab(ui, &stats, &mut actions, &mut state, &mut insp);
+                tunables_tab(ui, &mut state, &mut insp);
+                dev_tab(ui, &stats, &mut actions, &mut state, true, &mut insp);
+                dev_tab(ui, &stats, &mut actions, &mut state, false, &mut insp);
             });
         });
         assert!(!out.shapes.is_empty());
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
     }
 
     #[test]
@@ -3443,9 +4394,10 @@ pub(crate) mod tests {
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
             let ctx = egui::Context::default();
             apply_style(&ctx);
-            let mut state = MenuState { tab: Tab::Dev, ..Default::default() };
+            let mut state = MenuState::default();
+            state.tab = Tab::Dev;
             let margin = 14.0_f32;
-            let drawer_w = (w * 0.37_f32).clamp(420.0, 520.0).min((w - 2.0 * margin).max(320.0));
+            let drawer_w = (w * 0.46_f32).clamp(560.0, 680.0).min((w - 2.0 * margin).max(320.0));
             let min_x = margin;
             let max_x = margin + drawer_w;
 

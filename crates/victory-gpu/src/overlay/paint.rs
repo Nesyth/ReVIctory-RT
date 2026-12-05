@@ -203,9 +203,8 @@ impl Painter {
             },
         ];
         let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-            // SAFETY: `b` is a valid compiled shader blob; its buffer pointer stays valid while `b` lives.
+            // SAFETY: the blob's own bytes.
             pShaderBytecode: unsafe { b.GetBufferPointer() },
-            // SAFETY: `b` is a valid compiled shader blob.
             BytecodeLength: unsafe { b.GetBufferSize() },
         };
         // SAFETY: descriptions of live objects, alive through the call.

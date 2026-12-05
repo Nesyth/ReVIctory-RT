@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -111,14 +112,18 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
+    let title = if is_picture_window(parent, width, height) { w!("Revictory") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
+    if parent.is_null() {
+        apply_app_icon(hwnd);
+    }
     hwnd
 }
 
@@ -138,15 +143,60 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
+    let title = if is_picture_window(parent, width, height) {
+        c"Revictory".as_ptr().cast()
+    } else {
+        name
+    };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
+    if parent.is_null() {
+        apply_app_icon(hwnd);
+    }
     hwnd
+}
+
+/// Applies the embedded application icon (resource ID 1 in `victory.exe`) to
+/// a top-level game window. No-op in test binaries that do not link the icon.
+fn apply_app_icon(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: loads the process's embedded icon resource (if present) and assigns it to `hwnd`.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let big = wm::LoadImageW(
+            module,
+            1 as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXICON),
+            wm::GetSystemMetrics(wm::SM_CYICON),
+            wm::LR_DEFAULTCOLOR,
+        );
+        if !big.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, big as LPARAM);
+        }
+        let small = wm::LoadImageW(
+            module,
+            1 as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXSMICON),
+            wm::GetSystemMetrics(wm::SM_CYSMICON),
+            wm::LR_DEFAULTCOLOR,
+        );
+        if !small.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, small as LPARAM);
+        }
+    }
 }
 
 /// A console title sizes its window to its render target (
@@ -665,6 +715,33 @@ mod tests {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn picture_windows_are_titled_revictory() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("Original Title"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut text = [0u16; 32];
+        // SAFETY: our window; the buffer holds 32 characters.
+        unsafe {
+            let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "Revictory");
             wm::DestroyWindow(hwnd);
         }
     }

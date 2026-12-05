@@ -121,11 +121,23 @@ pub(crate) fn menu_open() -> bool {
     enabled() && MENU.load(Relaxed)
 }
 
-/// Whether the menu or in-game Account Picker has the keyboard and the mouse:
-/// the title must not get them (its window's input messages and the emulated
-/// GameInput's readings).
-pub fn captured() -> bool {
+/// Whether the F1 menu or Account Picker is open and wants pointer/text interaction.
+pub(crate) fn overlay_active() -> bool {
     MENU.load(Relaxed) || picker::is_open()
+}
+
+/// Whether the menu or in-game Account Picker blocks keyboard/controller input
+/// from reaching the title (its window's input messages and the emulated
+/// GameInput's readings). When `VICTORY_MENU_PASSTHROUGH` is enabled, input
+/// passes through to the game unless a menu text box has keyboard focus.
+pub fn captured() -> bool {
+    if picker::is_open() {
+        return true;
+    }
+    if !MENU.load(Relaxed) {
+        return false;
+    }
+    !crate::live::MENU_PASSTHROUGH.get() || ui::wants_keyboard()
 }
 
 /// Sets the F3 HUD visibility and persists it to `overlay.txt` across restarts.
@@ -148,7 +160,8 @@ pub(crate) fn set_menu(open: bool) {
     if !enabled() || MENU.swap(open, Relaxed) == open {
         return;
     }
-    tracing::info!(open, "overlay: the menu (F1); while open the title gets no keyboard or mouse");
+    feed::set_menu_open(overlay_active());
+    tracing::info!(open, "overlay: the menu (F1); while open the title gets no keyboard or mouse unless pass-through is on");
     input::menu_changed(open);
 }
 
@@ -222,5 +235,25 @@ mod tests {
         assert!(hud_initial_state(None, Some("1")));
         assert!(hud_initial_state(Some(OsStr::new("1")), Some("0")));
         assert!(!hud_initial_state(Some(OsStr::new("0")), Some("1")));
+    }
+
+    #[test]
+    fn menu_open_feed_stays_true_with_passthrough_enabled() {
+        let prev_pt = crate::live::MENU_PASSTHROUGH.get();
+        let prev_menu = MENU.load(Relaxed);
+        crate::live::MENU_PASSTHROUGH.store(true);
+        MENU.store(false, Relaxed);
+        feed::set_menu_open(false);
+
+        set_menu(true);
+        assert!(feed::menu_open(), "feed::menu_open must stay true while menu is open even with Move: ON");
+        assert!(!captured(), "captured stays false with Move: ON and no focused text box");
+
+        set_menu(false);
+        assert!(!feed::menu_open());
+
+        MENU.store(prev_menu, Relaxed);
+        crate::live::MENU_PASSTHROUGH.store(prev_pt);
+        feed::set_menu_open(overlay_active());
     }
 }

@@ -860,13 +860,125 @@ fn mask_operations_on_a_joined_number_give_the_number() {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            for (t, &got) in out[0][..THREADS as usize].iter().enumerate() {
-                assert_eq!(got, want, "{label} {constants:x?} thread {t}");
+            for t in 0..THREADS as usize {
+                assert_eq!(out[0][t], want, "{label} {constants:x?} thread {t}");
             }
         }
         ran += 1;
     }
     if ran == 0 {
         eprintln!("not run on a device; lowered only");
+    }
+}
+
+/// AMD hardware BVH4 (`VICTORY_HW_BVH`): lowering with `TEST_HW_BVH = Some(0x22)`
+/// emits `SLOT_MEMORY_VAS`, `SLOT_AMD_EXT`, and the per-lane `@bvh_va_cache`
+/// global across chained BVH calls (omitted when `TEST_BVH_VA_CACHE = Some(false)`),
+/// and passes DXIL validation cleanly.
+#[test]
+fn amd_hw_bvh_lowers_with_va_table_magic_uav_and_cache_toggle() {
+    struct HwReset;
+    impl Drop for HwReset {
+        fn drop(&mut self) {
+            super::lower::TEST_HW_BVH.set(None);
+            super::lower::TEST_BVH_VA_CACHE.set(None);
+        }
+    }
+    let _reset = HwReset;
+    super::lower::TEST_HW_BVH.set(Some(0x22));
+    super::lower::TEST_BVH_VA_CACHE.set(Some(true));
+
+    // Program with TWO sequential `image_bvh64_intersect_ray` calls so the
+    // per-lane `bvh_va_cache` stays live across both calls (in a single-call
+    // non-looping shader, `victory-dxil` folds the entry store and eliminates
+    // the dead cache global).
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xBE98_03FF,
+        0x0000_0000, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        0xF19C_9F07,
+        0x0006_0D01,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray #1
+        0xF19C_9F07,
+        0x0006_0D01,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray #2
+        0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+        0xE078_1000,
+        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let (mut single, _) = build(true, WHOLE).expect("single hw bvh lowers");
+    assert!(single.root_srvs.contains(&super::SLOT_MEMORY_VAS));
+    assert!(single.root_uavs.contains(&super::SLOT_AMD_EXT));
+    assert!(single.root_uavs.contains(&super::SLOT_FAULTS));
+
+    let (mut cached, _) = build_compute_shader(&native(&words)).expect("chained hw bvh with cache lowers");
+    assert!(
+        cached.root_srvs.contains(&super::SLOT_MEMORY_VAS),
+        "expected SLOT_MEMORY_VAS in root_srvs: {:?}",
+        cached.root_srvs
+    );
+    assert!(
+        cached.root_uavs.contains(&super::SLOT_AMD_EXT),
+        "expected SLOT_AMD_EXT in root_uavs: {:?}",
+        cached.root_uavs
+    );
+
+    super::lower::TEST_BVH_VA_CACHE.set(Some(false));
+    let (mut direct, _) = build_compute_shader(&native(&words)).expect("chained hw bvh without cache lowers");
+    assert!(direct.root_srvs.contains(&super::SLOT_MEMORY_VAS));
+    assert!(direct.root_uavs.contains(&super::SLOT_AMD_EXT));
+    assert_ne!(
+        cached.dxil, direct.dxil,
+        "VICTORY_BVH_VA_CACHE=1 and =0 must emit distinct DXIL"
+    );
+    assert!(
+        cached.dxil.len() > direct.dxil.len(),
+        "expected cached HW BVH DXIL ({} bytes) to be larger than direct ({} bytes) due to @bvh_va_cache lookup",
+        cached.dxil.len(),
+        direct.dxil.len()
+    );
+
+    if let Some(dll) = super::validator::Validator::default_path()
+        && let Ok(mut v) = super::validator::Validator::load(Some(&dll))
+    {
+        v.validate(&mut single.dxil).expect("single hw bvh DXIL validates");
+        v.validate(&mut cached.dxil).expect("cached hw bvh DXIL validates");
+        v.validate(&mut direct.dxil).expect("direct hw bvh DXIL validates");
+    }
+
+    // If running on an AMD RDNA 2/3/4 GPU with hardware BVH support, verify
+    // the driver compiles both cached and uncached HW BVH PSOs cleanly.
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(host) = Host::new(false)
+        && let Some(guard) = super::host::enable_amd_bvh(&host.device)
+    {
+        host.compute_pipeline(&cached)
+            .expect("AMD driver compiles cached HW BVH PSO");
+        host.compute_pipeline(&direct)
+            .expect("AMD driver compiles direct HW BVH PSO");
+        drop(guard);
     }
 }

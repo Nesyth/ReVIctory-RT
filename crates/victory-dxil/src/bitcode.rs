@@ -437,6 +437,21 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    /// Number of non-terminator instructions currently in `block`.
+    pub fn block_len(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Moves instructions pushed to `block` since `mark` to the front of `block`
+    /// while preserving their order (used for lazy entry-block initialization).
+    pub fn prepend_from(&mut self, block: usize, mark: usize) {
+        let body = &mut self.blocks[block].body;
+        if mark > 0 && mark < body.len() {
+            let shift = body.len() - mark;
+            body.rotate_right(shift);
+        }
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -560,6 +575,12 @@ impl Module {
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+    pub fn block_term(&self, block: usize) -> Option<Term> {
+        self.blocks[block].term
+    }
 
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
@@ -608,32 +629,6 @@ impl Module {
             });
         }
         live
-    }
-
-    /// Blocks reached from the entry in reverse postorder, so every block
-    /// follows its forward predecessors.
-    fn reverse_postorder(&self) -> Vec<usize> {
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match successors(self.blocks[b].term).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        post
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -793,7 +788,26 @@ impl Module {
         // its forward predecessors (drivers take a branch to an earlier
         // block for a loop's back edge).
         let succs = |b: usize| successors(self.blocks[b].term);
-        let post = self.reverse_postorder();
+        let mut seen = vec![false; self.blocks.len()];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in post.iter().enumerate() {
             pos[b] = n as u64;

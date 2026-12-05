@@ -193,14 +193,11 @@ unsafe fn fft_stages_avx2(
 
     // Stage 3: len = 8, half = 4 (4-wide SSE/AVX butterfly).
     if n >= 8 {
-        // SAFETY: `n >= 8` is a power of two, so `cos` has at least `n - 1 >= 7` elements (`3..7` in bounds) and AVX2/FMA is enabled.
         let wr = unsafe { _mm_loadu_ps(cos.as_ptr().add(3)) };
-        // SAFETY: `n >= 8` is a power of two, so `sin` has at least `n - 1 >= 7` elements (`3..7` in bounds) and AVX2/FMA is enabled.
         let wi = unsafe { _mm_loadu_ps(sin.as_ptr().add(3)) };
         let rp = re.as_mut_ptr();
         let ip = im.as_mut_ptr();
         for start in (0..n).step_by(8) {
-            // SAFETY: `re` and `im` have length `n` (a multiple of 8), so `start..start + 8` is in bounds.
             unsafe {
                 let ra = _mm_loadu_ps(rp.add(start));
                 let ia = _mm_loadu_ps(ip.add(start));
@@ -222,14 +219,11 @@ unsafe fn fft_stages_avx2(
     let ip = im.as_mut_ptr();
     while half < n {
         let len = half * 2;
-        // SAFETY: `half < n` and `cos.len() == n - 1`, so `half - 1` is in bounds.
         let wrp = unsafe { cos.as_ptr().add(half - 1) };
-        // SAFETY: `half < n` and `sin.len() == n - 1`, so `half - 1` is in bounds.
         let wip = unsafe { sin.as_ptr().add(half - 1) };
         for start in (0..n).step_by(len) {
             let mut k = 0usize;
             while k < half {
-                // SAFETY: `half` is a multiple of 8 and `start + k + half + 8 <= n`, so all 8-lane twiddle and data accesses are in bounds.
                 unsafe {
                     let wr = _mm256_loadu_ps(wrp.add(k));
                     let wi = _mm256_loadu_ps(wip.add(k));
@@ -256,7 +250,6 @@ unsafe fn fft_stages_avx2(
             let vs = _mm256_set1_ps(scale);
             let mut i = 0usize;
             while i < n {
-                // SAFETY: `n >= 8` is a power of two, so `i..i + 8` stays within `re` and `im`.
                 unsafe {
                     _mm256_storeu_ps(rp.add(i), _mm256_mul_ps(_mm256_loadu_ps(rp.add(i)), vs));
                     _mm256_storeu_ps(ip.add(i), _mm256_mul_ps(_mm256_loadu_ps(ip.add(i)), vs));
@@ -291,7 +284,6 @@ unsafe fn mac_bins_avx2(
     let hip = hi.as_ptr();
     let mut b = 0usize;
     while b < chunks {
-        // SAFETY: `chunks = bins & !7 <= bins` and callers pass slices of length `bins`, so `b..b + 8` is in bounds for all six slices.
         unsafe {
             let ar = _mm256_loadu_ps(xrp.add(b));
             let ai = _mm256_loadu_ps(xip.add(b));

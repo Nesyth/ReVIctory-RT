@@ -953,16 +953,14 @@ mod tests {
         for view in [one, two] {
             assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
         }
-        // SAFETY: `two + 8` is inside the test's mapped view, opened for writing by the handler.
+        // SAFETY (all): a view, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert!(writable(two) && !writable(one));
-        // SAFETY: `one + 8` is inside the test's mapped view, opened for writing by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
         assert!(writable(two) && writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
         // Written at the view that was left as it was, after the other.
-        // SAFETY: `two + 8` is inside the test's mapped view, opened for writing by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "not clean, though never opened");
         assert!(!writable(two) && !writable(one));
@@ -970,7 +968,6 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         // Of a page that was told at one view, a kernel write to the other
         // finds it open.
-        // SAFETY: `two + 8` is inside the test's mapped view, opened for writing by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert!(!writable(one));
         writing(one, 8);
@@ -990,13 +987,12 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         rests(true);
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "nothing written: as it was");
-        // SAFETY: `two + 8` is inside the test's mapped view, opened for writing by the handler.
+        // SAFETY (all): a view, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         for _ in 0..3 {
             assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
             assert!(writable(two), "no fault for the next write");
             assert!(writes(two, two + BLOCK, true).is_some() && !published(two, two + BLOCK) && !published(one, one + BLOCK));
-            // SAFETY: `two + 8` is inside the test's mapped writable view.
             unsafe { ((two + 8) as *mut u8).write(1) };
         }
         rests(false);
@@ -1101,23 +1097,15 @@ mod tests {
         };
         for round in 1..200u32 {
             quiet();
-            // SAFETY: `one + 64` is a 4-byte-aligned address inside the test's mapped view.
+            // SAFETY (all): words of the view.
             unsafe { ((one + 64) as *mut u32).write_volatile(round) };
-            // SAFETY: `two + 64` is a 4-byte-aligned address inside the test's mapped view.
             let was = unsafe { AtomicU32::from_ptr((two + 64) as *mut u32) }.fetch_sub(1, Ordering::SeqCst);
-            // SAFETY: `one + 64` is a 4-byte-aligned address inside the test's mapped view.
-            let now = unsafe { ((one + 64) as *const u32).read_volatile() };
-            assert_eq!((was, now), (round, round - 1));
+            assert_eq!((was, unsafe { ((one + 64) as *const u32).read_volatile() }), (round, round - 1));
             let bytes = vec![round as u8; 3000 + round as usize];
             // Over the end of the first block.
-            // SAFETY: `one + BLOCK - 1000..+bytes.len()` lies inside the test's `SIZE`-byte mapped view.
-            let copied = unsafe { copy((one + BLOCK - 1000) as *mut u8, bytes.as_ptr(), bytes.len()) };
-            assert_eq!(copied as usize, one + BLOCK - 1000);
-            // SAFETY: `two + BLOCK - 1000..+bytes.len()` lies inside the test's `SIZE`-byte mapped view.
+            assert_eq!(unsafe { copy((one + BLOCK - 1000) as *mut u8, bytes.as_ptr(), bytes.len()) } as usize, one + BLOCK - 1000);
             let there = unsafe { std::slice::from_raw_parts((two + BLOCK - 1000) as *const u8, bytes.len()) };
-            // SAFETY: `two + BLOCK + 2000 + round` lies inside the test's `SIZE`-byte mapped view.
-            let past = unsafe { ((two + BLOCK + 2000 + round as usize) as *const u8).read_volatile() };
-            assert!(there == bytes && past != round as u8);
+            assert!(there == bytes && unsafe { ((two + BLOCK + 2000 + round as usize) as *const u8).read_volatile() } != round as u8);
             kept += usize::from(!writable(one) && !writable(two));
             for view in [one, two] {
                 assert_eq!(guard(view, view + SIZE), Some(pages(view)), "round {round}");
@@ -1127,11 +1115,9 @@ mod tests {
         assert!(kept > 10, "the guard stayed {kept} times: {:?}", crate::titlewrite::DONE);
         // What is there already is not written: nothing to tell.
         for k in 0..10 {
-            // SAFETY: `one + 64` is a 4-byte-aligned address inside the test's mapped view.
+            // SAFETY (all): as above.
             unsafe { ((one + 64) as *mut u32).write_volatile(198) };
-            // SAFETY: `one + BLOCK - 900..+1500` lies inside the test's `SIZE`-byte mapped view.
             let same = unsafe { std::slice::from_raw_parts((one + BLOCK - 900) as *const u8, 1500) }.to_vec();
-            // SAFETY: `one + BLOCK - 900..+same.len()` lies inside the test's `SIZE`-byte mapped view.
             unsafe { copy((one + BLOCK - 900) as *mut u8, same.as_ptr(), same.len()) };
             assert!(!writable(one) && !writable(two), "{k}");
         }
@@ -1139,7 +1125,6 @@ mod tests {
         // Many stores to a block: it is opened.
         quiet();
         for k in 0..20 {
-            // SAFETY: `one + 128 + k * 4` is a 4-byte-aligned address inside the test's mapped view.
             unsafe { ((one + 128 + k * 4) as *mut u32).write_volatile(7) };
         }
         assert!(writable(one));
@@ -1581,14 +1566,14 @@ mod many_askers_tests {
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
-                        // SAFETY: maps one `PAGE` of this test's valid section handle.
+                        // SAFETY (all): a view of one page of the section,
+                        // this thread's alone.
                         let one = unsafe {
                             MapViewOfFile(section as _, FILE_MAP_WRITE, 0, (page * PAGE) as u32, PAGE).Value as usize
                         };
                         assert_ne!(one, 0);
                         super::title_memory_remapped(one, PAGE);
                         crate::title_memory_view(one, PAGE, section, (page * PAGE) as u64);
-                        // SAFETY: `one + THREADS * 8` is an 8-byte-aligned address inside this thread's mapped page.
                         unsafe { ((one + THREADS * 8) as *mut u64).write_volatile(round as u64) };
                         let (now, written) =
                             writes(all[asked] + page * PAGE, all[asked] + (page + 1) * PAGE, true).expect("a view");
@@ -1598,7 +1583,6 @@ mod many_askers_tests {
                         {
                             let _changing = super::title_memory_remapping();
                             super::title_memory_unmapping(one, PAGE);
-                            // SAFETY: `one` was returned by `MapViewOfFile` above and is owned exclusively by this thread.
                             unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }) };
                         }
                         last = [last[asked]; VIEWS];
@@ -1623,19 +1607,18 @@ mod many_askers_tests {
                         let to = page + 1 + next((PAGES - page).min(3));
                         // Written through one view, asked about at another.
                         let (through, asked) = (all[next(VIEWS)], next(VIEWS));
+                        let how: usize;
                         let (at, last) = (all[asked], &mut last[asked]);
-                        let how = if next(4) != 0 {
+                        if next(4) != 0 {
                             // As in the test above, or after a word of ours,
                             // or past the guard.
                             let word = through + page * PAGE + t * 8;
+                            // SAFETY (both): as above.
                             // (Waited for: other tests hold changes of mapping.)
                             // (Some as a copy of the title's, or a store of it, does.)
                             if next(3) == 0
-                                && super::put_beside(word / PAGE, 1, |delta| {
-                                    // SAFETY: `word.wrapping_add(delta)` is this thread's 8-byte-aligned slot in the beside mapping.
-                                    unsafe {
-                                        (word.wrapping_add(delta) as *mut u64).write_volatile(3);
-                                    }
+                                && super::put_beside(word / PAGE, 1, |delta| unsafe {
+                                    (word.wrapping_add(delta) as *mut u64).write_volatile(3);
                                 }) == super::Beside::Done
                             {
                                 title_beside.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1651,23 +1634,19 @@ mod many_askers_tests {
                             let mut h = usize::from(reading.is_some());
                             let beside = reading.as_ref().and_then(|_| crate::inplace::beside(word, 8));
                             if let Some(to) = beside {
-                                // SAFETY: `to` is an 8-byte-aligned writable alias returned by `inplace::beside` while `reading` is held.
                                 unsafe { (to as *mut u64).write_volatile(2) };
                                 super::landed_beside(&[word / 4096], &[(word, 8)]);
                                 past.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                // SAFETY: `word` is this thread's 8-byte-aligned slot inside the mapped view.
-                                let seen = unsafe { (word as *const u64).read_volatile() };
-                                assert_eq!(seen, 2, "put elsewhere");
+                                assert_eq!(unsafe { (word as *const u64).read_volatile() }, 2, "put elsewhere");
                             } else {
                                 h += 2;
                                 if next(4) == 0 {
                                     super::writing(word, 8);
                                     h += 4;
                                 }
-                                // SAFETY: `word` is this thread's 8-byte-aligned slot inside the mapped view.
                                 unsafe { (word as *mut u64).write_volatile(1) };
                             }
-                            h
+                            how = h;
                         } else {
                             // Nothing written: what is asked counts as before.
                             by_bits.fetch_add(
@@ -1679,7 +1658,7 @@ mod many_askers_tests {
                                 *l = now;
                             }
                             continue;
-                        };
+                        }
                         let (now, written) = writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
                         let number = written.iter().find(|w| w.0 == at / PAGE + page).map_or(0, |w| w.1);
                         assert!(
@@ -1715,7 +1694,7 @@ mod many_askers_tests {
         let _one = crate::watch::one_test_at_a_time();
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 8;
-        // SAFETY: allocates a placeholder region and a pagefile-backed section owned by this test.
+        // SAFETY (all): a placeholder and a section of our own, which stay.
         let (at, section) = unsafe {
             let at = VirtualAlloc2(
                 GetCurrentProcess(),
@@ -1730,25 +1709,22 @@ mod many_askers_tests {
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section)
         };
-        let map = |block: usize| {
-            // SAFETY: splits and replaces a single `PAGE` placeholder inside `at..at + BLOCKS * PAGE` with a view of `section`.
-            unsafe {
-                let to = at + block * PAGE;
-                VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-                let view = MapViewOfFile3(
-                    section,
-                    GetCurrentProcess(),
-                    to as *const _,
-                    (block * PAGE) as u64,
-                    PAGE,
-                    MEM_REPLACE_PLACEHOLDER,
-                    PAGE_READWRITE,
-                    std::ptr::null_mut(),
-                    0,
-                );
-                assert_eq!(view.Value as usize, to);
-                super::title_memory_remapped(to, PAGE);
-            }
+        let map = |block: usize| unsafe {
+            let to = at + block * PAGE;
+            VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                to as *const _,
+                (block * PAGE) as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, to);
+            super::title_memory_remapped(to, PAGE);
         };
         map(1);
         map(5);
@@ -1762,7 +1738,6 @@ mod many_askers_tests {
         assert_eq!(all, (0..BLOCKS).collect::<Vec<_>>());
         assert!(super::published(at, end), "with its holes");
         // Written; mapped into; unmapped.
-        // SAFETY: block 5 was mapped writable above.
         unsafe { ((at + 5 * PAGE) as *mut u8).write_volatile(1) };
         assert!(!super::published(at, end));
         let (second, all) = ask(first);
@@ -1771,12 +1746,10 @@ mod many_askers_tests {
         assert!(!super::published(at, end));
         let (third, all) = ask(second);
         assert_eq!(all, [2]);
-        // SAFETY: block 2 was mapped writable above.
         unsafe { ((at + 2 * PAGE) as *mut u8).write_volatile(1) };
         let (fourth, all) = ask(third);
         assert_eq!(all, [2]);
         super::title_memory_unmapping(at + 5 * PAGE, PAGE);
-        // SAFETY: block 5 is a valid mapped view owned by this test.
         unsafe {
             let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: (at + 5 * PAGE) as *mut _ };
             UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
@@ -1790,7 +1763,6 @@ mod many_askers_tests {
         let (_, all) = ask(fifth);
         assert_eq!(all, []);
         // A reservation of the ordinary kind is no placeholder.
-        // SAFETY: reserves a single inaccessible virtual page with valid Win32 flags.
         let plain = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert!(!super::placeholder(plain / PAGE));
         super::look_at_holes();
@@ -1809,7 +1781,7 @@ mod many_askers_tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 12;
-        // SAFETY: allocates a split placeholder region and a pagefile-backed section owned by this test.
+        // SAFETY (all): a placeholder and a section of our own, which stay.
         let (at, section) = unsafe {
             let at = VirtualAlloc2(
                 GetCurrentProcess(),
@@ -1839,7 +1811,6 @@ mod many_askers_tests {
                             let block = t * 3 + round % 3;
                             let to = at + block * PAGE;
                             let (before, _) = writes(at, end, true).expect("a view");
-                            // SAFETY: this thread exclusively owns placeholder slot `block`, maps `section` into it, and writes its first byte.
                             unsafe {
                                 let view = MapViewOfFile3(
                                     section as _,
@@ -1858,12 +1829,10 @@ mod many_askers_tests {
                             }
                             let (mapped, written) = writes(at, end, true).expect("a view");
                             assert!(number(&written, block) > before, "mapped and written: not told");
-                            // SAFETY: `to + 9` lies inside the writable page exclusively mapped by this thread.
                             unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
                             super::title_memory_unmapping(to, PAGE);
-                            // SAFETY: `to` is the mapped view exclusively owned by this thread; unmaps while preserving the placeholder.
                             unsafe {
                                 let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
                                 assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
@@ -2911,5 +2880,139 @@ mod kernel_write_tests {
         note_global_our_write();
         assert!(!our_direct_writes_clean(addr_b / PAGE, addr_b / PAGE + 1, gen2));
         assert!(!our_any_writes_clean(addr_b, addr_b + PAGE, gen2));
+    }
+
+    #[test]
+    fn hot_rest_spreads_expiry_across_blocks_and_survives_frame_hitches() {
+        let _one = crate::watch::one_test_at_a_time();
+        super::REST_IN_TEST.set(std::time::Duration::from_millis(3));
+        super::HOT_IN_TEST.set(1000);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::REST_IN_TEST.set(std::time::Duration::ZERO);
+                super::HOT_IN_TEST.set(0);
+            }
+        }
+        let _reset = Reset;
+
+        // Per-block phase jitter spreads a saturated hot block's expiry across [750ms, 1250ms)
+        // so blocks opened on the same frame do not expire simultaneously in one frame.
+        let rest = std::time::Duration::from_millis(3);
+        let opened = super::Opened { at: std::time::Instant::now(), hot: 10 };
+        let mut min_ms = u128::MAX;
+        let mut max_ms = 0u128;
+        let mut distinct = std::collections::HashSet::new();
+        for block in 0x1000..0x1100usize {
+            let d = opened.rest(block, rest).as_millis();
+            assert!((750..1250).contains(&d), "jittered hot rest out of [750, 1250) ms: {d} ms");
+            min_ms = min_ms.min(d);
+            max_ms = max_ms.max(d);
+            distinct.insert(d);
+        }
+        assert!(distinct.len() > 32, "expected wide expiry spread, got {} distinct ms values", distinct.len());
+        assert!(max_ms - min_ms >= 350, "expected >= 350 ms spread, got {}..{}", min_ms, max_ms);
+
+        // A hot block written again after a 110 ms hitch (previously > 53 ms reset it to hot=0)
+        // stays hot instead of falling into a per-frame VirtualProtect death spiral.
+        let g = super::guards();
+        let block = 0x7_7777usize;
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0 });
+        }
+        g.opened(block);
+        let after_hitch = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert!(after_hitch.hot >= 2, "expected hot promotion after 110ms hitch, got hot={}", after_hitch.hot);
+
+        // After a longer pause (> HOT_GRACE past rest, < HOT_COOLDOWN), step down gently instead of snapping to 0.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(
+                block,
+                super::Opened {
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(1700),
+                    hot: 8,
+                },
+            );
+        }
+        g.opened(block);
+        let after_pause = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!(after_pause.hot, 7, "expected gentle cooldown from 8 -> 7");
+        g.opened.lock().unwrap().remove(&block);
+    }
+
+    #[test]
+    fn query_uncommitted_matches_virtual_query_across_windows_allocation_kinds() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            MEM_RESERVE_PLACEHOLDER, MapViewOfFile, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const LEN: usize = 8 * BLOCK;
+
+        // 1. Placeholder reservation: wholly uncommitted, is_placeholder == true.
+        // SAFETY: reserves an unused placeholder range and frees it before returning.
+        let ph = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(ph, 0);
+        let ph_block = ph / BLOCK;
+        let (end, is_ph) = super::query_uncommitted(ph_block);
+        assert!(is_ph, "expected placeholder flag on MEM_RESERVE_PLACEHOLDER");
+        assert_eq!(end, super::uncommitted_end_vq(ph_block));
+        assert_eq!(end, ph_block + 8);
+        // SAFETY: matches VirtualAlloc2 above.
+        unsafe { VirtualFree(ph as *mut _, 0, MEM_RELEASE) };
+
+        // 2. Private MEM_RESERVE (0 committed): wholly uncommitted, is_placeholder == false.
+        // SAFETY: reserves private address space and frees it below.
+        let res = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(res, 0);
+        let res_block = res / BLOCK;
+        let (end, is_ph) = super::query_uncommitted(res_block);
+        assert!(!is_ph);
+        assert_eq!(end, super::uncommitted_end_vq(res_block));
+        assert_eq!(end, res_block + 8);
+
+        // 3. Partially committed private VAD (first 2 blocks committed, rest reserved).
+        // SAFETY: commits 2 blocks inside `res`.
+        let c = unsafe { VirtualAlloc(res as *mut _, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(c, res);
+        assert_eq!(super::query_uncommitted(res_block), (res_block, false));
+        assert_eq!(super::query_uncommitted(res_block + 2), (super::uncommitted_end_vq(res_block + 2), false));
+        assert_eq!(super::query_uncommitted(res_block + 2).0, res_block + 8);
+
+        // 4. Fully committed private VAD.
+        // SAFETY: commits the remaining 6 blocks inside `res`.
+        let c2 = unsafe { VirtualAlloc((res + 2 * BLOCK) as *mut _, 6 * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(c2, res + 2 * BLOCK);
+        assert_eq!(super::query_uncommitted(res_block), (res_block, false));
+        // SAFETY: frees `res`.
+        unsafe { VirtualFree(res as *mut _, 0, MEM_RELEASE) };
+
+        // 5. Mapped section view (`MapViewOfFile`): MUST report committed (`end == block`), never uncommitted!
+        // SAFETY: creates a temporary pagefile-backed section, maps it, then unmaps and closes it.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, LEN);
+            assert!(!view.Value.is_null());
+            let v_block = view.Value as usize / BLOCK;
+            assert_eq!(super::query_uncommitted(v_block), (v_block, false));
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+        }
     }
 }

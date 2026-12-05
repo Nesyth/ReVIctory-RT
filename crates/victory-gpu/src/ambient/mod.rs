@@ -1125,31 +1125,24 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     t1: D3D12_GPU_DESCRIPTOR_HANDLE,
                     t2: D3D12_GPU_DESCRIPTOR_HANDLE,
                     u0: D3D12_GPU_DESCRIPTOR_HANDLE,
-                    u6: D3D12_GPU_DESCRIPTOR_HANDLE| {
-        // SAFETY: `l` is an open command list with `pass` buffers kept alive via `list.keep`,
-        // and the bound root parameters match `pass.ext_root`.
-        unsafe {
-            let s = l.quiet();
-            s.SetComputeRootSignature(&pass.ext_root);
-            s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-            s.SetComputeRootDescriptorTable(1, t0);
-            s.SetComputeRootDescriptorTable(2, t1);
-            s.SetComputeRootDescriptorTable(3, t2);
-            s.SetComputeRootDescriptorTable(4, u0);
-            s.SetComputeRootDescriptorTable(5, u6);
-            s.SetComputeRootUnorderedAccessView(6, pass.cells.GetGPUVirtualAddress());
-            s.SetComputeRootUnorderedAccessView(7, pass.points.GetGPUVirtualAddress());
-            s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
-            s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
-            s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
-        }
+                    u6: D3D12_GPU_DESCRIPTOR_HANDLE| unsafe {
+        let s = l.quiet();
+        s.SetComputeRootSignature(&pass.ext_root);
+        s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        s.SetComputeRootDescriptorTable(1, t0);
+        s.SetComputeRootDescriptorTable(2, t1);
+        s.SetComputeRootDescriptorTable(3, t2);
+        s.SetComputeRootDescriptorTable(4, u0);
+        s.SetComputeRootDescriptorTable(5, u6);
+        s.SetComputeRootUnorderedAccessView(6, pass.cells.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(7, pass.points.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
     };
-    let dispatch = |pso: &ID3D12PipelineState, x, y, z| {
-        // SAFETY: `l` is an open command list and `pso` is a valid compute pipeline state.
-        unsafe {
-            l.quiet().SetPipelineState(pso);
-            l.Dispatch(x, y, z);
-        }
+    let dispatch = |pso: &ID3D12PipelineState, x, y, z| unsafe {
+        l.quiet().SetPipelineState(pso);
+        l.Dispatch(x, y, z);
     };
 
     // SAFETY: an open list with the title's view heap set; internal buffers
@@ -1169,11 +1162,15 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 words[6] = screen[0];
                 words[7] = screen[1];
                 words[15] = ray_count;
-                let (Some(aux0), Some(aux1), Some(aux_uav)) = (views.aux0, views.aux1, views.aux_uav) else {
-                    return false;
-                };
                 uav_barrier(l);
-                bind_ext(&words, views.depth, aux0, aux1, views.image, aux_uav);
+                bind_ext(
+                    &words,
+                    views.depth,
+                    views.aux0.unwrap(),
+                    views.aux1.unwrap(),
+                    views.image,
+                    views.aux_uav.unwrap(),
+                );
                 dispatch(&pass.probe_raymiss, ray_count.div_ceil(64), 1, 1);
                 uav_barrier(l);
                 return true;
@@ -1239,36 +1236,27 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 return true;
             }
             Role::Lights => {
-                let (Some(aux0), Some(aux1)) = (views.aux0, views.aux1) else {
-                    return false;
-                };
                 let words = [0u32; 16];
-                bind_ext(&words, views.depth, aux0, aux1, views.image, views.image);
+                bind_ext(&words, views.depth, views.aux0.unwrap(), views.aux1.unwrap(), views.image, views.image);
                 dispatch(&pass.lights, 1, 1, 1);
                 uav_barriers(l, &[&pass.extra]);
                 LIGHTS_READY.store(true, Ordering::Relaxed);
                 return true;
             }
             Role::Laser => {
-                let Some(aux0) = views.aux0 else {
-                    return false;
-                };
                 let words = [0u32; 16];
                 uav_barrier(l);
-                bind_ext(&words, views.depth, aux0, views.depth, views.image, views.image);
+                bind_ext(&words, views.depth, views.aux0.unwrap(), views.depth, views.image, views.image);
                 dispatch(&pass.laser, 12, 1, 1);
                 uav_barrier(l);
                 return true;
             }
             Role::Particle => {
-                let Some(aux0) = views.aux0 else {
-                    return false;
-                };
                 let mut words = [0u32; 16];
                 words[15] = views.size[1];
                 let groups_x = if views.size[0] > 0 { views.size[0].min(1024) } else { 256 };
                 uav_barrier(l);
-                bind_ext(&words, views.depth, aux0, views.depth, views.image, views.image);
+                bind_ext(&words, views.depth, views.aux0.unwrap(), views.depth, views.image, views.image);
                 dispatch(&pass.particle, groups_x, 1, 1);
                 uav_barrier(l);
                 return true;
@@ -1383,14 +1371,14 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 let mut on_main = true;
                 if do_estimate || do_cache_depth {
                     if do_estimate {
-                        if let Some(stencil) = views.stencil {
+                        if has_stencil {
                             let mut ewords = [0u32; 16];
                             ewords[..15].copy_from_slice(&words);
                             ewords[15] = 1;
                             bind_ext(
                                 &ewords,
                                 views.depth,
-                                stencil,
+                                views.stencil.unwrap(),
                                 views.depth,
                                 views.image,
                                 views.image,
@@ -1408,14 +1396,14 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             dispatch(&pass.tally, px, py, pz);
                         }
                     }
-                    if use_raw_tally && let Some(aux0) = views.aux0 {
+                    if use_raw_tally {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[15] = u32::from(has_stencil);
                         bind_ext(
                             &ewords,
                             views.depth,
-                            aux0,
+                            views.aux0.unwrap(),
                             views.stencil.unwrap_or(views.depth),
                             views.image,
                             views.image,
@@ -1423,7 +1411,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         dispatch(&pass.tally_raw, px, py, pz);
                         on_main = false;
                     }
-                    if do_cache_depth && let Some(aux1) = views.aux1 {
+                    if do_cache_depth {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[15] = u32::from(has_stencil);
@@ -1431,7 +1419,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             &ewords,
                             views.depth,
                             views.stencil.unwrap_or(views.depth),
-                            aux1,
+                            views.aux1.unwrap(),
                             views.image,
                             views.image,
                         );

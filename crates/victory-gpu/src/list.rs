@@ -306,7 +306,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (256, 128 << 20);
+const IDLE_MOST: (usize, u64) = (384, 256 << 20);
 
 /// Drops idle pooled host lists under memory/commit pressure (`crate::commit::valve`).
 #[cfg(windows)]

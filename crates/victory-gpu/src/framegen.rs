@@ -531,10 +531,10 @@ fn versions(query: Call, device: &ID3D12Device) -> Vec<(u64, String)> {
         .zip(names)
         .take(count as usize)
         .filter(|(_, n)| !n.is_null())
+        // SAFETY: NUL-terminated names the DLL keeps.
         .map(|(id, n)| {
             (
                 id,
-                // SAFETY: `n` was filtered non-null and points to a NUL-terminated string kept by the DLL.
                 unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned(),
             )
         })
@@ -1321,13 +1321,6 @@ impl Swap {
             return None;
         }
         let texture = texture?;
-        if crate::ledger::on() {
-            static FG_UI: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
-            crate::ledger::note(&texture, crate::ledger::slot_in(&FG_UI, "framegen UI texture", true), bytes, || {
-                format!("FSR-FG UI {}x{} f{}", size.0, size.1, format.0)
-            });
-        }
         self.ui = Some((texture.clone(), size, format));
         Some(texture)
     }

@@ -79,48 +79,13 @@ impl Pool {
         });
     }
 
-    /// A block and its first slot of `n` free ones in a row, preferring the
-    /// fullest block that fits so sparse blocks empty out and can be freed.
+    /// A block and its first slot of `n` free ones in a row.
     fn room(&self, n: u32) -> Option<(usize, u32)> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(b, block)| {
-                let first = (0..=SLOTS - n).find(|&first| block.used & mask(first, n) == 0)?;
-                Some((block.used.count_ones(), b, first))
-            })
-            .max_by_key(|&(used, _, _)| used)
-            .map(|(_, b, first)| (b, first))
-    }
-
-    /// Drops empty blocks beyond `keep_empty` and updates `live` block indices.
-    fn trim_empty(&mut self, keep_empty: usize) -> Vec<ID3D12Heap> {
-        self.reclaim();
-        let mut kept_empty = 0usize;
-        let mut remap = vec![usize::MAX; self.blocks.len()];
-        let mut new_blocks = Vec::with_capacity(self.blocks.len());
-        let mut dropped = Vec::new();
-        for (old_idx, block) in self.blocks.drain(..).enumerate() {
-            if block.used == 0 {
-                if kept_empty < keep_empty {
-                    kept_empty += 1;
-                    remap[old_idx] = new_blocks.len();
-                    new_blocks.push(block);
-                } else {
-                    dropped.push(block.heap);
-                }
-            } else {
-                remap[old_idx] = new_blocks.len();
-                new_blocks.push(block);
-            }
-        }
-        self.blocks = new_blocks;
-        if !dropped.is_empty() {
-            for (_, block_idx, _, _) in self.live.values_mut() {
-                *block_idx = remap[*block_idx];
-            }
-        }
-        dropped
+        self.blocks.iter().enumerate().find_map(|(b, block)| {
+            (0..=SLOTS - n)
+                .find(|&first| block.used & mask(first, n) == 0)
+                .map(|first| (b, first))
+        })
     }
 
     /// Room for `n` slots: in a block there, else after a reclaim, else in a
@@ -182,19 +147,6 @@ impl Pool {
 ///
 /// Only use for buffers that are fully written or zeroed before being read:
 /// reused slots can hold bytes from an earlier dropped buffer.
-/// Reclaims dropped buffers and releases empty 4 MiB card buffer heaps beyond
-/// `keep_empty` back to D3D12.
-pub(crate) fn trim(keep_empty: usize) {
-    let dropped = {
-        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pool) = guard.as_mut() else {
-            return;
-        };
-        pool.trim_empty(keep_empty)
-    };
-    drop(dropped);
-}
-
 #[track_caller]
 pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
     if !on() || size == 0 || size > MOST {
@@ -279,7 +231,6 @@ mod tests {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: `host.device` is a valid D3D12 device and `desc` is a valid buffer heap descriptor.
         unsafe { host.device.CreateHeap(&desc, &mut heap) }.unwrap();
         pool.blocks.push(Block {
             heap: heap.unwrap(),
@@ -299,10 +250,7 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let at = |r: &ID3D12Resource| {
-            // SAFETY: `r` is a valid placed D3D12 buffer resource.
-            unsafe { r.GetGPUVirtualAddress() }
-        };
+        let at = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
         let held = buffer(&host.device, 64 << 10).expect("placed");
         let place = at(&held);
         // Many more while it is held: none lands on its slot.

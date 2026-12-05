@@ -298,8 +298,8 @@ fn a_title_thread_goes_on_using_the_rest_of_a_view() {
         std::thread::scope(|s| {
             let title = s.spawn(|| {
                 let mut n = 0u64;
-                // SAFETY: the first page is the title's all the time;
-                // a fault would end the process.
+                // SAFETY (the block): the first page is the title's all
+                // the time; a fault would end the process.
                 unsafe {
                     while !stop.load(Ordering::Relaxed) {
                         assert_eq!((first as *const u64).read_volatile(), n);

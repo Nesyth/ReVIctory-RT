@@ -73,10 +73,12 @@ static const uint GROUPS = 1u << 20;
 // round for each record of a window, and in memory the CPU maps (where the
 // budget was, and is with VICTORY_INDIRECT_CARD_BUDGET=0) every atomic
 // crosses the bus on a card of its own.
+#if CHECK_BUDGET
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -88,16 +90,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
+#if !CHECK_BUDGET
+    if (!active) {
+        return;
+    }
+#endif
     uint src_at = args_offset + id.x * stride;
     uint dst_at = id.x * stride;
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#if CHECK_BUDGET
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -145,6 +154,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#if CHECK_BUDGET
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -216,6 +226,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#else
+    bool over = false;
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -349,15 +362,40 @@ const fn one_dim() -> u32 {
     1
 }
 
+/// Whether indirect argument clamp shaders enforce the per-list work budget
+/// and record budget diagnostics (`VICTORY_INDIRECT_BUDGET`).
+///
+/// Off by default in release builds (`CHECK_BUDGET=0`): per-record sanity
+/// bounds (`MOST_DRAW`, `GROUPS`, `65535u`) remain active, while eliminating
+/// `groupshared` barriers, global `InterlockedAdd`/`InterlockedCompareExchange`
+/// contention, per-list `WriteBufferImmediate`, and end-of-list readback drains.
+/// On by default in diagnostics and test builds (override via `=0` / `=1`).
+pub(crate) fn budget_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let default = cfg!(any(feature = "diagnostics", test));
+        match std::env::var("VICTORY_INDIRECT_BUDGET").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => default,
+        }
+    })
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    make_from_with(device, source, budget_enabled())
+}
+
+fn make_from_with(device: &ID3D12Device, source: &str, check_budget: bool) -> windows::core::Result<Clamp> {
     let wide = amd(device) || victory_shader::emit::nvidia_mode();
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n#define CHECK_BUDGET {}\n{source}",
         widest(wide),
         rest(),
-        one_dim()
+        one_dim(),
+        u32::from(check_budget),
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -509,6 +547,7 @@ fn clamp_into(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    list.time_tag("indirect_clamp");
     let before = list.indirect_state(dst);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
@@ -603,8 +642,6 @@ fn record_clamp_as(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
     let skip = usize::from(!waits);
-    // SAFETY: `l` is an open command list, `c.root`/`c.pso` are valid compute pipeline objects,
-    // and the bound GPU addresses and `dst` resource are live with valid states.
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -680,6 +717,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    list.time_tag("indirect_clamp");
     batch::record_rec(
         c,
         shape,
@@ -1031,10 +1069,8 @@ void main() {
             found.map(|d| d & 1)
         };
         let at = PIECE + 1234;
-        let set = |value: u8| {
-            // SAFETY: `now_ptr.add(at)` lies inside the mapped upload buffer owned by the test.
-            unsafe { now_ptr.add(at).write_volatile(value) }
-        };
+        // SAFETY (each): inside the mapping.
+        let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
         // 0: the hashes are stored, nothing is flagged.
         assert_eq!(run(&mut warp, 0), [7, 7, 7]);
         assert_eq!(run(&mut warp, 1), [0, 0, 0]);
@@ -1417,7 +1453,7 @@ void main() {
             };
             for (i, groups) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, 1, 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
@@ -2429,30 +2465,43 @@ mod source_tests {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         use windows::core::s;
-        let source = format!("#define WIDEST {}u\n#define REST 1\n#define ONE_DIM 1\n{}", 1u32 << 20, super::SOURCE);
-        let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
-        // SAFETY: the source and names live through the call; out pointers ours.
-        let compiled = unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("clamp"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        let text = errors.map(|e| {
-            // SAFETY: the blob's own bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(bytes).into_owned()
-        });
-        assert!(compiled.is_ok() && code.is_some(), "{text:?}");
+        let scan_shape = super::batch::Shape { jobs: super::batch::JOBS, sources: super::batch::SOURCES, scan: true };
+        for (label, body) in [
+            ("single", super::SOURCE.to_owned()),
+            ("batch", super::batch::Shape::OLD.source()),
+            ("scan", scan_shape.source()),
+        ] {
+            for check_budget in [0u32, 1u32] {
+                let source = format!(
+                    "#define WIDEST {}u\n#define REST 1\n#define ONE_DIM 1\n#define CHECK_BUDGET {check_budget}\n{body}",
+                    1u32 << 20
+                );
+                let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+                // SAFETY: the source and names live through the call; out pointers ours.
+                let compiled = unsafe {
+                    D3DCompile(
+                        source.as_ptr().cast(),
+                        source.len(),
+                        s!("clamp"),
+                        None,
+                        None,
+                        s!("main"),
+                        s!("cs_5_1"),
+                        0,
+                        0,
+                        &mut code,
+                        Some(&mut errors),
+                    )
+                };
+                let text = errors.map(|e| {
+                    // SAFETY: the blob's own bytes.
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+                    String::from_utf8_lossy(bytes).into_owned()
+                });
+                assert!(compiled.is_ok() && code.is_some(), "{label} CHECK_BUDGET={check_budget}: {text:?}");
+            }
+        }
     }
 
     #[test]

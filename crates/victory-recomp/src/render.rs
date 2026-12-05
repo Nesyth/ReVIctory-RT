@@ -369,22 +369,16 @@ const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(4));
 unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_testz_si256};
 
-    // SAFETY: caller guarantees `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END`.
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     let mut i = 0usize;
     while i < CLEAR_SLOTS_COUNT {
-        // SAFETY: `i < CLEAR_SLOTS_COUNT` and `CLEAR_SLOTS_COUNT` is a multiple of 4, so 4 slots are in bounds.
         let p = unsafe { base_ptr.add(i) };
-        // SAFETY: `p` points to 4 readable `usize` slots (32 bytes) and `avx2` is enabled on this function.
         let v = unsafe { _mm256_loadu_si256(p as *const __m256i) };
         if _mm256_testz_si256(v, v) == 0 {
             for k in 0..4 {
-                // SAFETY: `i + k < CLEAR_SLOTS_COUNT`, so `p.add(k)` is within the slot array.
                 let slot_ptr = unsafe { p.add(k) };
-                // SAFETY: `slot_ptr` is a valid, aligned `usize` slot in `ctx`.
                 let val = unsafe { slot_ptr.read() };
                 if val != 0 {
-                    // SAFETY: `release` is the title's valid slot-release callback and `slot_ptr` is writable.
                     unsafe {
                         release(ctx, val);
                         slot_ptr.write(0);
@@ -397,15 +391,11 @@ unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
 }
 
 unsafe fn clear_slots_scalar(ctx: *mut u8, release: ReleaseSlotFn) {
-    // SAFETY: caller guarantees `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END`.
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     for i in 0..CLEAR_SLOTS_COUNT {
-        // SAFETY: `i < CLEAR_SLOTS_COUNT`, so `base_ptr.add(i)` is within the slot array.
         let slot_ptr = unsafe { base_ptr.add(i) };
-        // SAFETY: `slot_ptr` is a valid, aligned `usize` slot in `ctx`.
         let val = unsafe { slot_ptr.read() };
         if val != 0 {
-            // SAFETY: `release` is the title's valid slot-release callback and `slot_ptr` is writable.
             unsafe {
                 release(ctx, val);
                 slot_ptr.write(0);
@@ -684,13 +674,11 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
 
 pub extern "win64" fn recomp_bind_gfx_descriptor_tables(ctx: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes a valid render context.
     unsafe { bind_descriptor_tables_impl::<false>(ctx, base) };
 }
 
 pub extern "win64" fn recomp_bind_cmp_descriptor_tables(ctx: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes a valid render context.
     unsafe { bind_descriptor_tables_impl::<true>(ctx, base) };
 }
 
@@ -894,7 +882,6 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
 
 pub extern "win64" fn recomp_bind_gfx_descriptor_tables_alt(ctx: *mut u8, dirty: u64) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes a valid render context.
     unsafe { bind_gfx_descriptor_tables_alt_inner(ctx, dirty, base) };
 }
 
@@ -949,9 +936,9 @@ unsafe fn bind_root_cbv0_inline(ctx: *mut u8, mut vptr: u64, size: u32, base: us
 
 #[inline(always)]
 unsafe fn map_vertex_slot_inline(stream_id: u32, base: usize) -> i32 {
+    // SAFETY: verified against `FUN_14078b960` (`+0x078b960`).
     const TRAP_MASK: u64 = 0x000f_fff0_08cc_c0ee;
     let idx = (stream_id & 0xff) as usize;
-    // SAFETY: verified against `FUN_14078b960` (`+0x078b960`); `idx < 256` indexes the mapped slot table or calls the fallback at `base + MAP_VERTEX_SLOT_RVA`.
     unsafe {
         if (TRAP_MASK & (1u64 << (idx & 63))) == 0 {
             *((base + MAP_VERTEX_SLOT_TABLE_RVA) as *const i32).add(idx)
@@ -1182,7 +1169,6 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
 
 pub extern "win64" fn recomp_bind_draw_vertex_streams(geom: *const u8, mask_ptr: *const u32) -> u32 {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes valid `geom` and `mask_ptr` per `+0x0033cc0` ABI.
     unsafe { bind_draw_vertex_streams_inner(geom, mask_ptr, base) }
 }
 
@@ -1368,7 +1354,6 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
-        // SAFETY: caller guarantees `base..base + size` is the mapped title image and `pool` is valid for detours.
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
@@ -1414,21 +1399,17 @@ mod tests {
     fn clear_slots_avx2_and_scalar_preserve_exact_order_and_zero_all() {
         let mut ctx_words = vec![0u64; (CLEAR_SLOTS_END + 64) / 8];
         let ctx = ctx_words.as_mut_ptr() as *mut u8;
-        // SAFETY: `ctx_words` covers `0..CLEAR_SLOTS_END + 64` and is 8-byte aligned.
         let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
         let indices = [0usize, 3, 4, 17, 407, 408, 1025, CLEAR_SLOTS_COUNT - 1];
         for (k, &idx) in indices.iter().enumerate() {
-            // SAFETY: every `idx < CLEAR_SLOTS_COUNT`, so `base_ptr.add(idx)` lies within `ctx_words`.
             unsafe { base_ptr.add(idx).write(0x1000 + k) };
         }
 
         RELEASED.lock().unwrap().clear();
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: `avx2` was just detected, `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END`, and `record_release` is valid.
             unsafe { clear_slots_avx2(ctx, record_release) };
         } else {
-            // SAFETY: `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END` and `record_release` is valid.
             unsafe { clear_slots_scalar(ctx, record_release) };
         }
 
@@ -1436,9 +1417,7 @@ mod tests {
         let expected: Vec<usize> = (0..indices.len()).map(|k| 0x1000 + k).collect();
         assert_eq!(got, expected);
         for i in 0..CLEAR_SLOTS_COUNT {
-            // SAFETY: `i < CLEAR_SLOTS_COUNT`, so `base_ptr.add(i)` is an initialized, aligned `usize` within `ctx_words`.
-            let val = unsafe { base_ptr.add(i).read() };
-            assert_eq!(val, 0);
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
         }
     }
 

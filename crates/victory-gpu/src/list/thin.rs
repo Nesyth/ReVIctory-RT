@@ -209,24 +209,6 @@ impl Front {
         if self.closed {
             return;
         }
-        // Fast path for empty command lists (e.g. hundreds of boot-time pool
-        // lists created and immediately closed with zero recorded commands):
-        // mark done without allocating a 1+ MB D3D12 `HostList`/CommandAllocator.
-        if let Some(recording) = &self.recording
-            && self.words.len() == 2
-            && (self.words[0] & 0xffff) == RESET
-        {
-            let mut inner = held(&recording.inner);
-            if inner.back == 0 && inner.chunks.is_empty() && !inner.scheduled {
-                inner.closed = true;
-                recording.done.store(true, Release);
-                recording.moved.notify_all();
-                drop(inner);
-                self.words.clear();
-                self.closed = true;
-                return;
-            }
-        }
         self.put(CLOSE, &[]);
         self.closed = true;
         if hold() < 2 || self.submitted {
@@ -1156,16 +1138,6 @@ impl Drop for Recording {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
-            }
-            // Drop any unsubmitted `HostList` (D3D12 command allocator) before
-            // caching the backing shell in `BACKS`, so abandoned recordings do
-            // not hoard hundreds of MB of command allocators.
-            // SAFETY: `inner.back` is exclusively owned by this dropped `Recording`.
-            unsafe {
-                let back = &mut *(inner.back as *mut List);
-                back.host = None;
-                back.earlier.clear();
-                back.gate.clear();
             }
             const BACKS_MOST: usize = 256;
             let keep = {

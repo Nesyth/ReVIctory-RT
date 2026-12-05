@@ -1216,8 +1216,8 @@ impl Player {
                             }
                         }
                     }
+                    // SAFETY: a live resource.
                     let va = if is_buffer {
-                        // SAFETY: a live resource.
                         unsafe { res.GetGPUVirtualAddress() }
                     } else {
                         0

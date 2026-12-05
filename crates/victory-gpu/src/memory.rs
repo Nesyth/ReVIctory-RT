@@ -103,31 +103,18 @@ fn one_arena() -> bool {
 fn evict_frames() -> Option<u64> {
     static FRAMES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
-        let parsed = std::env::var("VICTORY_MEMORY_EVICT_FRAMES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        let n = match parsed {
-            Some(0) => return None,
-            Some(n) => n,
-            None => 300,
-        };
+        let n = std::env::var("VICTORY_MEMORY_EVICT_FRAMES").ok()?.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
         tracing::info!(frames = n, "title memory by address: pages only read are given back when unnamed that long (VICTORY_MEMORY_EVICT_FRAMES)");
         Some(n)
     })
 }
-/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (scaled to GPU VRAM): [`evict_frames`] gives
-/// pages back only while more than this is held, in pages.
+/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (2048): [`evict_frames`] gives pages back
+/// only while more than this is held, in pages.
 fn evict_above() -> usize {
     static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAGES.get_or_init(|| {
-        let default_mb = match crate::host::dedicated_vram_mb() {
-            1..=8192 => 256,
-            8193..=12288 => 768,
-            12289..=16384 => 1024,
-            _ => 2048,
-        };
         let mb = std::env::var("VICTORY_MEMORY_EVICT_ABOVE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        (mb.unwrap_or(default_mb) << 20) / PAGE as usize
+        (mb.unwrap_or(2048) << 20) / PAGE as usize
     })
 }
 /// Pages per MiB.
@@ -201,6 +188,10 @@ fn fault_pages_for(card_mb: u64, asked: Option<usize>) -> usize {
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
 const MOST: usize = 3 << 14;
+/// Bit 0 of a page's VA table entry: set when `page + 1` is mapped at
+/// `va + PAGE` (contiguous in GPU VA space), letting AMD hardware BVH
+/// traversal send straddling 64-byte nodes directly to hardware.
+const NEXT_PAGE_CONTIGUOUS: u64 = 1;
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -300,6 +291,9 @@ struct Packed {
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
+    /// Parallel page GPU VA table (low, high) for AMD hardware BVH
+    /// (`VICTORY_HW_BVH`), allocated only when active.
+    vas: Option<(*mut u32, Arc<Shadow>)>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// GPU-local sink swapped in for `Ready::faults` once `faulted` passes
     /// [`fault_pages_all`]
@@ -409,6 +403,7 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
+    pub(crate) vas: Option<u64>,
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
@@ -424,6 +419,17 @@ impl Memory {
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
+        crate::vram::keep_first(&host.device, &directory.buffer);
+        let vas = if victory_shader::emit::host_hw_bvh_active() {
+            let va_entries = crate::upload::reserve(bytes as usize)?;
+            let va_shadow = crate::shadow::by_address(va_entries as u64, bytes)?;
+            crate::host::name(&va_shadow.buffer, || "title memory by address: page VAs".into());
+            crate::vram::keep_first(&host.device, &va_shadow.buffer);
+            tracing::info!("title memory by address: page VA table ready for AMD hardware BVH");
+            Some((va_entries as *mut u32, va_shadow))
+        } else {
+            None
+        };
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
@@ -460,6 +466,7 @@ impl Memory {
         }
         Some(Memory {
             directory: (entries as *mut u32, directory),
+            vas,
             faults: (faults, data.cast::<u32>(), gpu),
             fault_sink: None,
             views,
@@ -522,6 +529,46 @@ impl Memory {
         debug_assert!(page < u64::from(MEMORY_PAGES));
         // SAFETY: inside the directory.
         unsafe { self.directory.0.add(page as usize * 2) }
+    }
+
+    /// Records the 64-bit host GPU virtual address for `page`, if the VA table
+    /// is active, maintaining bit 0 ([`NEXT_PAGE_CONTIGUOUS`]) for `page` and
+    /// `page - 1`. Returns `Some(page - 1)` if `page - 1` was also modified.
+    fn set_va(&self, page: u64, slot: usize, offset: u64) -> Option<u64> {
+        let (entries, _) = self.vas.as_ref()?;
+        let (resource, copy_len) = &self.views[slot];
+        // SAFETY: live D3D12 buffer owned by `self.views`.
+        let base = unsafe { resource.GetGPUVirtualAddress() };
+        let va = page_va(base, *copy_len, offset);
+        // SAFETY: `entries` holds `MEMORY_PAGES` 8-byte VA entries, under the mutex.
+        unsafe { write_va_entry(*entries, u64::from(MEMORY_PAGES), page, va) }
+    }
+
+    /// Clears the host GPU virtual address for `page`, if the VA table is
+    /// active, and clears [`NEXT_PAGE_CONTIGUOUS`] on `page - 1` if set.
+    fn clear_va(&self, page: u64) {
+        let Some((entries, _)) = self.vas.as_ref() else {
+            return;
+        };
+        // SAFETY: `entries` holds `MEMORY_PAGES` 8-byte VA entries, under the mutex.
+        unsafe {
+            write_va_entry(*entries, u64::from(MEMORY_PAGES), page, 0);
+        }
+    }
+
+    /// Marks `page` (and optionally `prev`) as written in `self.vas` for the
+    /// write-watch tracker when updated during submission-time `land` -> `place`.
+    fn note_va_wrote(&self, page: u64, prev: Option<u64>) {
+        let Some((entries, _)) = self.vas.as_ref() else {
+            return;
+        };
+        // SAFETY: `page < MEMORY_PAGES` and `prev < MEMORY_PAGES`.
+        unsafe {
+            crate::watch::wrote(entries.add(page as usize * 2) as usize, 8);
+            if let Some(p) = prev {
+                crate::watch::wrote(entries.add(p as usize * 2) as usize, 8);
+            }
+        }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -631,6 +678,7 @@ impl Memory {
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
+                        self.set_va(at / PAGE, n, at - first);
                         wrote = true;
                     }
                     at += PAGE;
@@ -642,6 +690,7 @@ impl Memory {
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                self.set_va(page, n, start - shadow.span().0);
                 self.mark_directory_dirty();
             }
             return true;
@@ -654,6 +703,7 @@ impl Memory {
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                self.set_va(page, n, 0);
                 self.mark_directory_dirty();
                 return true;
             }
@@ -748,6 +798,9 @@ impl Memory {
             (p.buffer.clone(), p.slot, p.next_chunk as u64 * ARENA)
         };
         let (shadow, heap) = crate::shadow::by_address_in(at as u64, ARENA, reserved, chunk_offset)?;
+        if let Some(h) = host() {
+            crate::vram::keep_first(&h.device, &heap);
+        }
         let pool = &mut self.arena_pools[pool_idx];
         pool.next_chunk += 1;
         pool._heaps.push(heap);
@@ -772,6 +825,9 @@ impl Memory {
                 let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
                     return false;
                 };
+                if let Some(h) = host() {
+                    crate::vram::keep_first(&h.device, &shadow.buffer);
+                }
                 let Some(slot) = self.number(shadow.clone()) else {
                     return false;
                 };
@@ -790,8 +846,9 @@ impl Memory {
         true
     }
 
-    /// `page` is held at `fp` in an arena.
-    fn hold(&mut self, page: u64, fp: FreePage) {
+    /// `page` is held at `fp` in an arena. Returns `Some(page - 1)` when the VA
+    /// table's contiguous bit on `page - 1` was also updated.
+    fn hold(&mut self, page: u64, fp: FreePage) -> Option<u64> {
         let (slot, gpu_offset) = (fp.slot, fp.gpu_offset);
         self.pages.insert(
             page,
@@ -813,7 +870,9 @@ impl Memory {
         );
         self.order.push(page);
         fill(self.entry(page), slot, gpu_offset);
+        let prev_va = self.set_va(page, slot, gpu_offset);
         self.mark_directory_dirty();
+        prev_va
     }
 
     /// `page`'s place in its arena is free again and the directory has no
@@ -832,6 +891,7 @@ impl Memory {
             at: held.at,
             shadow: held.shadow,
         });
+        self.clear_va(page);
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
     }
@@ -1167,8 +1227,9 @@ impl Memory {
         let Some(fp) = self.pop_free() else {
             return false;
         };
-        self.hold(page, fp);
+        let prev_va = self.hold(page, fp);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        self.note_va_wrote(page, prev_va);
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -1341,6 +1402,10 @@ impl Memory {
         if has_land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
             let (start, len) = self.directory.1.span();
             self.directory.1.refresh(list, start, len);
+            if let Some((_, vas)) = &self.vas {
+                let (vstart, vlen) = vas.span();
+                vas.refresh(list, vstart, vlen);
+            }
         }
         for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
@@ -1471,6 +1536,118 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
     }
 }
 
+/// Reads the raw 64-bit VA table entry (including bit 0) for `page`.
+///
+/// # Safety
+/// `entries` points to at least `(page + 1) * 2` `u32` words under `MEMORY`.
+#[inline]
+unsafe fn read_va_raw(entries: *const u32, page: u64) -> u64 {
+    // SAFETY: caller guarantees `page` is in bounds.
+    unsafe {
+        let entry = entries.add(page as usize * 2);
+        let lo = entry.read_volatile();
+        let hi = entry.add(1).read_volatile();
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+}
+
+/// Writes the raw 64-bit VA table entry (`hi` then `lo`) for `page`.
+///
+/// # Safety
+/// `entries` points to at least `(page + 1) * 2` `u32` words under `MEMORY`.
+#[inline]
+unsafe fn store_va_raw(entries: *mut u32, page: u64, raw: u64) {
+    // SAFETY: caller guarantees `page` is in bounds.
+    unsafe {
+        let entry = entries.add(page as usize * 2);
+        entry.add(1).write_volatile((raw >> 32) as u32);
+        entry.write_volatile(raw as u32);
+    }
+}
+
+/// Updates `page`'s VA table entry to `va` (must be `0` or 64-byte aligned) and
+/// maintains bit 0 ([`NEXT_PAGE_CONTIGUOUS`]) on both `page` and `page - 1`.
+/// Returns `Some(page - 1)` when `page - 1` was modified.
+///
+/// # Safety
+/// `entries` points to `max_pages * 2` `u32` words and `page < max_pages`.
+unsafe fn write_va_entry(entries: *mut u32, max_pages: u64, page: u64, va: u64) -> Option<u64> {
+    debug_assert!(page < max_pages);
+    debug_assert!(va == 0 || (va & 63) == 0);
+    let mut prev_dirty = None;
+    if va == 0 {
+        // Clear `page - 1`'s contiguous bit BEFORE clearing `page` so a live GPU
+        // shader never observes bit 0 pointing at an unmapped next page.
+        if page > 0 {
+            // SAFETY: `page - 1 < max_pages`.
+            let prev_raw = unsafe { read_va_raw(entries, page - 1) };
+            if (prev_raw & NEXT_PAGE_CONTIGUOUS) != 0 {
+                // SAFETY: `page - 1 < max_pages`.
+                unsafe { store_va_raw(entries, page - 1, prev_raw & !NEXT_PAGE_CONTIGUOUS) };
+                prev_dirty = Some(page - 1);
+            }
+        }
+        // SAFETY: `page < max_pages`.
+        unsafe {
+            let entry = entries.add(page as usize * 2);
+            entry.write_volatile(0);
+            entry.add(1).write_volatile(0);
+        }
+        return prev_dirty;
+    }
+
+    let prev_info = if page > 0 {
+        // SAFETY: `page - 1 < max_pages`.
+        let prev_raw = unsafe { read_va_raw(entries, page - 1) };
+        let prev_va = prev_raw & !NEXT_PAGE_CONTIGUOUS;
+        let cont_prev = prev_va != 0 && prev_va.checked_add(PAGE) == Some(va);
+        if (prev_raw & NEXT_PAGE_CONTIGUOUS) != 0 && !cont_prev {
+            // SAFETY: `page - 1 < max_pages`.
+            unsafe { store_va_raw(entries, page - 1, prev_va) };
+            prev_dirty = Some(page - 1);
+        }
+        Some((prev_raw, prev_va, cont_prev))
+    } else {
+        None
+    };
+
+    let cont_next = if page + 1 < max_pages {
+        // SAFETY: `page + 1 < max_pages`.
+        let next_va = unsafe { read_va_raw(entries, page + 1) } & !NEXT_PAGE_CONTIGUOUS;
+        next_va != 0 && va.checked_add(PAGE) == Some(next_va)
+    } else {
+        false
+    };
+
+    // SAFETY: `page < max_pages`.
+    unsafe { store_va_raw(entries, page, va | u64::from(cont_next)) };
+
+    // Set `page - 1`'s contiguous bit AFTER `page` has its new VA.
+    if let Some((prev_raw, prev_va, true)) = prev_info
+        && (prev_raw & NEXT_PAGE_CONTIGUOUS) == 0
+    {
+        // SAFETY: `page - 1 < max_pages`.
+        unsafe { store_va_raw(entries, page - 1, prev_va | NEXT_PAGE_CONTIGUOUS) };
+        prev_dirty = Some(page - 1);
+    }
+
+    prev_dirty
+}
+
+/// Host GPU virtual address of a whole 64 KiB page at `offset` in a copy
+/// starting at `copy_gpu_start` of length `copy_len`, or `0` if the page is
+/// partial, overflows, is unaligned for 64-byte BVH nodes, or resolves to 0.
+fn page_va(copy_gpu_start: u64, copy_len: u64, offset: u64) -> u64 {
+    if !offset.checked_add(PAGE).is_some_and(|end| end <= copy_len) {
+        return 0;
+    }
+    let va = copy_gpu_start.wrapping_add(offset);
+    if va == 0 || va & 63 != 0 {
+        return 0;
+    }
+    va
+}
+
 /// The bytes of a packed structure whose first two dwords these are: the
 /// version (6) with the marks of a bottom level and of one that is packed,
 /// and its size unpacked in 64-byte nodes.
@@ -1494,9 +1671,9 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         return 0;
     }
     let mut changed = 0;
-    for (&t, o) in title.as_chunks::<4>().0.iter().zip(ours.as_chunks_mut::<4>().0) {
-        if t != *o {
-            *o = t;
+    for (t, o) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)) {
+        if t != o {
+            o.copy_from_slice(t);
             changed += 1;
         }
     }
@@ -1864,8 +2041,10 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     // SAFETY: a live buffer.
     let arena = m.arena_pools.first().map_or(0, |p| unsafe { p.buffer.GetGPUVirtualAddress() });
+    let vas = m.vas.as_ref().map(|(_, v)| v.gpu(v.span().0));
     Some(Ready {
         directory: directory.gpu(directory.span().0),
+        vas,
         arena,
         faults,
         base,
@@ -2131,6 +2310,59 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn page_va_checks_bounds_and_alignment() {
+        let base = 0x1_0000_0000u64;
+        assert_eq!(page_va(base, 2 * PAGE, 0), base);
+        assert_eq!(page_va(base, 2 * PAGE, PAGE), base + PAGE);
+        assert_eq!(page_va(base, PAGE + 64, 128), 0);
+        assert_eq!(page_va(base, 2 * PAGE, u64::MAX), 0);
+        assert_eq!(page_va(base + 32, 2 * PAGE, 0), 0);
+        assert_eq!(page_va(base, 2 * PAGE, 32), 0);
+        assert_eq!(page_va(0, PAGE, 0), 0);
+    }
+
+    #[test]
+    fn next_page_contiguous_bit_updates_neighbors_and_clears() {
+        const PAGES: usize = 8;
+        let mut table = vec![0u32; PAGES * 2];
+        let ptr = table.as_mut_ptr();
+        let read = |p: u64| unsafe { read_va_raw(ptr, p) };
+        let base = 0x1_0000_0000u64;
+
+        // Forward contiguous insertion: page 1, then page 2 -> page 1 gets bit 0.
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, 1, base) }, None);
+        assert_eq!(read(1), base);
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, 2, base + PAGE) }, Some(1));
+        assert_eq!(read(1), base | NEXT_PAGE_CONTIGUOUS);
+        assert_eq!(read(2), base + PAGE);
+
+        // Reverse contiguous insertion: page 0 before page 1 -> page 0 gets bit 0 immediately.
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, 0, base - PAGE) }, None);
+        assert_eq!(read(0), (base - PAGE) | NEXT_PAGE_CONTIGUOUS);
+        assert_eq!(read(1), base | NEXT_PAGE_CONTIGUOUS);
+
+        // Non-contiguous page 3: page 2 stays without bit 0.
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, 3, base + 10 * PAGE) }, None);
+        assert_eq!(read(2), base + PAGE);
+        assert_eq!(read(3), base + 10 * PAGE);
+
+        // Clearing page 2 clears bit 0 on page 1, leaving page 0's bit 0 intact.
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, 2, 0) }, Some(1));
+        assert_eq!(read(2), 0);
+        assert_eq!(read(1), base);
+        assert_eq!(read(0), (base - PAGE) | NEXT_PAGE_CONTIGUOUS);
+
+        // Remapping page 1 to a non-contiguous VA clears bit 0 on page 0.
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, 1, base + 20 * PAGE) }, Some(0));
+        assert_eq!(read(0), base - PAGE);
+        assert_eq!(read(1), base + 20 * PAGE);
+
+        // Boundary: last page in table (PAGES - 1) handles page + 1 == max_pages cleanly.
+        assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, (PAGES - 1) as u64, base + 30 * PAGE) }, None);
+        assert_eq!(read((PAGES - 1) as u64), base + 30 * PAGE);
     }
 
     #[test]

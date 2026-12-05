@@ -74,8 +74,6 @@ const GPU_OPT: Set = &[
     ("VICTORY_NATIVE_FP16", "1"),
     ("VICTORY_MESH_SPLIT", "0"),
     ("VICTORY_JOIN_BORROW", "1"),
-    ("VICTORY_POOL_BLOCK_MB", "16"),
-    ("VICTORY_RIPE_BLOCKS", "4"),
     ("VICTORY_RECOMP", "2"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
@@ -102,6 +100,7 @@ const NVIDIA: Set = &[
     ("VICTORY_TITLE_CBV_ALIGN", "all"),
     ("VICTORY_TITLE_RING_PAGES", "96"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_CARD_BUFFERS_MB", "1536"),
     ("VICTORY_CARD_WINDOWS_MB", "0"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_SYNC_FINE", "1"),
@@ -334,28 +333,6 @@ impl Choices {
             c.apply_vendor_defaults(v);
         }
         c
-    }
-
-    /// Applies VRAM-tier defaults for lower-VRAM GPUs (8–12 GB) so first-time
-    /// users do not launch straight into 4K G-buffers that overflow local VRAM.
-    pub(super) fn apply_vram_defaults(&mut self, vram_mb: u64) {
-        if vram_mb == 0 {
-            return;
-        }
-        if vram_mb <= 8704 {
-            self.series_s = true;
-            self.output = "1920x1080".to_owned();
-            if self.fsr == 0 {
-                self.fsr = 1;
-            }
-            self.ray_tracing = false;
-        } else if vram_mb <= 12800 {
-            self.output = "2560x1440".to_owned();
-            if self.fsr == 0 {
-                self.fsr = 1;
-            }
-            self.ray_tracing = false;
-        }
     }
 
     /// Applies vendor-recommended settings (used both on initial auto-detect
@@ -717,7 +694,7 @@ mod tests {
         assert_eq!(nv_env["VICTORY_TITLE_RING_PAGES"], "96");
         assert!(!nv_env.contains_key("VICTORY_CARD_ALL"));
         assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MIN_KB"], "64");
-        assert!(!nv_env.contains_key("VICTORY_CARD_BUFFERS_MB"));
+        assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MB"], "1536");
         assert_eq!(nv_env["VICTORY_CARD_WINDOWS_MB"], "0");
         assert_eq!(nv_env["VICTORY_RIPE_BLOCKS"], "0");
         assert_eq!(nv_env["VICTORY_SYNC_FINE"], "1");

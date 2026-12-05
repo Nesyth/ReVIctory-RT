@@ -284,8 +284,8 @@ fn watch() {
         let event = CRASH_EVENT.load(Ordering::Acquire);
         // SAFETY: the event lives as long as the process.
         unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
-        for (slot, crashed) in CRASHED.iter().enumerate() {
-            if crashed.swap(false, Ordering::AcqRel) {
+        for slot in 0..MAX_SLOTS {
+            if CRASHED[slot].swap(false, Ordering::AcqRel) {
                 lost(slot);
             }
         }

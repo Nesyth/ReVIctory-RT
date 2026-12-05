@@ -73,7 +73,7 @@ pub(crate) fn decorations(constants: &[u8]) -> Option<(u32, u32)> {
 
 /// The slots of a heap of `count` that words of `bytes` name.
 fn named(bytes: &[u8], count: u32, into: &mut Vec<u32>) {
-    into.extend(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).filter(|&w| w < count));
+    into.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).filter(|&w| w < count));
 }
 
 /// Title memory read for a draw: where, and what was there.

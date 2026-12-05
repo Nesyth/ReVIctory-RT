@@ -234,11 +234,10 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// RAM shadow of title-slot entries in `strides` (`address`, `stride_kind`,
-    /// `size` — ordered 8/4/4 for 16 bytes with zero alignment padding instead
-    /// of 24 bytes) so unchanged fields skip scattered WC `write_volatile`
-    /// flushes across 0 / 8 MiB / 24 MiB offsets.
-    title_meta: Box<[(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)]>,
+    /// RAM shadow of title-slot entries in `strides` (`stride_kind`,
+    /// `address`, `size`) so unchanged fields skip scattered WC
+    /// `write_volatile` flushes across 0 / 8 MiB / 24 MiB offsets.
+    title_meta: Box<[(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32)]>,
     /// Per dynamic slot, its entry in the table of view sizes
     /// ([`HostHeap::size_is`]): the table is memory the CPU only writes, and
     /// most slots are made again with a view of the same size.
@@ -3313,8 +3312,8 @@ impl HostHeap {
             title_meta: (0..if strides.is_some() { count.min(victory_shader::emit::SLOT_STRIDES_COUNT) } else { 0 })
                 .map(|_| {
                     (
-                        std::sync::atomic::AtomicU64::new(0),
                         std::sync::atomic::AtomicU32::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
                         std::sync::atomic::AtomicU32::new(0),
                     )
                 })
@@ -3629,9 +3628,9 @@ impl HostHeap {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn watch_bytes(&self, index: u32, handle: u64) -> (Vec<u8>, Option<Vec<u8>>) {
         let step = self.step as usize;
+        // SAFETY: a slot of our heap, whose descriptors lie in memory the CPU
+        // reads (diagnostics only: never in a timed run).
         let shown = if index < self.count {
-            // SAFETY: `index < self.count`, so `self.cpu(index)` points to a valid `step`-byte
-            // descriptor in our host heap (diagnostics only).
             unsafe { std::slice::from_raw_parts(self.cpu(index).ptr as *const u8, step) }.to_vec()
         } else {
             Vec::new()
@@ -4064,18 +4063,9 @@ impl HostHeap {
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
         const AWAY_MS: u64 = 3000;
-        const AWAY_PRESSURED_MS: u64 = 1500;
-        static WAIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let explicit = *WAIT.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok())
-        });
-        let wait = explicit.unwrap_or_else(|| {
-            let pressured = host()
-                .and_then(|h| h.video_memory())
-                .is_some_and(|[budget, used, ..]| {
-                    budget > 0 && u128::from(used) * 100 >= u128::from(budget) * u128::from(crate::vram::target_percent())
-                });
-            if pressured { AWAY_PRESSURED_MS } else { AWAY_MS }
+        static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let wait = *WAIT.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
@@ -4894,25 +4884,9 @@ impl HostHeap {
         }
     }
 
-    /// Title buffer slot `index`'s backing memory is completely unmapped
-    /// (`mapped_bytes == 0`): unmake the slot immediately so `HostHeap::kept`
-    /// releases its loose window buffer reference via `retire_resource`.
-    pub(crate) fn buffer_slot_gone(&self, index: u32) -> bool {
-        if index >= self.count {
-            return false;
-        }
-        // Fast check without lock: already null/unmade.
-        if !self.keeps(index) && self.made.get(index) == Some(0) {
-            return false;
-        }
-        let _made = self.made.lock(index);
-        if self.made.get(index).is_some_and(|k| k != 0) || self.keeps(index) {
-            self.unmake(index);
-            return true;
-        }
-        false
-    }
-
+    /// Makes host slot `index` as it is before its view is made: a null
+    /// view of the kind it held, or the gray stand-in ([`waits_gray`]). Under
+    /// its lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -5203,7 +5177,7 @@ impl HostHeap {
         let Some((_, _, data)) = &self.strides else {
             return;
         };
-        let Some((a_cached, s_cached, z_cached)) = self.title_meta.get(index as usize) else {
+        let Some((s_cached, a_cached, z_cached)) = self.title_meta.get(index as usize) else {
             return;
         };
         use std::sync::atomic::Ordering::Relaxed;
@@ -5290,6 +5264,177 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
         }
+    }
+
+    /// Sweeps currently-free dynamic descriptor slots (`index >= self.count`)
+    /// that still hold strong COM references in `self.kept`, overwrites them
+    /// (and their raw twins) with static null descriptors, and retires unique
+    /// displaced COM handles via [`crate::host::retire_resources`].
+    ///
+    /// Runs asynchronously on `victory-later` right before `shadow::let_go_idle`
+    /// so hot `release()` calls pay zero descriptor-copy or COM-drop overhead,
+    /// while idle `LOOSE`/`EXACT` windows pinned solely by unused high-watermark
+    /// dynamic slots are reclaimed cleanly.
+    pub(crate) fn unpin_free_dynamic_slots(&self) -> usize {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering;
+        use windows::core::Interface;
+
+        if self.sampler || self.dynamic == 0 {
+            return 0;
+        }
+        const WINDOW: usize = 8192;
+        let base = self.count as usize;
+        let total = (self.dynamic as usize).min(self.kept.len().saturating_sub(base));
+        if total == 0 {
+            return 0;
+        }
+        let host_ref = host();
+        let step = self.step as usize;
+        let mut dropped: Vec<ID3D12Resource> = Vec::new();
+        let mut seen_ptrs: HashSet<usize> = HashSet::new();
+        let mut cleared_slots = 0usize;
+
+        let mut win_start = 0usize;
+        while win_start < total {
+            let win_end = (win_start + WINDOW).min(total);
+            // Lock-free fast skip: never lock `self.next` for untouched regions.
+            let any_kept = (base + win_start..base + win_end)
+                .any(|slot_idx| !self.kept[slot_idx].load(Ordering::Acquire).is_null());
+            if !any_kept {
+                win_start = win_end;
+                continue;
+            }
+            // Temporarily claim only free+dirty slots in this window so
+            // concurrent `dynamic()` / `take_chunk()` calls cannot allocate
+            // them while we null their descriptors and swap out `self.kept`.
+            let runs = {
+                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                let (runs, claimed) = claim_free_runs_in(&mut guard.1, win_start, win_end, |rel| {
+                    !self.kept[base + rel].load(Ordering::Acquire).is_null()
+                });
+                if claimed != 0 {
+                    self.free.fetch_sub(claimed, Ordering::Relaxed);
+                }
+                runs
+            };
+            if runs.is_empty() {
+                win_start = win_end;
+                continue;
+            }
+            for &(rel_start, run_len) in &runs {
+                let slot_start = base + rel_start;
+                let slot_end = slot_start + run_len;
+                let count = run_len as u32;
+                let batched = host_ref
+                    .is_some_and(|h| copy_static_null_run(h, self.cpu(slot_start as u32), step, count));
+                if !batched {
+                    for slot_idx in slot_start..slot_end {
+                        let slot = slot_idx as u32;
+                        null_buffer_view(self.at(slot));
+                        self.put(slot);
+                    }
+                }
+                let mut twin_lo = usize::MAX;
+                let mut twin_hi = 0usize;
+                for slot_idx in slot_start..slot_end {
+                    if let Some(made) = self.twins.get(slot_idx)
+                        && made.load(Ordering::Relaxed)
+                    {
+                        if twin_lo == usize::MAX {
+                            twin_lo = slot_idx;
+                        }
+                        twin_hi = slot_idx + 1;
+                    }
+                }
+                if twin_lo < twin_hi {
+                    for slot_idx in twin_lo..twin_hi {
+                        if let Some(made) = self.twins.get(slot_idx) {
+                            made.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    let twin_count = (twin_hi - twin_lo) as u32;
+                    let dst_first = self.raw + twin_lo as u32;
+                    let twin_batched = host_ref
+                        .is_some_and(|h| copy_static_null_run(h, self.cpu(dst_first), step, twin_count));
+                    if !twin_batched {
+                        for slot_idx in twin_lo..twin_hi {
+                            let to = self.raw + slot_idx as u32;
+                            null_buffer_view(self.at(to));
+                            self.put(to);
+                        }
+                    }
+                }
+                for slot_idx in slot_start..slot_end {
+                    let old = self.kept[slot_idx].swap(std::ptr::null_mut(), Ordering::AcqRel);
+                    if !old.is_null() {
+                        cleared_slots += 1;
+                        // SAFETY: `self.kept[slot_idx]` owned this COM reference.
+                        let res = unsafe { ID3D12Resource::from_raw(old) };
+                        let raw = Interface::as_raw(&res) as usize;
+                        if seen_ptrs.insert(raw) {
+                            dropped.push(res);
+                        }
+                    }
+                }
+            }
+            {
+                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                let mut given = 0u32;
+                for (rel_start, run_len) in runs {
+                    if let Some(slots) = guard.1.get_mut(rel_start..rel_start + run_len) {
+                        given = given.saturating_add(slots.iter().filter(|t| **t).count() as u32);
+                        slots.fill(false);
+                    }
+                }
+                if given != 0 {
+                    self.free.fetch_add(given, Ordering::Relaxed);
+                    self.too_long.store(u32::MAX, Ordering::Relaxed);
+                }
+            }
+            win_start = win_end;
+        }
+        if cleared_slots != 0 {
+            DYN_KEPT_CLEARED.fetch_add(cleared_slots as u64, Ordering::Relaxed);
+        }
+        if !dropped.is_empty() {
+            crate::host::retire_resources(dropped);
+        }
+        cleared_slots
+    }
+
+    /// Opt-in telemetry breakdown (`VICTORY_MEM_BREAKDOWN=1`) of slots holding
+    /// strong COM refs in `self.kept`:
+    /// `(title_slots, title_unique_ptrs, dyn_slots, dyn_unique_ptrs, dyn_cleared_total)`.
+    pub(crate) fn kept_breakdown(&self) -> (usize, usize, usize, usize, u64) {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering;
+        let split = (self.count as usize).min(self.kept.len());
+        let mut title_slots = 0usize;
+        let mut title_unique = HashSet::new();
+        for c in &self.kept[..split] {
+            let raw = c.load(Ordering::Relaxed) as usize;
+            if raw != 0 {
+                title_slots += 1;
+                title_unique.insert(raw);
+            }
+        }
+        let mut dyn_slots = 0usize;
+        let mut dyn_unique = HashSet::new();
+        for c in &self.kept[split..] {
+            let raw = c.load(Ordering::Relaxed) as usize;
+            if raw != 0 {
+                dyn_slots += 1;
+                dyn_unique.insert(raw);
+            }
+        }
+        (
+            title_slots,
+            title_unique.len(),
+            dyn_slots,
+            dyn_unique.len(),
+            DYN_KEPT_CLEARED.load(Ordering::Relaxed),
+        )
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -9220,6 +9365,126 @@ fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         })
         .as_ref()
         .map(|nulls| nulls.at[which])
+}
+
+/// Total idle dynamic-slot COM resource references unpinned by
+/// [`HostHeap::unpin_free_dynamic_slots`].
+static DYN_KEPT_CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Temporarily marks free slots in `taken[start..end]` that satisfy `pred(index)`
+/// as taken, returning coalesced contiguous `(first, len)` runs and the total
+/// count claimed. Callers must later clear every returned run back to `false`.
+fn claim_free_runs_in(
+    taken: &mut [bool],
+    start: usize,
+    end: usize,
+    mut pred: impl FnMut(usize) -> bool,
+) -> (Vec<(usize, usize)>, u32) {
+    let end = end.min(taken.len());
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut claimed = 0u32;
+    for (idx, slot) in taken[start..end].iter_mut().enumerate() {
+        if *slot {
+            continue;
+        }
+        let abs = start + idx;
+        if pred(abs) {
+            *slot = true;
+            claimed += 1;
+            if let Some(last) = runs.last_mut()
+                && last.0 + last.1 == abs
+            {
+                last.1 += 1;
+            } else {
+                runs.push((abs, 1));
+            }
+        }
+    }
+    (runs, claimed)
+}
+
+const NULL_SRV_RUN_LEN: u32 = 256;
+
+/// Pre-created contiguous slab of [`NULL_SRV_RUN_LEN`] raw-buffer null SRVs
+/// (`null_made(1)`) in a CPU-only heap so [`HostHeap::unpin_free_dynamic_slots`]
+/// clears wide dynamic runs in a single `CopyDescriptorsSimple` call per 256 slots.
+fn null_srv_buffer_run() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct NullRun {
+        start: usize,
+        _heap: ID3D12DescriptorHeap,
+    }
+    // SAFETY: CPU descriptor heap handles are read-only once populated.
+    unsafe impl Send for NullRun {}
+    // SAFETY: as above.
+    unsafe impl Sync for NullRun {}
+    static RUN: std::sync::OnceLock<Option<NullRun>> = std::sync::OnceLock::new();
+    let host = host()?;
+    let run = RUN
+        .get_or_init(|| {
+            let template = null_made(1)?;
+            // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: NULL_SRV_RUN_LEN,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .ok()?;
+            // SAFETY: live heap, plain queries and static template copies.
+            let (start, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                )
+            };
+            for i in 0..NULL_SRV_RUN_LEN as usize {
+                let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
+                // SAFETY: both handles point into valid CBV_SRV_UAV CPU heaps.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        dst,
+                        template,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+            Some(NullRun { start, _heap: heap })
+        })
+        .as_ref()?;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: run.start })
+}
+
+fn copy_static_null_run(
+    host: &crate::host::Host,
+    start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: usize,
+    count: u32,
+) -> bool {
+    let Some(src) = null_srv_buffer_run() else {
+        return false;
+    };
+    let mut done = 0u32;
+    while done < count {
+        let chunk = (count - done).min(NULL_SRV_RUN_LEN);
+        let dst = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + (done as usize) * step,
+        };
+        // SAFETY: `dst` spans `chunk` valid slots in our CBV_SRV_UAV heap and
+        // `src` spans `NULL_SRV_RUN_LEN >= chunk` pre-built null buffer SRVs.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                chunk,
+                dst,
+                src,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        done += chunk;
+    }
+    true
 }
 
 /// Copies the null view `which` of [`null_made`] to `at`; false if there is

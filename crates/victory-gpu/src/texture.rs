@@ -1032,6 +1032,17 @@ fn in_host_written(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// Maximum number of `HERO LEAD` placed-in-host-written warnings emitted per run.
+const HERO_LEAD_CAP: u64 = 200;
+
+static HERO_LEADS_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_WRITTEN_AT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn hero_leads_open() -> bool {
+    HERO_LEADS_SAID.load(std::sync::atomic::Ordering::Relaxed) < HERO_LEAD_CAP
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
@@ -1040,15 +1051,17 @@ pub(crate) fn host_written(resource: This) {
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    // Stop feeding this diagnostic map once the warning cap is reached.
+    if new && hero_leads_open() && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if hero_leads_open() {
+                map.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+                HOST_WRITTEN_AT_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -1066,6 +1079,9 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !hero_leads_open() || !HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -1074,8 +1090,8 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .map(|(at, d)| (*at, *d))
     };
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+        let prev = HERO_LEADS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prev < HERO_LEAD_CAP {
             tracing::warn!(
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
@@ -1091,6 +1107,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 copied_format = format,
                 "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
             );
+        }
+        if prev + 1 >= HERO_LEAD_CAP {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1125,7 +1146,13 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, d| d.5 != resource);
+        if map.is_empty() {
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -1205,10 +1232,11 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
         }
     };
-    let (blocks, rest) = bytes.as_chunks::<64>();
-    for block in blocks {
-        step(block);
+    let mut blocks = bytes.chunks_exact(64);
+    for block in &mut blocks {
+        step(block.try_into().unwrap_or(&[0; 64]));
     }
+    let rest = blocks.remainder();
     let mut last = [0u8; 64];
     last[..rest.len()].copy_from_slice(rest);
     step(&last);
@@ -3596,5 +3624,27 @@ mod gpu_written_tests {
         assert_eq!(long.recorded.load(Relaxed), 0);
         assert_eq!(long.whole_from.load(Relaxed), 9);
         assert_eq!(long.submitted_of(0, 72), 0);
+    }
+
+    #[test]
+    fn hero_lead_map_clears_and_stops_growing_after_cap() {
+        use super::{
+            HERO_LEAD_CAP, HERO_LEADS_SAID, HOST_WRITTEN_AT, HOST_WRITTEN_AT_NONEMPTY, hero_leads_open,
+            placed_in_host_written,
+        };
+        use std::sync::atomic::Ordering;
+        let prev_said = HERO_LEADS_SAID.swap(HERO_LEAD_CAP - 1, Ordering::SeqCst);
+        {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(0x1000_0000, (0x1000, 64, 64, 1, 28, 0xdeadbeef));
+            HOST_WRITTEN_AT_NONEMPTY.store(true, Ordering::Release);
+        }
+        // Trigger the 200th warning: should clear `HOST_WRITTEN_AT` and close the gate.
+        placed_in_host_written(0x1000_0100, &[0u32; 14]);
+        assert!(!hero_leads_open());
+        assert!(!HOST_WRITTEN_AT_NONEMPTY.load(Ordering::Acquire));
+        assert!(HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // Restore prior counter state for any parallel tests.
+        HERO_LEADS_SAID.store(prev_said, Ordering::SeqCst);
     }
 }

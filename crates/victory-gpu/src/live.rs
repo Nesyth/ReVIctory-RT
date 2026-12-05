@@ -613,6 +613,18 @@ fn cheats_changed() {
     crate::overlay::save("cheats", if CHEATS.get() { "1" } else { "0" });
 }
 
+/// Allow in-game movement/input while the F1 overlay menu is open
+/// (`VICTORY_MENU_PASSTHROUGH` if set; else saved `menu_passthrough`; off by default).
+pub(crate) static MENU_PASSTHROUGH: LiveBool =
+    LiveBool::new("VICTORY_MENU_PASSTHROUGH", || match std::env::var_os("VICTORY_MENU_PASSTHROUGH") {
+        Some(v) => v != "0" && v != "off",
+        None => crate::overlay::saved("menu_passthrough").is_some_and(|v| v == "1"),
+    });
+
+pub(crate) fn menu_passthrough_changed() {
+    crate::overlay::save("menu_passthrough", if MENU_PASSTHROUGH.get() { "1" } else { "0" });
+}
+
 fn postfx_env_or_saved(env_name: &str, saved_key: &str) -> bool {
     match std::env::var(env_name) {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"),
@@ -699,7 +711,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 41] = [
+    static ENTRIES: [Entry; 42] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -955,14 +967,21 @@ pub(crate) fn entries() -> &'static [Entry] {
         Entry {
             group: "Overlay",
             label: "Cheats tab",
-            description: "Shows the Cheats tab in the F1 drawer (story mode: God Mode, heal, cash, wanted level, vehicle repair, weather, time, vehicle spawn). Off by default.",
+            description: "Shows the Cheats tab in the F1 drawer (story mode cheats, live FOV & Free-Cam). Off by default.",
             kind: Kind::Bool(&CHEATS),
             apply: Some(cheats_changed),
         },
         Entry {
             group: "Overlay",
+            label: "Move in-game with menu open",
+            description: "Lets controller and keyboard movement keep controlling the game while the F1 drawer is open (automatically pauses while typing in a search box). Remembered for future runs.",
+            kind: Kind::Bool(&MENU_PASSTHROUGH),
+            apply: Some(menu_passthrough_changed),
+        },
+        Entry {
+            group: "Overlay",
             label: "Developer Mode tab",
-            description: "Shows the Dev tab with full telemetry, translator & pipeline stats, diagnostic dumps, streaming switches, 17 internal lighting sliders, and VICTORY_* launch variables.",
+            description: "Shows the Dev and Tunables tabs with full telemetry, Live Tunable Manager, translator & pipeline stats, diagnostic dumps, streaming switches, 21 lighting stand-in tunables, and VICTORY_* launch variables.",
             kind: Kind::Bool(&DEV_MODE),
             apply: Some(dev_mode_changed),
         },

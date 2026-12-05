@@ -248,6 +248,7 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    changed |= self.simplify_cfg();
                 }
                 if !changed {
                     break;
@@ -256,6 +257,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            if passes & FOLD != 0 && self.simplify_cfg() {
+                self.drop_dead();
+            }
         }
     }
 
@@ -287,7 +291,27 @@ impl Module {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
-        let order = self.reverse_postorder();
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let order = post;
         let mut number = vec![usize::MAX; n];
         for (k, &b) in order.iter().enumerate() {
             number[b] = k;
@@ -475,8 +499,11 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, V::Inst(j)) => match self.insts[*j as usize].op {
-                Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+            Op::Cast(Cast::Bitcast, x) => match *x {
+                V::Inst(j) => match self.insts[j as usize].op {
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    _ => None,
+                },
                 _ => None,
             },
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
@@ -2171,6 +2198,228 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`FOLD`]: contracts empty unconditional forward trampoline blocks,
+    /// folds degenerate `CondBr(c, s, s)`, and merges linear single-predecessor
+    /// chains (`P -> B`) while preserving loop headers and critical-edge phi
+    /// trampolines.
+    fn simplify_cfg(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let mut any_changed = false;
+        for _ in 0..8 {
+            let n = self.blocks.len();
+            let tree = self.dominator_tree();
+            let mut rpo = vec![usize::MAX; n];
+            for (idx, &b) in tree.order.iter().enumerate() {
+                rpo[b] = idx;
+            }
+            let mut is_loop_header = vec![false; n];
+            for &b in &tree.order {
+                for &p in &tree.preds[b] {
+                    if rpo[p] != usize::MAX && rpo[p] >= rpo[b] {
+                        is_loop_header[b] = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut round_changed = false;
+
+            // Pass A: fold identical CondBr(c, s, s) -> Br(s) when phi values match.
+            for &b in &tree.order {
+                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t != f {
+                    continue;
+                }
+                let s = t;
+                let phis_ok = self.blocks[s].phis.iter().all(|&p| {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        return true;
+                    };
+                    let mut first: Option<V> = None;
+                    for &(v, from) in incoming {
+                        if from == b {
+                            match first {
+                                None => first = Some(v),
+                                Some(prev) if prev != v => return false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    true
+                });
+                if !phis_ok {
+                    continue;
+                }
+                self.blocks[b].term = Some(Term::Br(s));
+                for &p in &self.blocks[s].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        let mut kept_one = false;
+                        incoming.retain(|&(_, from)| {
+                            if from != b {
+                                true
+                            } else if !kept_one {
+                                kept_one = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+                round_changed = true;
+            }
+
+            // Pass B: bypass empty unconditional non-header trampolines `P -> B -> S`.
+            for &b in &tree.order {
+                if b == 0 || is_loop_header[b] {
+                    continue;
+                }
+                let Some(Term::Br(s)) = self.blocks[b].term else {
+                    continue;
+                };
+                if s == b || !self.blocks[b].phis.is_empty() || !self.blocks[b].body.is_empty() {
+                    continue;
+                }
+                let preds = tree.preds[b].clone();
+                let s_has_phis = !self.blocks[s].phis.is_empty();
+                for p in preds {
+                    if p == b || rpo[p] == usize::MAX {
+                        continue;
+                    }
+                    let Some(p_term) = self.blocks[p].term else {
+                        continue;
+                    };
+                    if matches!(p_term, Term::CondBr(_, t, f) if t == b && f == b) {
+                        continue;
+                    }
+                    let already_pred = successors(Some(p_term)).contains(&s);
+                    // Do not undo critical-edge splitting into multi-predecessor joins or
+                    // loop headers when `p` stays a `CondBr` (collapsing `CondBr -> Br(s)`
+                    // when `already_pred` is true is still safe).
+                    if matches!(p_term, Term::CondBr(_, t, f) if t != s && f != s)
+                        && (tree.preds[s].len() >= 2 || is_loop_header[s])
+                    {
+                        continue;
+                    }
+                    if s_has_phis && already_pred {
+                        let compatible = self.blocks[s].phis.iter().all(|&phi| {
+                            let Op::Phi(incoming) = &self.insts[phi as usize].op else {
+                                return true;
+                            };
+                            let vb = incoming.iter().find(|&&(_, from)| from == b).map(|&(v, _)| v);
+                            let vp = incoming.iter().find(|&&(_, from)| from == p).map(|&(v, _)| v);
+                            vb.is_some() && vb == vp
+                        });
+                        if !compatible {
+                            continue;
+                        }
+                    }
+                    let new_term = match p_term {
+                        Term::Br(x) if x == b => Term::Br(s),
+                        Term::CondBr(c, t, f) if t == b => {
+                            if f == s {
+                                Term::Br(s)
+                            } else {
+                                Term::CondBr(c, s, f)
+                            }
+                        }
+                        Term::CondBr(c, t, f) if f == b => {
+                            if t == s {
+                                Term::Br(s)
+                            } else {
+                                Term::CondBr(c, t, s)
+                            }
+                        }
+                        _ => continue,
+                    };
+                    self.blocks[p].term = Some(new_term);
+                    if s_has_phis && !already_pred {
+                        for &phi in &self.blocks[s].phis {
+                            if let Op::Phi(incoming) = &mut self.insts[phi as usize].op
+                                && let Some(&(v, _)) = incoming.iter().find(|&&(_, from)| from == b)
+                            {
+                                incoming.push((v, p));
+                            }
+                        }
+                    }
+                    round_changed = true;
+                }
+            }
+
+            if round_changed {
+                let reached = self.reached();
+                let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+                for (b, blk) in blocks.iter_mut().enumerate() {
+                    if reached[b] {
+                        for &p in &blk.phis {
+                            if let Op::Phi(incoming) = &mut insts[p as usize].op {
+                                incoming.retain(|&(_, from)| reached[from]);
+                            }
+                        }
+                    } else {
+                        blk.body.clear();
+                        blk.phis.clear();
+                        blk.term = None;
+                    }
+                }
+                any_changed = true;
+                continue;
+            }
+
+            // Pass C: merge linear single-predecessor chain `P -> B` (`P.term == Br(B)`).
+            let mut touched = vec![false; n];
+            for &b in &tree.order {
+                if b == 0 || is_loop_header[b] || touched[b] || !self.blocks[b].phis.is_empty() {
+                    continue;
+                }
+                if tree.preds[b].len() != 1 {
+                    continue;
+                }
+                let p = tree.preds[b][0];
+                if p == b
+                    || touched[p]
+                    || !matches!(self.blocks[p].term, Some(Term::Br(t)) if t == b)
+                {
+                    continue;
+                }
+                let Some(b_term) = self.blocks[b].term else {
+                    continue;
+                };
+                let mut b_body = std::mem::take(&mut self.blocks[b].body);
+                self.blocks[p].body.append(&mut b_body);
+                self.blocks[p].term = Some(b_term);
+                self.blocks[b].term = None;
+                let succs = successors(Some(b_term));
+                for (idx, &s) in succs.iter().enumerate() {
+                    if succs[..idx].contains(&s) {
+                        continue;
+                    }
+                    for &phi in &self.blocks[s].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == b {
+                                    *from = p;
+                                }
+                            }
+                        }
+                    }
+                }
+                touched[p] = true;
+                touched[b] = true;
+                round_changed = true;
+            }
+            if !round_changed {
+                break;
+            }
+            any_changed = true;
+        }
+        any_changed
     }
 
     /// Whether instruction `i` must stay whatever reads it.

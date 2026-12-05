@@ -183,10 +183,7 @@ mod refresh_tests {
                 copies.push((Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data));
             }
         }
-        let byte = |at: usize| {
-            // SAFETY: `at` lies inside the test's own allocated title memory regions.
-            unsafe { (at as *const u8).read_volatile() }
-        };
+        let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
         for round in 0..600 {
             for _ in 0..random.below(4) {
                 let at = regions[random.below(2)] + random.below(LEN - 64);
@@ -200,7 +197,6 @@ mod refresh_tests {
                     continue;
                 }
                 for i in 0..n {
-                    // SAFETY: `at + i` lies within the test's writable title memory region.
                     unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
                 }
             }
@@ -224,8 +220,6 @@ mod refresh_tests {
             for (shadow, at, n) in &ranges {
                 let data = copies.iter().find(|c| Arc::ptr_eq(&c.0, shadow)).unwrap().1;
                 let start = shadow.span().0 as usize;
-                // SAFETY: `at..at+n` and `data + (at - start)..+n` are valid initialized regions
-                // owned by this test and no refresh threads are running after `submission`.
                 let same = unsafe {
                     std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
                 };
@@ -303,10 +297,7 @@ mod refresh_tests {
         const LEN: usize = 24 * PAGE;
         let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         let region = title(LEN, true);
-        let dword = |at: usize| {
-            // SAFETY: `region + at` is a 4-byte-aligned address inside the test's own `LEN`-byte allocation.
-            unsafe { &*((region + at) as *const AtomicU32) }
-        };
+        let dword = |at: usize| unsafe { &*((region + at) as *const AtomicU32) };
         let carded = [Carded::new(region, LEN, 3), Carded::new(region + 4 * PAGE + 1000, LEN - 6 * PAGE - 4, 5)];
         let plain = {
             let (start, len) = (region + 700, LEN - 9000);
@@ -660,8 +651,7 @@ mod refresh_tests {
             for round in 0..24u32 {
                 // The title writes this frame's controls: some halves, a
                 // different set each round, and once in a while all of them.
-                // SAFETY: `at..at + LEN` lies inside the test's own writable allocation,
-                // and `off` is even and bounded by `LEN - 2`.
+                // SAFETY (all blocks): the test's own memory.
                 unsafe {
                     if round % 7 == 3 {
                         std::ptr::write_bytes(at as *mut u8, round as u8, LEN);
@@ -823,7 +813,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 180_000);
+        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 600_000);
         // Past it: the longest idle ones, enough to come down.
         assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
         assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
@@ -834,7 +824,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 120_000);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
         assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
         assert_eq!(super::ram_idle_for(None, true), 10_000);
         let gib = 1024 * 1024 * 1024;

@@ -317,6 +317,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        if kind & MEM_WRITE_WATCH != 0 {
+            victory_gpu::title_memory_watched(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -331,7 +334,6 @@ pub extern "system" fn XMemVirtualAlloc(
     // buffers placed there. Only the GPU reads and writes it
     // (`victory_gpu::title_memory_gpu_only`, `VICTORY_GPU_ONLY`).
     if !at.is_null() && asked == GPU_ONLY_PROTECTION && asked_kind == GPU_ONLY_KIND && flags == GPU_ONLY_FLAGS {
-        record_gpu_only_range(at as usize, size);
         victory_gpu::title_memory_gpu_only(at as usize, size);
     }
     // Write-combined memory (counted: how much of what is put back lies in
@@ -554,41 +556,6 @@ fn low_map() -> String {
 const GPU_ONLY_PROTECTION: u32 = 0x2404;
 const GPU_ONLY_KIND: u32 = 0x2040_2000;
 const GPU_ONLY_FLAGS: u64 = 0x23;
-
-static GPU_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static GPU_ONLY_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-fn record_gpu_only_range(base: usize, size: usize) {
-    if size == 0 {
-        return;
-    }
-    let mut ranges = GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    ranges.push((base, base.saturating_add(size)));
-    GPU_ONLY_ANY.store(true, Ordering::Release);
-}
-
-fn is_gpu_only_range(base: usize, len: usize) -> bool {
-    if !GPU_ONLY_ANY.load(Ordering::Acquire) || len == 0 {
-        return false;
-    }
-    let end = base.saturating_add(len);
-    GPU_ONLY_RANGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(start, stop)| base >= start && end <= stop)
-}
-
-/// Fallback handler for an unexpected CPU access inside the GPU-only RT
-/// aliasing pool (whose section views skip eager `MEM_COMMIT` to save ~1 GiB
-/// of OS commit charge): commits just the touched 64 KiB page on demand.
-pub(super) fn commit_gpu_only_fault(at: usize) -> bool {
-    let page = at - at % PAGE;
-    if !is_gpu_only_range(page, PAGE) {
-        return false;
-    }
-    commit(page, PAGE)
-}
 /// The console protection's bit for memory the CPU reaches write-combined.
 const WRITE_COMBINED: u32 = 0x400;
 
@@ -3271,10 +3238,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         );
         return false;
     }
-    // GPU-only render-target aliasing pool: never read or written by CPU code
-    // (`VICTORY_GPU_ONLY=1`), so skip eager `MEM_COMMIT` (saves ~1 GiB OS
-    // commit); any unexpected CPU access faults into `commit_gpu_only_fault`.
-    if !is_gpu_only_range(base, len) && !slice.section.commit_shown(slice.index, base, len) {
+    if !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;

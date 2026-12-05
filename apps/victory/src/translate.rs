@@ -271,6 +271,15 @@ pub fn run(
         }
         victory_shader::emit::set_host_nvidia(host.is_nvidia());
         victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
+        if victory_shader::emit::hw_bvh_switch()
+            && let Some(guard) = host::enable_amd_bvh(&host.device)
+        {
+            victory_shader::emit::set_host_hw_bvh(guard.opcode);
+            println!(
+                "AMD hardware BVH4 active (opcode {:#04x}, support {:#04x})",
+                guard.opcode, guard.support_code
+            );
+        }
         host.translation_caps()
     } else {
         None
@@ -335,6 +344,11 @@ pub fn run(
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
                         };
+                        let _worker_amd_ext = checks.host.as_ref().and_then(|(h, _)| {
+                            victory_shader::emit::host_hw_bvh_active()
+                                .then(|| host::enable_amd_bvh(&h.device))
+                                .flatten()
+                        });
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
                         }

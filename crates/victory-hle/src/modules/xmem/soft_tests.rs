@@ -59,8 +59,10 @@ fn state(at: usize) -> u32 {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let queried = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
-    assert_ne!(queried, 0);
+    assert_ne!(
+        unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) },
+        0
+    );
     info.State
 }
 
@@ -804,10 +806,8 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
             info.Protect
         }
     };
-    let touch = |at: usize| {
-        // SAFETY: the page at `at` is shown by the table or already mapped.
-        unsafe { word(at).read_volatile() }
-    };
+    // SAFETY (both): the table shows it, or it is mapped.
+    let touch = |at: usize| unsafe { word(at).read_volatile() };
     scatter(cpu, &pages[..1]);
     assert_eq!(touch(cpu), 90);
     // Once, twice: done in the same go.

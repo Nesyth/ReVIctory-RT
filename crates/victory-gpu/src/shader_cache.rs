@@ -30,11 +30,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 2;
 /// Packed append-only shader store filename inside the shader cache directory.
 const PACK_FILE: &str = "shaders-pack.bin";
-/// Compact sidecar index for `shaders-pack.bin`: avoids mapping or scanning the
-/// multi-GB pack file on every startup (~5.8 MB for 133k entries).
-const PACK_INDEX_FILE: &str = "shaders-pack.idx";
-const PACK_INDEX_MAGIC: &[u8; 8] = b"VSHIDX01";
-const PACK_INDEX_ENTRY: usize = 32 + 8 + 4;
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, PixelMask, StaticSampler, UserData};
@@ -75,82 +70,122 @@ fn pack_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACK").is_none_or(|v| v != "0"))
 }
 
+/// Read-only memory-mapped snapshot of `shaders-pack.bin` at startup.
+#[cfg(windows)]
+struct MappedRead {
+    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    _file: File,
+}
+
+#[cfg(windows)]
+// SAFETY: read-only memory view backed by an open file handle.
+unsafe impl Send for MappedRead {}
+#[cfg(windows)]
+// SAFETY: read-only memory view backed by an open file handle.
+unsafe impl Sync for MappedRead {}
+
+#[cfg(windows)]
+impl MappedRead {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+        };
+        let file = File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `file` is open and kept alive in `_file` until after unmap.
+        let at = unsafe {
+            let mapping = CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return None;
+            }
+            let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+            CloseHandle(mapping);
+            at
+        };
+        (!at.Value.is_null()).then_some(Self { at, len, _file: file })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `at` maps `len` readable bytes until dropped.
+        unsafe { std::slice::from_raw_parts(self.at.Value.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MappedRead {
+    fn drop(&mut self) {
+        // SAFETY: `at` was returned by `MapViewOfFile`.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
+    }
+}
+
 /// Single append-only packed file storing encoded `VSH2` shaders:
 /// `[key: 32 bytes][len: u32 LE][payload: len bytes]`.
 ///
-/// Uses a compact sidecar index (`shaders-pack.idx`) and positional `seek_read`
-/// instead of memory-mapping the multi-GB pack file, saving several GB of
-/// process working set and OS file-cache pressure while starting in milliseconds.
+/// Eliminates tens of thousands of individual NTFS file opens/renames (and
+/// per-file Windows Defender scans) during `victory shaders`, `victory warm`,
+/// and game startup while staying 100% backwards-compatible with loose files.
 struct ShaderPack {
+    #[cfg(windows)]
+    mapped: Option<MappedRead>,
     reader: File,
     writer: Mutex<(File, u64)>,
     index: RwLock<HashMap<[u8; 32], (u64, u32)>>,
 }
 
-fn load_pack_index(idx_path: &Path, pack_len: u64) -> Option<(HashMap<[u8; 32], (u64, u32)>, u64)> {
-    let raw = std::fs::read(idx_path).ok()?;
-    if raw.len() < 16 || &raw[..8] != PACK_INDEX_MAGIC {
-        return None;
-    }
-    let indexed_end = u64::from_le_bytes(raw[8..16].try_into().ok()?);
-    if indexed_end > pack_len {
-        return None;
-    }
-    let body = &raw[16..];
-    if !body.len().is_multiple_of(PACK_INDEX_ENTRY) {
-        return None;
-    }
-    let count = body.len() / PACK_INDEX_ENTRY;
-    let mut index = HashMap::with_capacity(count);
-    for chunk in body.as_chunks::<PACK_INDEX_ENTRY>().0 {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&chunk[..32]);
-        let off = u64::from_le_bytes(chunk[32..40].try_into().ok()?);
-        let len = u32::from_le_bytes(chunk[40..44].try_into().ok()?);
-        if off.checked_add(u64::from(len)).is_some_and(|end| end <= indexed_end) {
-            index.insert(key, (off, len));
-        }
-    }
-    Some((index, indexed_end))
-}
-
-fn save_pack_index(idx_path: &Path, index: &HashMap<[u8; 32], (u64, u32)>, indexed_end: u64) {
-    let mut out = Vec::with_capacity(16 + index.len() * PACK_INDEX_ENTRY);
-    out.extend_from_slice(PACK_INDEX_MAGIC);
-    out.extend_from_slice(&indexed_end.to_le_bytes());
-    for (key, &(off, len)) in index {
-        out.extend_from_slice(key);
-        out.extend_from_slice(&off.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-    }
-    let tmp = idx_path.with_extension(format!("idx.tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, &out).is_ok() {
-        let _ = std::fs::rename(&tmp, idx_path);
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
 impl ShaderPack {
     fn open(dir: &Path) -> std::io::Result<Self> {
         let path = dir.join(PACK_FILE);
-        let idx_path = dir.join(PACK_INDEX_FILE);
         let writer_file = OpenOptions::new().create(true).append(true).open(&path)?;
         let reader = File::open(&path)?;
         let file_len = reader.metadata()?.len();
 
-        let (mut index, mut scan_from) = load_pack_index(&idx_path, file_len).unwrap_or_else(|| (HashMap::new(), 0));
-        let mut valid_end = scan_from;
-        let mut dirty = false;
+        #[cfg(windows)]
+        let mapped = MappedRead::open(&path);
 
-        if scan_from < file_len {
-            use std::io::{BufReader, Read, Seek, SeekFrom};
-            let mut r = BufReader::new(File::open(&path)?);
-            if scan_from > 0 && r.seek(SeekFrom::Start(scan_from)).is_err() {
-                index.clear();
-                scan_from = 0;
-                let _ = r.seek(SeekFrom::Start(0));
+        let mut index = HashMap::new();
+        let mut valid_end = 0u64;
+        #[cfg(windows)]
+        let scanned_mapped = if let Some(ref m) = mapped {
+            let data = m.bytes();
+            let mut at = 0usize;
+            while at + 36 <= data.len() {
+                let len = u32::from_le_bytes([data[at + 32], data[at + 33], data[at + 34], data[at + 35]]) as usize;
+                let payload_start = at + 36;
+                let Some(record_end) = payload_start.checked_add(len) else { break };
+                if record_end > data.len() {
+                    break;
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&data[at..at + 32]);
+                index.insert(key, (payload_start as u64, len as u32));
+                at = record_end;
             }
-            let mut at = scan_from;
+            valid_end = at as u64;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let scanned_mapped = false;
+
+        if !scanned_mapped && file_len > 0 {
+            use std::io::{BufReader, Read};
+            let mut r = BufReader::new(File::open(&path)?);
+            let mut at = 0u64;
             let mut hdr = [0u8; 36];
             while r.read_exact(&mut hdr).is_ok() {
                 let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
@@ -163,23 +198,23 @@ impl ShaderPack {
                 key.copy_from_slice(&hdr[..32]);
                 index.insert(key, (payload_start, len));
                 at = record_end;
-                dirty = true;
             }
             valid_end = at;
         }
 
-        if dirty && valid_end > 0 {
-            save_pack_index(&idx_path, &index, valid_end);
-        }
-
+        // Write cursor starts at actual EOF (not `valid_end`, so if a concurrent
+        // process is mid-append we never overwrite it; if the tail is torn, new
+        // records appended after EOF are fine or wait — on single-process open
+        // we only truncate when we hold no mapped view past `valid_end`).
         let eof = file_len.max(valid_end);
         tracing::info!(
             entries = index.len(),
             bytes = file_len,
-            indexed_from_sidecar = !dirty && file_len > 0,
             "packed shader cache ready"
         );
         Ok(Self {
+            #[cfg(windows)]
+            mapped,
             reader,
             writer: Mutex::new((writer_file, eof)),
             index: RwLock::new(index),
@@ -198,6 +233,13 @@ impl ShaderPack {
             let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
             *idx.get(key)?
         };
+        #[cfg(windows)]
+        if let Some(ref m) = self.mapped {
+            let end = (off as usize).checked_add(len as usize)?;
+            if end <= m.len {
+                return decode(&m.bytes()[off as usize..end]);
+            }
+        }
         let mut buf = vec![0u8; len as usize];
         self.read_at(off, &mut buf).ok()?;
         decode(&buf)
@@ -264,8 +306,25 @@ impl ShaderPack {
             .copied()
             .collect();
         for (off, len) in entries {
-            let mut buf = vec![0u8; len as usize];
-            let decoded = self.read_at(off, &mut buf).ok().and_then(|()| decode(&buf));
+            let decoded = {
+                #[cfg(windows)]
+                {
+                    if let Some(ref m) = self.mapped
+                        && let Some(end) = (off as usize).checked_add(len as usize)
+                        && end <= m.len
+                    {
+                        decode(&m.bytes()[off as usize..end])
+                    } else {
+                        let mut buf = vec![0u8; len as usize];
+                        self.read_at(off, &mut buf).ok().and_then(|()| decode(&buf))
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut buf = vec![0u8; len as usize];
+                    self.read_at(off, &mut buf).ok().and_then(|()| decode(&buf))
+                }
+            };
             if let Some((shader, _)) = decoded {
                 for s in shader.static_samplers {
                     let key = [
@@ -485,6 +544,14 @@ fn build() -> [u8; 32] {
     }
     if victory_shader::emit::nvidia_mode() {
         hash.update(b"VICTORY_NVIDIA=4");
+    }
+    let hw_bvh = victory_shader::emit::host_hw_bvh_opcode();
+    if hw_bvh != 0 {
+        hash.update(b"VICTORY_HW_BVH=");
+        hash.update(&[hw_bvh]);
+        if !victory_shader::emit::bvh_va_cache_on() {
+            hash.update(b"VICTORY_BVH_VA_CACHE=0");
+        }
     }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());

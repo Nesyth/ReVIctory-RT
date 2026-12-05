@@ -152,7 +152,7 @@ mod texback;
 #[cfg(windows)]
 pub use cores::{title_named_processors, title_names_processors};
 #[cfg(windows)]
-pub use host::{dedicated_vram_mb, on_failure};
+pub use host::on_failure;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -208,6 +208,7 @@ pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_watched,
+    title_memory_written,
     title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };

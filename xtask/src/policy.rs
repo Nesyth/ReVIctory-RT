@@ -99,6 +99,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "apps/victory/assets/logo.png",
         "Launcher UI emblem graphic, not from the game (owner's decision, 2026-12-04)",
     ),
+    (
+        "apps/victory/assets/icon.ico",
+        "Launcher and game window application icon, not from the game (owner's decision, 2026-12-04)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

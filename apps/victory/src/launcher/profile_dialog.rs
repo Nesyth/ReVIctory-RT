@@ -18,10 +18,10 @@ const ID_COPY: i32 = 202;
 const ID_OK: i32 = 203;
 const ID_CANCEL: i32 = 204;
 
-const BG_RGB: u32 = 0x1c122a;
-const FIELD_RGB: u32 = 0x2a1c3f;
-const INK_RGB: u32 = 0xf6f2fa;
-const SUB_RGB: u32 = 0xc8bbd9;
+const BG_RGB: u32 = 0x0b0c0f;
+const FIELD_RGB: u32 = 0x12151d;
+const INK_RGB: u32 = 0xeef1f6;
+const SUB_RGB: u32 = 0x8a93a6;
 
 fn colour(rgb: u32) -> COLORREF {
     (rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16
@@ -68,8 +68,8 @@ fn try_submit(hwnd: HWND) {
     };
     match check {
         Ok((clean, show_copy)) => {
+            // SAFETY: BM_GETCHECK on our own checkbox child control.
             let copy_current = if show_copy {
-                // SAFETY: BM_GETCHECK on our own checkbox child control.
                 unsafe { SendMessageW(GetDlgItem(hwnd, ID_COPY), BM_GETCHECK, 0, 0) == 1 }
             } else {
                 false
@@ -164,10 +164,28 @@ pub(super) fn prompt(
     unsafe {
         let instance = GetModuleHandleW(null());
         REGISTERED.call_once(|| {
+            let icon_big = LoadImageW(
+                instance,
+                1 as *const u16,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTCOLOR,
+            );
+            let icon_small = LoadImageW(
+                instance,
+                1 as *const u16,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            );
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(dlg_proc),
                 hInstance: instance,
+                hIcon: icon_big,
+                hIconSm: icon_small,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: CreateSolidBrush(colour(BG_RGB)),
                 lpszClassName: class.as_ptr(),

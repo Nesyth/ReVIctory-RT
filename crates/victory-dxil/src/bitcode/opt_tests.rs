@@ -419,7 +419,10 @@ fn a_branch_on_a_constant_goes_one_way() {
     m.set_phi(q, vec![(p, meet), (y, other)]);
     m.call(join, writes, vec![q, q]);
     m.optimise(ALL);
-    assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
+    // `simplify_cfg` bypasses empty `then` and `deep` trampolines into
+    // single-predecessor `meet` so `entry` branches straight to `meet`, while
+    // `other` (critical edge into 2-pred `join`) is preserved.
+    assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == meet && f == other));
     assert_eq!(stores(&m, meet), [[x, x]]);
     assert!(m.blocks[meet].phis.is_empty());
     assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
@@ -427,7 +430,6 @@ fn a_branch_on_a_constant_goes_one_way() {
         panic!()
     };
     assert_eq!(incoming, &vec![(x, meet), (y, other)]);
-    let _ = b;
     m.write();
 }
 
@@ -1172,4 +1174,44 @@ fn floor_and_bounded_prove_positive_divisors_and_keep_unsafe_ones_guarded() {
     assert!(!k.m.finite_data(div_sub, &nf), "1 / (x - 1) may divide by zero");
     assert!(!k.m.bounded_late(exp_x), "exp2(x) is unbounded");
     assert!(!k.m.bounded_late(sqrt_x), "sqrt(x) is unbounded");
+}
+
+#[test]
+fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let cond = k.m.cmp(k.b, pred::NE, raw, k0);
+
+    let t1 = k.m.new_block();
+    let t2 = k.m.new_block();
+    let f1 = k.m.new_block();
+    let join = k.m.new_block();
+    let tail = k.m.new_block();
+
+    // entry -> CondBr(t1, f1); t1 -> t2 -> join (empty chain); f1 -> join (empty); join -> tail
+    k.m.terminate(k.b, Term::CondBr(cond, t1, f1));
+    k.m.terminate(t1, Term::Br(t2));
+    k.m.terminate(t2, Term::Br(join));
+    k.m.terminate(f1, Term::Br(join));
+
+    // Phi at join distinguishes t2 vs f1: one critical-edge trampoline must stay,
+    // while t1->t2 collapses to a single hop and join->tail merges cleanly.
+    let p = k.m.phi(join, i32t);
+    k.m.set_phi(p, vec![(k1, t2), (k2, f1)]);
+    k.m.terminate(join, Term::Br(tail));
+    k.m.call(tail, k.writes, vec![p, raw]);
+    k.m.terminate(tail, Term::Ret);
+
+    k.m.optimise(FOLD | DEAD);
+    let reached = k.m.reached();
+    let live_blocks = reached.iter().filter(|&&r| r).count();
+    // t1->t2 collapsed to a single critical-edge hop, critical edges into 2-pred `join`
+    // are preserved, and `tail` merged cleanly into `join` (6 -> 4 live blocks).
+    assert_eq!(
+        live_blocks, 4,
+        "expected 4 live blocks after trampoline contraction & linear merge, got {live_blocks}"
+    );
+    k.m.write();
 }

@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod camera_hook;
+#[cfg(windows)]
 pub mod console_insn;
 pub mod constant_ring;
 mod crash;
@@ -31,6 +33,7 @@ pub mod detail;
 pub mod dualsense;
 pub mod frame_rate;
 pub mod glass_ssr;
+pub mod graphics_menu;
 pub mod haptics;
 #[cfg(windows)]
 mod minidump;
@@ -46,6 +49,7 @@ pub mod queue_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
+pub mod telemetry;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

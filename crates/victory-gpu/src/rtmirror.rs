@@ -1307,20 +1307,51 @@ mod arena {
         *ON.get_or_init(|| std::env::var("VICTORY_RT_ARENA_FIRST_FIT").is_ok_and(|v| v.trim() == "1"))
     }
 
-    /// A range of at least `bytes` in `pool`: the buffer, the range's card address, the range.
-    pub(super) fn take(device: &ID3D12Device, bytes: u64, pool: usize) -> Option<(ID3D12Resource, u64, Range)> {
+    impl Range {
+        /// Its pool and buffer.
+        pub(super) fn place(&self) -> (usize, usize) {
+            (self.pool, self.chunk)
+        }
+    }
+
+    /// Bytes the buffers hold past what is handed out.
+    pub(super) fn slack() -> u64 {
+        HELD.load(Relaxed).saturating_sub(USED.load(Relaxed))
+    }
+
+    /// The emptiest shared buffer of `pool` with something in it, at most half
+    /// full, not in `skip`: the one to empty ([`super::defrag`]).
+    pub(super) fn sparsest(pool: usize, skip: &[usize]) -> Option<usize> {
+        let chunks = CHUNKS[pool].lock().unwrap_or_else(|e| e.into_inner());
+        chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
+            .filter(|(i, c)| c.size == CHUNK && c.used > 0 && c.used <= CHUNK / 2 && !skip.contains(i))
+            .min_by_key(|(_, c)| c.used)
+            .map(|(i, _)| i)
+    }
+
+    /// A range of at least `bytes` in `pool`'s buffers there are, not in
+    /// buffer `avoid`; no new buffer: room to move a structure into.
+    pub(super) fn take_room(bytes: u64, pool: usize, avoid: Option<usize>) -> Option<(ID3D12Resource, u64, Range)> {
         let size = bytes.max(ALIGN).next_multiple_of(ALIGN);
         let mut chunks = CHUNKS[pool].lock().unwrap_or_else(|e| e.into_inner());
-        // The fullest buffer with room, and in it the smallest free range that
-        // fits (12-05: first fit kept nearly empty buffers alive with each new
+        cut(&mut chunks, size, pool, avoid)
+    }
+
+    /// The fullest buffer with room, and in it the smallest free range that
+    /// fits, cut off (none: no room in the buffers there are).
+    fn cut(chunks: &mut [Option<Chunk>], size: u64, pool: usize, avoid: Option<usize>) -> Option<(ID3D12Resource, u64, Range)> {
+        // (12-05: first fit kept nearly empty buffers alive with each new
         // structure, 5.3 GB held for 3.35 GB used in the user's flight and the
         // card past its budget, 1-5 fps; filled the fullest first, the sparse
-        // ones empty as their structures go and are given back).
+        // ones empty as their structures go and are given back.)
         // `VICTORY_RT_ARENA_FIRST_FIT=1`: as before.
         let mut best: Option<(usize, u64, u64, u64)> = None;
         for (i, c) in chunks.iter().enumerate() {
             let Some(c) = c else { continue };
-            if c.size - c.used < size {
+            if c.size - c.used < size || avoid == Some(i) {
                 continue;
             }
             let fit = if first_fit() {
@@ -1347,6 +1378,16 @@ mod arena {
             c.used += size;
             USED.fetch_add(size, Relaxed);
             return Some((c.buffer.clone(), c.gpu + o, Range { pool, chunk: i, offset: o, size }));
+        }
+        None
+    }
+
+    /// A range of at least `bytes` in `pool`: the buffer, the range's card address, the range.
+    pub(super) fn take(device: &ID3D12Device, bytes: u64, pool: usize) -> Option<(ID3D12Resource, u64, Range)> {
+        let size = bytes.max(ALIGN).next_multiple_of(ALIGN);
+        let mut chunks = CHUNKS[pool].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = cut(&mut chunks, size, pool, None) {
+            return Some(found);
         }
         let chunk_size = size.max(CHUNK).next_multiple_of(64 << 10);
         let buffer = super::committed(device, chunk_size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
@@ -1483,6 +1524,8 @@ struct State {
     wanted_read: u32,
     /// Console addresses asked for again, and the frame they were.
     asked_again: HashMap<u64, u64>,
+    /// Arena buffers [`defrag`] leaves alone until a frame: pool and buffer.
+    defrag_skip: HashMap<(usize, usize), u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mapped pointers are of
@@ -1492,7 +1535,7 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Counts since the start.
-static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+static COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 const FETCHED: usize = 0;
 const BUILT: usize = 1;
 const LEAVES: usize = 2;
@@ -1532,6 +1575,9 @@ const EVICTED_SOON: usize = 27;
 /// [`EVICT_SOON`] frames, and in the last [`EVICT_AFTER`].
 const SET_SOON: usize = 28;
 const SET_AFTER: usize = 29;
+/// Bottom levels [`defrag`] moved, and their bytes.
+const MOVED: usize = 30;
+const MOVED_BYTES: usize = 31;
 
 /// Adds the time since `from` to counter `at`.
 fn took(at: usize, from: std::time::Instant) {
@@ -1591,6 +1637,7 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
         sizes,
         next_size: 0,
         compacting: Vec::new(),
+        defrag_skip: HashMap::new(),
         twin_slots: (twin_slots, twin_slots_gpu),
         version_rows: [0; TABLE_VERSIONS as usize],
         last_used: HashMap::new(),
@@ -2131,6 +2178,7 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
     took(BUILD_NS, building);
     let compacting = std::time::Instant::now();
     compact(state, &device, &rec, frame, hl);
+    defrag(state, &rec, frame, hl);
     took(COMPACT_NS, compacting);
     blank(state, &device, &rec, frame);
     for &(dest, n, descs, live) in tops {
@@ -2731,6 +2779,92 @@ fn compact(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsComman
     }
 }
 
+/// `VICTORY_RT_DEFRAG=0`: no moving of bottom levels out of sparse arena
+/// buffers (before 12-05 16:00, for A/Bs).
+fn defrag_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_DEFRAG").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The arena's sparse buffers emptied. A buffer is given back only once
+/// nothing is in it, and a few long-lived structures kept many alive: the
+/// user's drive of 12-05 15:32 held 6.6 GB of buffers for 2.7-3.5 GB of
+/// structures, the card past its budget, textures squeezed to 2 GB, 10 GB in
+/// the shared memory and the RAM full (7-8 fps). With the buffers holding an
+/// eighth and 128 MB past what is in them, every other frame the structures
+/// of the emptiest buffers (at most 64 MB of them) are copied (clone) into
+/// room in fuller ones of the staying pool and take their place as
+/// compaction's copies do: named once the copy has surely run, the old range
+/// given back after that; the emptied buffer is let go.
+fn defrag(state: &mut State, rec: &ID3D12GraphicsCommandList4, frame: u64, hl: &crate::host::HostList) {
+    if !arena_on() || !defrag_on() || frame % 2 != 0 {
+        return;
+    }
+    if arena::slack() < arena::USED.load(Relaxed) / 8 + (128 << 20) {
+        return;
+    }
+    state.defrag_skip.retain(|_, until| frame < *until);
+    let mut budget: u64 = 64 << 20;
+    let mut moved = 0u64;
+    // (At most 4 buffers a call: each looks through the whole table.)
+    let mut buffers = 0;
+    for pool in [arena::STAYING, arena::BUILT] {
+        while budget > 0 && buffers < 4 {
+            buffers += 1;
+            let skip: Vec<usize> = state.defrag_skip.keys().filter(|k| k.0 == pool).map(|k| k.1).collect();
+            let Some(chunk) = arena::sparsest(pool, &skip) else { break };
+            let movers: Vec<(u64, Arc<Blas>)> = state
+                .blas
+                .iter()
+                .filter(|(_, b)| b.range.as_ref().is_some_and(|r| r.place() == (pool, chunk)))
+                .map(|(&d, b)| (d, b.clone()))
+                .collect();
+            // Left until its moves are named (or a while, when a structure
+            // in it found no room elsewhere).
+            let mut until = frame + SETTLE_FRAMES + 2;
+            for (dest, old) in movers {
+                if budget < old.bytes {
+                    break;
+                }
+                // A newer copy on its way (built, compacted or moved): that
+                // one takes the place; one waiting for its compacted size is
+                // copied smaller soon.
+                if !latest(state, dest).is_some_and(|b| Arc::ptr_eq(&b, &old)) || state.compacting.iter().any(|c| Arc::ptr_eq(&c.2, &old)) {
+                    continue;
+                }
+                let avoid = (pool == arena::STAYING).then_some(chunk);
+                let Some((buffer, gpu, range)) = arena::take_room(old.bytes, arena::STAYING, avoid) else {
+                    until = frame + 300;
+                    continue;
+                };
+                // SAFETY: an open list; both structures live.
+                unsafe { rec.CopyRaytracingAccelerationStructure(gpu, old.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE) };
+                // Both alive at least until the list has run.
+                hl.keep(&buffer);
+                hl.keep(&old.buffer);
+                let copy = Arc::new(Blas {
+                    buffer,
+                    gpu,
+                    bytes: old.bytes,
+                    to_elements: old.to_elements,
+                    leaves: old.leaves,
+                    updatable: old.updatable,
+                    range: Some(range),
+                });
+                state.fresh.push((frame, dest, copy));
+                budget -= old.bytes;
+                moved += 1;
+                COUNTS[MOVED].fetch_add(1, Relaxed);
+                COUNTS[MOVED_BYTES].fetch_add(old.bytes, Relaxed);
+            }
+            state.defrag_skip.insert((pool, chunk), until);
+        }
+    }
+    if moved > 0 {
+        uav_barrier(rec);
+    }
+}
+
 /// The table of bottom levels the instances pass reads: a new version when
 /// it changed. Its byte in [`State::table`] and its rows.
 fn table(state: &mut State) -> (u64, u32) {
@@ -3293,7 +3427,7 @@ fn say() {
             "host ray-tracing copies' processor time, ms a second over the last {window:.1} s: in the builder lists {:.1} (waiting \
              for the lock {:.1}; builds {:.1}, compaction {:.1}, letting go and asking again {:.1}); {:.1} buffers made a \
              second in {:.1}; bottom levels' \
-             buffers (VICTORY_RT_ARENA) {} MB, {} MB of them in use",
+             buffers (VICTORY_RT_ARENA) {} MB, {} MB of them in use; moved out of sparse buffers              (VICTORY_RT_DEFRAG) {} ({} MB) since the start",
             rec / window,
             lock / window,
             build / window,
@@ -3303,6 +3437,8 @@ fn say() {
             made / window,
             arena::HELD.load(Relaxed) >> 20,
             arena::USED.load(Relaxed) >> 20,
+            COUNTS[MOVED].load(Relaxed),
+            COUNTS[MOVED_BYTES].load(Relaxed) >> 20,
         );
     }
     if keep_frames() != 0 {

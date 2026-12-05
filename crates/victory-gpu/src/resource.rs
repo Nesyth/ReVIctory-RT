@@ -3545,7 +3545,15 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    let max_evict_per_tick: u64 = if drain { 4096 } else { 1024 };
+    // Over the line at most `VICTORY_SWEEP_MOST` (4096) a look: on the 12-05
+    // teleport route the frames whose look let 4096 go took 199-397 ms with
+    // the draws of other frames (their releases on victory-later hold the
+    // driver the recording threads need).
+    static SWEEP_MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most_drain = *SWEEP_MOST.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_MOST").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(4096)
+    });
+    let max_evict_per_tick: u64 = if drain { most_drain } else { 1024.min(most_drain) };
     let max_sweep_us: u128 = if drain { 10_000 } else { 4_000 };
     let mut look = |at: usize, gives: Option<u64>| {
         if given >= most || went >= max_evict_per_tick || (went > 0 && looked & 31 == 0 && began.elapsed().as_micros() >= max_sweep_us) {

@@ -88,6 +88,7 @@ mod ffi {
     pub const SWAPCHAIN_DX12_VERSION: u32 = 4 << 22;
 
     // Creation flags of frame generation (bits 1 to 4 are the upscaler's).
+    pub const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
     pub const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
     pub const MOTION_VECTORS_JITTER_CANCELLATION: u32 = 1 << 2;
     pub const DEPTH_INVERTED: u32 = 1 << 3;
@@ -102,6 +103,7 @@ mod ffi {
     pub const TEXTURE_2D: u32 = 2;
     pub const USAGE_RENDER_TARGET: u32 = 1;
     pub const STATE_PIXEL_COMPUTE_READ: u32 = 0x4 | 0x8;
+    pub const STATE_COMPUTE_READ: u32 = 0x4;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -579,6 +581,15 @@ fn surface_format(format: DXGI_FORMAT) -> Option<u32> {
     })
 }
 
+/// Frame generation on the swap chain's own compute queue (`VICTORY_FG_ASYNC=1`;
+/// off by default): FFX records the interpolation on a queue of its own, so it
+/// can run beside the title's next frame instead of after it on the title's
+/// queue. The context is made for it and every configuration allows it.
+pub(crate) fn fg_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_ASYNC").is_some_and(|v| v == "1"))
+}
+
 /// Frame generation's creation flags from the upscaler's (the same bits for
 /// motion vectors at display resolution, jitter cancellation, inverted and
 /// infinite depth) and the swap chain's format (scRGB is HDR).
@@ -785,7 +796,8 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     let key = Key {
         display: screen.size,
         format,
-        flags: create_flags(inputs.upscaler_flags, screen.format),
+        flags: create_flags(inputs.upscaler_flags, screen.format)
+            | if fg_async() { ffi::ASYNC_WORKLOAD_SUPPORT } else { 0 },
         max_render: inputs.max_render,
     };
     if state.current.as_ref().is_none_or(|g| g.key != key) {
@@ -1007,7 +1019,7 @@ fn configuration(
         generate: Some(generate),
         generate_context: context,
         enabled,
-        allow_async: false,
+        allow_async: fg_async(),
         hudless: Resource::EMPTY,
         flags: debug_flags(),
         only_generated: false,
@@ -1052,7 +1064,9 @@ pub(crate) struct Swap {
     with_hudless: u32,
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
     /// and format, the title's picture where the presenter puts it.
-    hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    /// Two, by present (`real`): with `VICTORY_FG_ASYNC` FFX may still be
+    /// reading one while the next present's is written.
+    hudless_full: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; 2],
 }
 
 impl Swap {
@@ -1152,7 +1166,7 @@ impl Swap {
                 statistics: None,
                 rate: None,
                 with_hudless: 0,
-                hudless_full: None,
+                hudless_full: [None, None],
             },
             swap_chain,
         ))
@@ -1202,6 +1216,19 @@ impl Swap {
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
     );
 
+    /// The state our textures FFX reads (overlay, HUD-less picture) are kept
+    /// in: with `VICTORY_FG_ASYNC` FFX reads them on its compute queue, where
+    /// a pixel shader state is not allowed (12-05: the first generated frame
+    /// with the HUD-less picture removed the device, "invalid call").
+    pub(crate) fn overlay_state() -> D3D12_RESOURCE_STATES {
+        if fg_async() { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { Self::OVERLAY_STATE }
+    }
+
+    /// That state as FFX names it.
+    fn ffx_read_state() -> u32 {
+        if fg_async() { ffi::STATE_COMPUTE_READ } else { ffi::STATE_PIXEL_COMPUTE_READ }
+    }
+
     /// Has the overlay drawn (`draw`, if `showing`) into a texture of its
     /// own, cleared, in [`Self::OVERLAY_STATE`], and gives it to the swap
     /// chain to lay over every presented frame; nothing drawn, none.
@@ -1232,7 +1259,7 @@ impl Swap {
                     0,
                     ffi::USAGE_RENDER_TARGET,
                 ],
-                state: ffi::STATE_PIXEL_COMPUTE_READ,
+                state: Self::ffx_read_state(),
             },
             _ => Resource::EMPTY,
         };
@@ -1311,7 +1338,7 @@ impl Swap {
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
-                Self::OVERLAY_STATE,
+                Self::overlay_state(),
                 None,
                 &mut texture,
             )
@@ -1507,20 +1534,21 @@ impl Swap {
             };
             (title, size, D3D12_RESOURCE_STATE_COMMON)
         };
-        if self
-            .hudless_full
+        let slot = (self.real & 1) as usize;
+        if self.hudless_full[slot]
             .as_ref()
             .is_none_or(|(_, s, f)| (*s, *f) != (buffer, format))
         {
-            self.hudless_full = texture(&host.device, buffer, format, Self::OVERLAY_STATE, true)
-                .map(|t| (t, buffer, format));
+            self.hudless_full[slot] =
+                texture(&host.device, buffer, format, Self::overlay_state(), true)
+                    .map(|t| (t, buffer, format));
         }
-        let Some((full, ..)) = &self.hudless_full else {
+        let Some((full, ..)) = &self.hudless_full[slot] else {
             return Resource::EMPTY;
         };
         list.keep(&title);
         list.keep(full);
-        let read = Self::OVERLAY_STATE;
+        let read = Self::overlay_state();
         let l = &list.list;
         // SAFETY: an open list; our two textures, the title's copy kept in
         // the common state between uses and ours in `read`.
@@ -1588,7 +1616,7 @@ impl Swap {
         Resource {
             resource: full.as_raw(),
             description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
-            state: ffi::STATE_PIXEL_COMPUTE_READ,
+            state: Self::ffx_read_state(),
         }
     }
 

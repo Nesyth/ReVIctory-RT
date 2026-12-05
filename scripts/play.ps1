@@ -242,10 +242,14 @@ if ($RayTracing) {
     $settings.VICTORY_BVH_GEOMETRY = '1'; $settings.VICTORY_SLOT_COPY_LATE = '1'; $settings.VICTORY_BVH_BARRIER = '1'
     # Native RT: the host's own structures and the trace programs' walks on DXR ray queries.
     $settings.VICTORY_RT_MIRROR = '1'; $settings.VICTORY_RT_NATIVE = '1'
-    # Legacy products in data mode, 512 lists in the air. Not VICTORY_WC_CARD and VICTORY_CARD_STEPS_IN_PLACE:
-    # two sessions with them ended in a driver reset; at the parking spot (2026-12-04, after the upstream
-    # merge) 33.5 fps without them against 34.0-34.7 with them.
+    # Legacy products in data mode, 512 lists in the air. Not VICTORY_CARD_STEPS_IN_PLACE: two sessions with it
+    # and VICTORY_WC_CARD ended in a driver reset (2026-12-03); at the parking spot (2026-12-04, after the
+    # upstream merge) 33.5 fps without them against 34.0-34.7 with them.
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_LATE_WAIT_LISTS = '512'
+    # The title's write-combined heap in the card's memory at the title's address (resizable BAR; it falls back
+    # to the copies without it): on the merged build 12 + 29 minutes of the route without a driver reset or the
+    # tree flicker, ~3 GB less commit, fewer seconds under 20 fps (2026-12-05).
+    $settings.VICTORY_WC_CARD = '1'
     # Not VICTORY_INPLACE=2 / VICTORY_POOL_COMMIT=1 (2026-12-04, merged build): the PC's free memory fell from
     # ~15 GB to 0.4-1.7 GB within seconds in the world (heaps opened on title memory lock its pages), 19.6 fps.
 }

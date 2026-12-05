@@ -25,6 +25,8 @@ const RAY_TRACING: Set = &[
     ("VICTORY_RT_NATIVE", "1"),
     ("VICTORY_LEGACY_MUL", "data"),
     ("VICTORY_LATE_WAIT_LISTS", "512"),
+    // The title's write-combined heap in the card's memory (play.ps1).
+    ("VICTORY_WC_CARD", "1"),
 ];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];

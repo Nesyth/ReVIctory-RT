@@ -5951,6 +5951,13 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     bound
 }
 
+/// `VICTORY_HW_RT_BUILT_GATE=1` (ours, off by default): a top level is bound
+/// for tracing only once a list that built it has run on the card.
+fn built_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HW_RT_BUILT_GATE").is_ok_and(|v| v == "1"))
+}
+
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
@@ -5961,10 +5968,12 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let empty = *EMPTY.get_or_init(|| std::env::var("VICTORY_HW_RT_EMPTY").is_ok_and(|v| v == "1"));
     if console_tlas_va != 0 && !empty {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        // (Ours: not before a list that builds it is submitted.)
+        // Ours, `VICTORY_HW_RT_BUILT_GATE=1`: not before a list that builds it
+        // has run (a top level at a new address missed for 2-3 frames; the
+        // faults this was for were the root views bound as tables).
         if let Some(entry) = map.get(&console_tlas_va)
             && entry.kind == AsKind::Tlas
-            && entry.built.load(Ordering::Acquire)
+            && (!built_gate() || entry.built.load(Ordering::Acquire))
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             list.keep(&entry.buffer);

@@ -561,8 +561,12 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory and VA table of title
-                    // memory by address, its fault notes, and the AMD HW BVH
-                    // shader extension magic UAV.
+                    // memory by address, its fault notes, the AMD HW BVH
+                    // shader extension magic UAV, and the hardware ray
+                    // tracing top levels (`VICTORY_HW_RT=1`: draw.rs binds
+                    // them as root views; as a one-view table, the card read
+                    // the structure's address as a table's, its low half
+                    // under the view heap's high one: a page fault).
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_AMD_EXT
@@ -572,6 +576,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_MEMORY_VAS
                             || victory_shader::emit::SLOT_RT_SCENES.contains(&slot)
+                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX).contains(&slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

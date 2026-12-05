@@ -129,6 +129,57 @@ pub const SLOT_RT_COUNTS: u8 = 250;
 /// none); [`USER_RT_TLAS`] + 1: its bits from 32 up.
 pub const USER_RT_TLAS: u32 = 0x10A;
 
+/// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
+/// top levels (`VICTORY_HW_RT=1`, `lower/rayquery.rs`): a console traversal
+/// loop lifted to a DXR 1.1 `RayQuery` reads its top level through a root
+/// `RaytracingAccelerationStructure` SRV here, which the host binds to the
+/// host structure it built for the console one the title's descriptor
+/// names. Twelve slots, `t230..=t241` (Darner 75441c1).
+pub const SLOT_TLAS_BASE: u8 = 230;
+/// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
+pub const SLOT_TLAS_MAX: u8 = 241;
+
+/// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1). (Darner 75441c1;
+/// from Leslie-d-a and contributors 570a7f7c, original by dakisback2 85b0b11b.)
+#[allow(dead_code)]
+pub(crate) mod rq_op {
+    pub const ALLOCATE: u32 = 178;
+    pub const TRACE_INLINE: u32 = 179;
+    pub const PROCEED: u32 = 180;
+    pub const ABORT: u32 = 181;
+    pub const COMMIT_NON_OPAQUE_TRIANGLE: u32 = 182;
+    pub const COMMITTED_STATUS: u32 = 184;
+    pub const CANDIDATE_TYPE: u32 = 185;
+    pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
+    pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
+    pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
+    pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
+    pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+    pub const RAY_FLAGS: u32 = 195;
+    pub const WORLD_RAY_ORIGIN: u32 = 196;
+    pub const WORLD_RAY_DIR: u32 = 197;
+    pub const RAY_T_MIN: u32 = 198;
+    pub const CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
+    pub const COMMITTED_RAY_T: u32 = 200;
+    pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
+    pub const CANDIDATE_INSTANCE_ID: u32 = 202;
+    pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+    pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
+    pub const CANDIDATE_OBJECT_RAY_ORIGIN: u32 = 205;
+    pub const CANDIDATE_OBJECT_RAY_DIR: u32 = 206;
+    pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
+    pub const COMMITTED_INSTANCE_ID: u32 = 208;
+    pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
+    pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+    pub const COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
+    pub const COMMITTED_OBJECT_RAY_DIR: u32 = 212;
+    pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
+    pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
+}
+
 /// Where root UAV `slot` is bound: `(register, space)`.
 pub fn root_uav_binding(slot: u8) -> (u32, u32) {
     if slot == SLOT_AMD_EXT { (0, AMD_EXT_SPACE) } else { (u32::from(slot), ROOT_CBV_SPACE) }
@@ -609,6 +660,105 @@ impl Shader {
         self.root_srvs.push((slot, h));
         self.root_scenes.push(slot);
         h
+    }
+
+    /// The handle of a root `RaytracingAccelerationStructure` SRV at `t<slot>`
+    /// ([`SLOT_TLAS_BASE`]), made in the entry block.
+    pub fn root_tlas_handle(&mut self, slot: u8) -> V {
+        self.root_scene_handle(slot)
+    }
+
+    /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`).
+    pub fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
+        self.flags |= flags::RAYTRACING;
+        let f = self.m.i32(const_ray_flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, rq_op::ALLOCATE, &[f])
+    }
+
+    /// Starts an inline ray traversal (`dx.op.rayQuery_TraceRayInline`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ray_query_trace_inline(
+        &mut self,
+        block: usize,
+        rq: V,
+        tlas: V,
+        ray_flags: V,
+        instance_mask: V,
+        origin: [V; 3],
+        tmin: V,
+        dir: [V; 3],
+        tmax: V,
+    ) {
+        self.flags |= flags::RAYTRACING;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            rq_op::TRACE_INLINE,
+            &[rq, tlas, ray_flags, instance_mask, origin[0], origin[1], origin[2], tmin, dir[0], dir[1], dir[2], tmax],
+        );
+    }
+
+    /// Advances an inline ray query (`dx.op.rayQuery_Proceed.i1`); returns `i1`.
+    pub fn ray_query_proceed(&mut self, block: usize, rq: V) -> V {
+        self.flags |= flags::RAYTRACING;
+        let i1t = self.t.i1;
+        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, rq_op::PROCEED, &[rq])
+    }
+
+    /// Aborts traversal (`dx.op.rayQuery_Abort`).
+    pub fn ray_query_abort(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING;
+        let void = self.t.void;
+        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, rq_op::ABORT, &[rq]);
+    }
+
+    /// Commits the current non-opaque triangle candidate.
+    pub fn ray_query_commit_non_opaque(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING;
+        let void = self.t.void;
+        self.op(block, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, rq_op::COMMIT_NON_OPAQUE_TRIANGLE, &[rq]);
+    }
+
+    /// Scalar `i32` state getter (`dx.op.rayQuery_StateScalar.i32`).
+    pub fn ray_query_state_i32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING;
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq])
+    }
+
+    /// Scalar `i1` state getter (`dx.op.rayQuery_StateScalar.i1`).
+    pub fn ray_query_state_i1(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING;
+        let i1t = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, opcode, &[rq])
+    }
+
+    /// Scalar `f32` state getter (`dx.op.rayQuery_StateScalar.f32`).
+    pub fn ray_query_state_f32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING;
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, opcode, &[rq])
+    }
+
+    /// Vector `f32` component state getter (`dx.op.rayQuery_StateVector.f32`).
+    pub fn ray_query_state_vec_f32(&mut self, block: usize, rq: V, opcode: u32, comp: u8) -> V {
+        self.flags |= flags::RAYTRACING;
+        let f32t = self.t.f32;
+        let c = self.m.i8(comp);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, opcode, &[rq, c])
+    }
+
+    /// Matrix `f32` (3x4) element state getter (`dx.op.rayQuery_StateMatrix.f32`).
+    pub fn ray_query_state_matrix_f32(&mut self, block: usize, rq: V, opcode: u32, row: u8, col: u8) -> V {
+        self.flags |= flags::RAYTRACING;
+        let f32t = self.t.f32;
+        let r = self.m.i32(u32::from(row));
+        let c = self.m.i8(col);
+        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, r, c])
     }
 
     /// The shader's ray query (`AllocateRayQuery`, in the entry block): its

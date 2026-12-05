@@ -106,6 +106,8 @@ mod residency;
 #[cfg(windows)]
 mod rtmirror;
 #[cfg(windows)]
+pub mod hwrt;
+#[cfg(windows)]
 mod commit;
 pub mod resource;
 pub mod root;

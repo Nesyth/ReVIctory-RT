@@ -748,6 +748,22 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
+                            // `VICTORY_HW_RT=1`: what the traversal loops became.
+                            let q = &shader.ray_queries;
+                            if q.found() > 0 {
+                                println!(
+                                    "{} ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}, TLAS views {:?}",
+                                    label(),
+                                    q.lifted(),
+                                    q.found(),
+                                    q.lifted[0],
+                                    q.found[0],
+                                    q.lifted[1],
+                                    q.found[1],
+                                    q.why.as_deref().unwrap_or("none"),
+                                    q.tlas_srvs
+                                );
+                            }
                             *counter(t, p.stage, 1) += 1;
                             check(shader, t, checks, label);
                         }

@@ -154,7 +154,7 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_RT_COUNTS, SLOT_RT_SCENE, SLOT_RT_SCENES, SLOT_STRIDES, USER_RT_TLAS, root_uav_binding,
+    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_RT_COUNTS, SLOT_RT_SCENE, SLOT_RT_SCENES, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_RT_TLAS, root_uav_binding,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_ARENA_ADDRESS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
@@ -279,7 +279,58 @@ pub fn bvh_hardware_kind() -> Option<bool> {
 /// on it with [`RT_NATIVE_VERSION`].
 pub fn rt_native() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1") && !hw_rt())
+}
+
+/// `VICTORY_HW_RT=1` (off by default): hardware ray tracing as Darner
+/// 75441c1 does it. The console's traversal loops are lifted to DXR 1.1
+/// `RayQuery` (`lower/rayquery.rs`); a loop that is not misses every node
+/// (the console's structures are never written). The host builds the
+/// structures from the title's `XboxBvhBuilder` calls (`victory-gpu`
+/// `hwrt.rs`). Turns the native walks ([`rt_native`]) off. Part of the
+/// translation: the shader cache keys on it.
+pub fn hw_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic): with [`hw_rt`], no loop is lifted
+/// (every ray misses), the host's structure work stays. Part of the
+/// translation: the shader cache keys on it.
+pub fn hw_rt_lift() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others miss).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
 }
 
 /// The native walks' code version (bump on any change of `rtpatch.rs` or of
@@ -604,6 +655,8 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The lifted ray queries ([`hw_rt`]).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -1368,6 +1421,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }

@@ -2837,6 +2837,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Other objects held until the list is reset (the hardware ray
+    /// tracing's leases, [`HostList::hold`]).
+    held: Vec<Box<dyn Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Small direct-mapped cache of `(shadow_ptr, address, len)` inserted into
@@ -2947,6 +2950,7 @@ impl Deferred {
             self.uploads.shrink_to(CAP_MOST);
         }
         self.upload_bytes = 0;
+        self.held.clear();
         self.kept.clear();
         if self.kept.capacity() > CAP_MOST {
             self.kept.shrink_to(CAP_MOST);
@@ -9282,6 +9286,35 @@ impl HostList {
         let idx = deferred.copies.len();
         deferred.copies.push(Step::Host(Box::new(work), (0, 0)));
         deferred.blockers.push((idx, Blocker::Host));
+    }
+
+    /// Keeps `object` until the list is reset (`VICTORY_HW_RT`'s leases).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
+    /// `work` runs as the list is submitted ([`HostList::defer_host`]).
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.defer_host(work);
+    }
+
+    /// An upload buffer of `size` bytes until the list is reset, filled by
+    /// `fill` (given its CPU address) as the list is submitted, at this place
+    /// among its submission-time steps (`VICTORY_HW_RT`: a top level's
+    /// table of the bottom levels it may name is taken then, after the lists
+    /// submitted before it made theirs known; taken at recording, it named
+    /// ones that a list submitted in between let go). `_read` is the title
+    /// memory the fill reads, none here.
+    pub(crate) fn plane_upload(
+        &self,
+        size: u64,
+        _read: (usize, usize),
+        fill: impl Fn(usize) + Send + 'static,
+    ) -> Option<ID3D12Resource> {
+        let (buffer, data) = self.upload(host()?, size)?;
+        let at = data as usize;
+        self.defer_host(move || fill(at));
+        Some(buffer)
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title

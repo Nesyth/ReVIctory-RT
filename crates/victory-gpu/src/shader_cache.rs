@@ -488,6 +488,14 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"COUNT=1");
             }
         }
+        // Hardware ray queries (`VICTORY_HW_RT=1`), only when set: the walks
+        // become RayQuery, with their own version.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1 v1");
+            if !victory_shader::emit::hw_rt_lift() {
+                bytes.extend_from_slice(b"LIFT=0");
+            }
+        }
         // Native walks (`VICTORY_RT_NATIVE=1`): not here but in the key of
         // the programs they patch only ([`keyed`]).
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
@@ -1075,6 +1083,17 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // The hardware ray queries' top-level bindings (`VICTORY_HW_RT=1`): a
+    // trailer only when there are some.
+    let tlas = &s.ray_queries.tlas_srvs;
+    if !tlas.is_empty() {
+        word(&mut out, tlas.len() as u32);
+        for &(slot, table, dword) in tlas {
+            for v in [u32::from(slot), u32::from(table), dword] {
+                word(&mut out, v);
+            }
+        }
+    }
     out
 }
 
@@ -1145,6 +1164,17 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut ray_queries = victory_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(64) {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -1156,6 +1186,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        ray_queries,
         },
         made_by,
     ))
@@ -1192,6 +1223,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            ray_queries: Default::default(),
         }
     }
 

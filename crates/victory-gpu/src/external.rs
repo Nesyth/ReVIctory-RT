@@ -26,6 +26,11 @@ pub fn measured_card<T>(name: &str, f: impl FnOnce() -> T) -> T {
 pub struct Recording<'a>(&'a crate::host::HostList);
 
 impl Recording<'_> {
+    /// The host list itself, for the layer's own work (`VICTORY_HW_RT`).
+    pub(crate) fn host_list(&self) -> &crate::host::HostList {
+        self.0
+    }
+
     /// Move a title texture to the state the provider will see. The list
     /// holds the backing resource through submission.
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {

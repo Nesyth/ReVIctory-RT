@@ -321,6 +321,8 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    #[cfg(windows)]
+    crate::hwrt::note_program(container, &host.ray_queries);
     Ok(Translated {
         host,
         threads,

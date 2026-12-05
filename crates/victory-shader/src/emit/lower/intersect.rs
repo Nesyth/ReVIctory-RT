@@ -140,6 +140,28 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if super::super::hw_rt() {
+            // With `VICTORY_HW_RT=1` the title's builder is ours and never
+            // runs: the console's structures are never written, and a loop
+            // left unlifted that walked them would read memory nobody filled.
+            // A box enters no child, anything else is missed; nothing is read
+            // (Darner 75441c1 `bvh_miss`).
+            let none = self.s.m.i32(bvh::NONE);
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let far = self.s.m.f32(f32::INFINITY.to_bits());
+            let one = self.s.m.f32(1.0f32.to_bits());
+            let zero = self.s.m.i32(0);
+            let far = self.as_int(far);
+            let one = self.as_int(one);
+            let triangle = [far, one, zero, zero];
+            for k in 0..4 {
+                let r = self.s.m.select(c, is_box, none, triangle[k]);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let resource_node = match nodes {
             BvhNodes::Resource => {
                 let src = self

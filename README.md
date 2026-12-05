@@ -9,24 +9,25 @@ title only with its own ray-traced lighting: there is no mode without ray tracin
 
 ### Ray tracing frame rate
 
-*Measured 2026-12-03 on one PC: Ryzen 7 7800X3D, Radeon RX 7900 XTX (24 GB), release
-build, FSR 3.1 Quality (2560x1440 rendered, 3840x2160 output), ray tracing on.* Real
-frames, without frame generation; with frame generation on, about twice as many are
-shown.
+*Measured 2026-12-04 on one PC: Ryzen 7 7800X3D, Radeon RX 7900 XTX (24 GB), release
+build with the default settings, FSR 3.1 Quality (2560x1440 rendered, 3840x2160 output),
+ray tracing on, frame cap off.* Real frames, without frame generation; with frame
+generation on, about twice as many are shown.
 
 | Where | Frame rate | Frame time |
 |---|---|---|
-| Standing in the city (a fixed spot, ~9,000 draws a frame), frame cap off | **25-27 fps** | 37-39 ms |
-| Driving through the city (cap 30) | **15-20 fps**, 30 in light areas | 50-65 ms |
-| Menus | uncapped, 100+ fps | |
+| Standing in the city (a fixed spot, ~5,900 draws a frame) | **~29 fps** | ~34 ms |
+| Driving through the city, streets seen before | **41-44 fps** (median) | |
+| Driving through the city, streets seen for the first time | **31-38 fps** (median) | |
+| Menus | 100+ fps | |
 
-The standing figure is with `-More @{VICTORY_WC_CARD='1'; VICTORY_CARD_STEPS_IN_PLACE='1';
-VICTORY_LATE_WAIT_LISTS='512'}` and `-Cbv` (constants read in place; needs `-Shaders`
-and `-Warm` once), about 1.5-3 ms faster than without them. `VICTORY_WC_CARD` and
-`VICTORY_CARD_STEPS_IN_PLACE` are new: two sessions with them (8 and 11 minutes in the
-world) ended in a graphics driver reset (a GPU page fault), so they are not on by default
-and not recommended yet. The card is the limit (~85 % busy): the title's own compute and draws take
-~30 ms of each frame.
+On streets seen for the first time the frame rate drops for a while: 5-20 s of each
+minute under 20 fps, up to 10 s under 10. New streets bring programs to translate and
+memory to page in: in long sessions the title with this layer needs more than the 32 GB of
+RAM of this PC, Windows pages to disk, and the game can end. Standing, the card is the
+limit (92-99 % busy): the title's own compute and draws take most of each frame.
+`VICTORY_WC_CARD` and `VICTORY_CARD_STEPS_IN_PLACE` stay off by default: two sessions with
+them ended in a graphics driver reset (a GPU page fault).
 
 Upstream ReVIctory targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady
 30+ fps** and a correct picture, with work-in-progress NVIDIA RTX (Wave32) support.

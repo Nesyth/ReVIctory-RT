@@ -1160,12 +1160,14 @@ unsafe fn game<T: Copy>(base: usize, at: usize) -> T {
 
 fn wanted_level(base: usize, ped: usize) -> Option<i32> {
     let id = peek(ped + ENTITY_ID, 4)? as u32;
+    // SAFETY: `WANTED_OF` is byte-verified at load and called on the game thread with a live ped entity id.
     let component = unsafe { game::<EntityToComponent>(base, WANTED_OF)(id) };
     (component != 0).then(|| peek(component + WANTED_LEVEL, 4).map(|v| v as i32)).flatten()
 }
 
 fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
     type HealthOf = unsafe extern "system" fn(usize, u8) -> usize;
+    // SAFETY: `HEALTH_OF` is byte-verified at load and called on the game thread with a live ped pointer.
     let component = unsafe { game::<HealthOf>(base, HEALTH_OF)(ped, 0) };
     if component == 0 {
         return None;
@@ -1175,13 +1177,16 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
 }
 
 fn repair_vehicle_ptr(base: usize, vehicle: usize) -> Result<usize, String> {
+    // SAFETY: `REPAIR_VEHICLE` is byte-verified at load and called on the game thread with a live vehicle pointer.
     unsafe { game::<Entity>(base, REPAIR_VEHICLE)(vehicle) };
     let id = peek(vehicle + ENTITY_ID, 4).ok_or("the vehicle cannot be read")? as u32;
+    // SAFETY: `VEHICLE_PARTS` is byte-verified at load and called on the game thread with the vehicle's entity id.
     let parts = unsafe { game::<EntityToComponent>(base, VEHICLE_PARTS)(id) };
     let count = if parts == 0 { 0 } else { peek(parts + 0xc4, 4).unwrap_or(0) as usize };
     let list = if count == 0 { 0 } else { peek(parts + 0xc8, 8).unwrap_or(0) as usize };
     if list != 0 {
         for i in 0..count {
+            // SAFETY: `REPAIR_PART` is byte-verified at load; `list + i * 0x14` is part `i` of `count` in the vehicle's parts array.
             unsafe { game::<Entity>(base, REPAIR_PART)(list + i * 0x14) };
         }
     }
@@ -1209,10 +1214,13 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::Heal => {
             let id = peek(ped + ENTITY_ID, 4).ok_or("the player cannot be read")? as u32;
             type Guard = unsafe extern "system" fn(u32) -> u8;
-            if unsafe { game::<Guard>(base, HEAL_GUARD)(id) } & 1 != 0 {
+            // SAFETY: `HEAL_GUARD` is byte-verified at load and called on the game thread with the player's entity id.
+            let guarded = unsafe { game::<Guard>(base, HEAL_GUARD)(id) };
+            if guarded & 1 != 0 {
                 return Err("The game does not heal the player now (dead, or a state it keeps).".to_owned());
             }
             let before = health(base, ped);
+            // SAFETY: `REFILL_HEALTH` is byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
             Ok(match (before, health(base, ped)) {
                 (Some((was, _)), Some((now, most))) => format!("Health {was:.0} -> {now:.0} (max {most:.0})."),
@@ -1222,6 +1230,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::ClearWanted => {
             let before = wanted_level(base, ped);
             type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+            // SAFETY: `SET_WANTED` is byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             match (before, wanted_level(base, ped)) {
                 (Some(was), Some(0)) => Ok(format!("Wanted level {was} -> 0.")),
@@ -1232,6 +1241,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::WantedUp | Cheat::WantedDown => {
             let before = wanted_level(base, ped);
             let at = if cheat == Cheat::WantedUp { WANTED_UP } else { WANTED_DOWN };
+            // SAFETY: `WANTED_UP` / `WANTED_DOWN` are byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<Entity>(base, at)(ped) };
             match (before, wanted_level(base, ped)) {
                 (Some(was), Some(now)) if was != now => Ok(format!("Wanted level {was} -> {now}.")),
@@ -1245,6 +1255,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             sync_ticking();
             if on && ped != 0 {
                 type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+                // SAFETY: `SET_WANTED` is byte-verified at load and called on the game thread with the live player ped.
                 unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             }
             Ok(if on { "Never wanted enabled.".to_owned() } else { "Never wanted disabled.".to_owned() })
@@ -1276,6 +1287,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             let types = || Some((peek(base + WEATHER_FROM, 4)? as u32, peek(base + WEATHER_TO, 4)? as u32));
             let before = types();
             type Step = unsafe extern "system" fn();
+            // SAFETY: `NEXT_WEATHER` is byte-verified at load and called on the game thread.
             unsafe { game::<Step>(base, NEXT_WEATHER)() };
             refresh_weather_catalog(base);
             Ok(match (before, types()) {
@@ -1337,10 +1349,13 @@ fn periodic_tick(base: usize) {
         && let Some(id) = peek(ped + ENTITY_ID, 4)
     {
         type Guard = unsafe extern "system" fn(u32) -> u8;
-        if unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) } & 1 == 0
+        // SAFETY: `HEAL_GUARD` is byte-verified at load and called on the game thread with the player's entity id.
+        let guarded = unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) };
+        if guarded & 1 == 0
             && let Some((was, most)) = health(base, ped)
             && was < most
         {
+            // SAFETY: `REFILL_HEALTH` is byte-verified at load and called on the game thread with the live player ped.
             unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
             let n = GOD_REFILLS.fetch_add(1, Relaxed) + 1;
             let now = health(base, ped).map_or(f32::NAN, |h| h.0);
@@ -1354,6 +1369,7 @@ fn periodic_tick(base: usize) {
 
     if NEVER_WANTED.load(Relaxed) && ped != 0 && wanted_level(base, ped).is_some_and(|w| w > 0) {
         type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+        // SAFETY: `SET_WANTED` is byte-verified at load and called on the game thread with the live player ped.
         unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
     }
 
@@ -1394,6 +1410,7 @@ fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Resul
     let before = clock();
     type SetClock = unsafe extern "system" fn(u32, u32, u32);
     let target = if advance_day { ADVANCE_CLOCK } else { SET_CLOCK_EXACT };
+    // SAFETY: `ADVANCE_CLOCK` / `SET_CLOCK_EXACT` are byte-verified at load and called on the game thread.
     unsafe { game::<SetClock>(base, target)(h, m, 0) };
     match (before, clock()) {
         (Some(was), Some(now)) => Ok(format!("Clock {:02}:{:02} -> {:02}:{:02}.", was.0, was.1, now.0, now.1)),
@@ -1402,11 +1419,11 @@ fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Resul
 }
 
 fn freeze_time(base: usize, on: bool) -> Result<String, String> {
-    // SAFETY: verified `CLOCK_UPDATE` checks `g_bClockPaused` at `base + CLOCK_PAUSED` (1 byte).
     let ptr = (base + CLOCK_PAUSED) as *mut u8;
     if peek(base + CLOCK_PAUSED, 1).is_none() {
         return Err("Clock pause byte is not readable.".to_owned());
     }
+    // SAFETY: verified `CLOCK_UPDATE` checks `g_bClockPaused` at `base + CLOCK_PAUSED` (1 writable byte).
     unsafe { std::ptr::write_volatile(ptr, u8::from(on)) };
     feed::set_freeze_time(on);
     Ok(if on { "Time frozen.".to_owned() } else { "Time resumed.".to_owned() })
@@ -1453,7 +1470,12 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
             return;
         }
         let base = BASE.load(Relaxed);
-        let warp_in = !capture.is_null() && unsafe { *capture } != 0;
+        let warp_in = if capture.is_null() {
+            false
+        } else {
+            // SAFETY: non-null 4-byte capture copied by `COPY_U32` when queueing the spawn closure.
+            unsafe { *capture != 0 }
+        };
         if let Some(id) = peek(vehicle + ENTITY_ID, 4) {
             LAST_SPAWNED_VEH_ID.store(id as u32, Relaxed);
         }
@@ -1461,6 +1483,7 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
         if let Some(flags) = peek(vehicle + ENTITY_FROZEN_BYTE, 1)
             && flags & 1 != 0
         {
+            // SAFETY: `vehicle` is a live spawned entity on the game thread and `ENTITY_FROZEN_BYTE` was just read.
             unsafe {
                 let p = (vehicle + ENTITY_FROZEN_BYTE) as *mut u8;
                 std::ptr::write_volatile(p, (flags as u8) & !1);
@@ -1471,6 +1494,7 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
             if ped != 0 {
                 type WarpSeat = unsafe extern "system" fn(usize, usize, u8, i32);
                 // Seat 0 = driver seat (verified in `FUN_144c03030` -> `FUN_144c03280`).
+                // SAFETY: `WARP_PED_INTO_VEHICLE` is byte-verified at load; `ped` and `vehicle` are live on the game thread.
                 unsafe { game::<WarpSeat>(base, WARP_PED_INTO_VEHICLE)(ped, vehicle, 0, 0) };
                 feed::cheat_outcome(
                     Cheat::SpawnVehicle { hash: 0, warp_in: true },
@@ -1504,6 +1528,7 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     }
     type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
     let mut index = NO_MODEL;
+    // SAFETY: `MODEL_LOOKUP` is byte-verified at load and `&mut index` is a valid out pointer.
     let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(hash, &mut index, 0) };
     let model_idx = index & NO_MODEL;
     if model_idx == NO_MODEL || info == 0 {
@@ -1519,9 +1544,12 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     type ReqLoad = unsafe extern "system" fn(*mut u8, u32);
     type IsLoaded = unsafe extern "system" fn(*const u8) -> u8;
     type ReleaseReq = unsafe extern "system" fn(*mut u8);
+    // SAFETY: `STREAMING_REQUEST_LOAD` is byte-verified at load; `stream_req` is a 16-byte request buffer on the stack.
     unsafe { game::<ReqLoad>(base, STREAMING_REQUEST_LOAD)(stream_req.as_mut_ptr(), model_idx) };
+    // SAFETY: `STREAMING_IS_LOADED` is byte-verified at load; `stream_req` was initialized above.
     let loaded = unsafe { game::<IsLoaded>(base, STREAMING_IS_LOADED)(stream_req.as_ptr()) } != 0;
     if !loaded {
+        // SAFETY: `STREAMING_RELEASE_REQ` is byte-verified at load; releases `stream_req` initialized above.
         unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
         return Err("Model is still streaming in — click Spawn again in a moment.".to_owned());
     }
@@ -1529,6 +1557,7 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     // Read player world position and horizontal forward direction.
     let mut player_pos = [0.0f32; 4];
     type GetPos = unsafe extern "system" fn(*mut [f32; 4]);
+    // SAFETY: `PLAYER_WORLD_POS` is byte-verified at load and writes a 4-float vector into `player_pos`.
     unsafe { game::<GetPos>(base, PLAYER_WORLD_POS)(&mut player_pos) };
 
     let mut fwd_x = peek(ped + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
@@ -1552,6 +1581,7 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     // Ground Z query (`FUN_140fdba70(x, y)`) + vehicle bbox bottom offset (`model_info + 0x38`),
     // matching script `CREATE_VEHICLE` (`FUN_144ab8920`).
     type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
+    // SAFETY: `GET_GROUND_Z` is byte-verified at load and called on the game thread.
     let ground_z = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(spawn_x, spawn_y) };
     let bbox_min_z = peek(info + 0x38, 4)
         .map(|v| f32::from_bits(v as u32))
@@ -1570,6 +1600,7 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     type DescClean2 = unsafe extern "system" fn(u64);
     type QueueSpawn = unsafe extern "system" fn(*const Closure, *const Closure, *mut u8, *const [u64; 4]) -> i32;
 
+    // SAFETY: `SPAWN_DESC_INIT` is byte-verified at load; `desc` is 16-byte aligned and 0x740 bytes wide.
     unsafe { game::<DescInit>(base, SPAWN_DESC_INIT)(desc.bytes.as_mut_ptr()) };
     desc.write_u16(0x730, 0x10);
     desc.write_u32(0x630, model_idx);
@@ -1614,14 +1645,18 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     };
     let zero_extra = [0u64; 4];
 
+    // SAFETY: `VEHFACTORY_QUEUE_SPAWN` is byte-verified at load; closures copy their captures before returning and `desc` is initialized.
     let req_id = unsafe { game::<QueueSpawn>(base, VEHFACTORY_QUEUE_SPAWN)(&on_spawn, &on_fail, desc.bytes.as_mut_ptr(), &zero_extra) };
 
     // Clean up descriptor & streaming request just like `CHEAT_SpawnVehicleByModelHash`.
     desc.write_u64(0x350, 0x16);
+    // SAFETY: `SPAWN_DESC_CLEANUP1` is byte-verified at load; offset `0x280` is within `desc.bytes` (0x740 bytes).
     unsafe { game::<DescClean1>(base, SPAWN_DESC_CLEANUP1)(desc.bytes.as_mut_ptr().add(0x280)) };
     desc.write_u64(0x158, 0x10);
     let sub_obj = u64::from_le_bytes(desc.bytes[0x130..0x138].try_into().unwrap_or_default());
+    // SAFETY: `SPAWN_DESC_CLEANUP2` is byte-verified at load; `sub_obj` is the descriptor's sub-object pointer.
     unsafe { game::<DescClean2>(base, SPAWN_DESC_CLEANUP2)(sub_obj) };
+    // SAFETY: `STREAMING_RELEASE_REQ` is byte-verified at load; releases `stream_req` initialized above.
     unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
 
     if req_id == -1 {
@@ -1678,6 +1713,7 @@ fn flip_vehicle(base: usize) -> Result<String, String> {
     if let Some(flags) = peek(vehicle + ENTITY_FROZEN_BYTE, 1)
         && flags & 1 != 0
     {
+        // SAFETY: `vehicle` is the live player vehicle on the game thread and `ENTITY_FROZEN_BYTE` was just read.
         unsafe { std::ptr::write_volatile((vehicle + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) & !1) };
     }
     Ok("Flipped vehicle upright.".to_owned())
@@ -1689,6 +1725,7 @@ fn delete_vehicle(base: usize) -> Result<String, String> {
     if vehicle == 0 {
         let last_id = LAST_SPAWNED_VEH_ID.load(Relaxed);
         if last_id != 0 {
+            // SAFETY: `RESOLVE_ENTITY_ID` is byte-verified at load and called on the game thread.
             vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
             label = "last spawned vehicle";
         }
@@ -1697,6 +1734,7 @@ fn delete_vehicle(base: usize) -> Result<String, String> {
         return Err("No current or last spawned vehicle to delete.".to_owned());
     }
     type DelEntity = unsafe extern "system" fn(usize, u8);
+    // SAFETY: `ENTITY_DELETE_DEFERRED` is byte-verified at load and called on the game thread with a live vehicle pointer.
     unsafe { game::<DelEntity>(base, ENTITY_DELETE_DEFERRED)(vehicle, 0) };
     if label == "last spawned vehicle" {
         LAST_SPAWNED_VEH_ID.store(0, Relaxed);
@@ -1709,12 +1747,14 @@ fn warp_into_last_vehicle(base: usize, ped: usize) -> Result<String, String> {
     if last_id == 0 {
         return Err("No spawned vehicle recorded yet.".to_owned());
     }
+    // SAFETY: `RESOLVE_ENTITY_ID` is byte-verified at load and called on the game thread.
     let vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
     if vehicle == 0 {
         LAST_SPAWNED_VEH_ID.store(0, Relaxed);
         return Err("Last spawned vehicle no longer exists.".to_owned());
     }
     type WarpSeat = unsafe extern "system" fn(usize, usize, u8, i32);
+    // SAFETY: `WARP_PED_INTO_VEHICLE` is byte-verified at load; `ped` and `vehicle` are live on the game thread.
     unsafe { game::<WarpSeat>(base, WARP_PED_INTO_VEHICLE)(ped, vehicle, 0, 0) };
     Ok("Seated in last spawned vehicle.".to_owned())
 }
@@ -1731,7 +1771,9 @@ fn current_ped_bucket(base: usize, ped: usize) -> Option<u8> {
     let model_info = peek(ped + 0x20, 8).filter(|&p| p != 0)? as usize;
     let model_hash = peek(model_info + 0x60, 8)?;
     type GetBucket = unsafe extern "system" fn(u64) -> u8;
-    Some(unsafe { game::<GetBucket>(base, PED_CLOTHING_BUCKET)(model_hash) } & 1)
+    // SAFETY: `PED_CLOTHING_BUCKET` is byte-verified at load and called on the game thread.
+    let bucket = unsafe { game::<GetBucket>(base, PED_CLOTHING_BUCKET)(model_hash) };
+    Some(bucket & 1)
 }
 
 fn apply_clothing_id_now(base: usize, ped: usize, item_id: &ClothingItemId) -> bool {
@@ -1765,6 +1807,7 @@ extern "system" fn on_clothing_streamed(item_id_ptr: *const ClothingItemId) {
         if ped == 0 {
             return;
         }
+        // SAFETY: non-null 12-byte capture copied by `COPY_12_BYTES` when queueing the clothing stream closure.
         let item_id = unsafe { *item_id_ptr };
         let label = clothing_label_by_hash(item_id.0[0], false);
         let ok = apply_clothing_id_now(base, ped, &item_id);
@@ -1780,7 +1823,12 @@ extern "system" fn on_clothing_streamed(item_id_ptr: *const ClothingItemId) {
 
 extern "system" fn on_clothing_stream_failed(item_id_ptr: *const ClothingItemId) {
     let _ = std::panic::catch_unwind(|| {
-        let hash = if item_id_ptr.is_null() { 0 } else { unsafe { (*item_id_ptr).0[0] } };
+        let hash = if item_id_ptr.is_null() {
+            0
+        } else {
+            // SAFETY: non-null 12-byte capture copied by `COPY_12_BYTES` when queueing the clothing stream closure.
+            unsafe { (*item_id_ptr).0[0] }
+        };
         let label = clothing_label_by_hash(hash, false);
         feed::cheat_outcome(
             Cheat::EquipClothing { hash, is_outfit: false },
@@ -1805,6 +1853,7 @@ fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result
     }
 
     type IsLoaded = unsafe extern "system" fn(*const ClothingItemId) -> u8;
+    // SAFETY: `CLOTHING_IS_LOADED` is byte-verified at load and `item_id` was initialized by `CLOTHING_BUILD_ID`.
     let loaded = unsafe { game::<IsLoaded>(base, CLOTHING_IS_LOADED)(&item_id) } != 0;
     if loaded {
         if apply_clothing_id_now(base, ped, &item_id) {
@@ -1829,6 +1878,7 @@ fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result
     let mut out_id = ClothingItemId([0; 3]);
     let zero_ctx = [0u64; 2];
     type StreamAsync = unsafe extern "system" fn(*mut ClothingItemId, *const ClothingItemId, u32, *const [u64; 2], *const Closure, *const Closure);
+    // SAFETY: `CLOTHING_STREAM_ASYNC` is byte-verified at load; closures copy their 12-byte captures before returning.
     unsafe { game::<StreamAsync>(base, CLOTHING_STREAM_ASYNC)(&mut out_id, &item_id, 6, &zero_ctx, &on_ok, &on_fail) };
     if out_id.0[0] == 0 {
         return Err(format!("Game could not queue streaming for {label}."));
@@ -1844,10 +1894,12 @@ fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Resul
     let ped_id = peek(ped + ENTITY_ID, 4).ok_or("Player ped id unreadable.")? as u32;
     if is_outfit {
         type RemoveOutfit = unsafe extern "system" fn(u32, u32);
+        // SAFETY: `CLOTHING_REMOVE_OUTFIT` is byte-verified at load and called on the game thread with the player's ped id.
         unsafe { game::<RemoveOutfit>(base, CLOTHING_REMOVE_OUTFIT)(ped_id, hash) };
         Ok(format!("Removed outfit {label}."))
     } else {
         type RemoveItem = unsafe extern "system" fn(u32, u32, u32);
+        // SAFETY: `CLOTHING_REMOVE_ITEM` is byte-verified at load and called on the game thread with the player's ped id.
         unsafe { game::<RemoveItem>(base, CLOTHING_REMOVE_ITEM)(ped_id, hash, 0) };
         Ok(format!("Removed {label}."))
     }
@@ -1925,8 +1977,8 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
         {
             type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
             let mut seen = std::collections::HashSet::with_capacity(store_count);
-            for chunk in raw_offsets.chunks_exact(4) {
-                let off = u32::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
+            for chunk in raw_offsets.as_chunks::<4>().0 {
+                let off = u32::from_le_bytes(*chunk) as usize;
                 if off == 0 {
                     continue;
                 }
@@ -1942,6 +1994,7 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
                 }
                 // Look up `CVehicleModelInfo*` in the live model hash table.
                 let mut idx = NO_MODEL;
+                // SAFETY: `MODEL_LOOKUP` is byte-verified at load and `&mut idx` is a valid out pointer.
                 let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(model_hash, &mut idx, 0) };
                 if (idx & NO_MODEL) == NO_MODEL || info == 0 {
                     continue;
@@ -2118,7 +2171,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(item_ptr, item_count * 0x68)
         {
             idx.item_cats.reserve(item_count);
-            for e in raw.chunks_exact(0x68) {
+            for e in raw.as_chunks::<0x68>().0 {
                 let key = u32_at(e, 0x00);
                 if key != 0 {
                     idx.item_cats.insert(key, (u32_at(e, 0x14), u32_at(e, 0x18)));
@@ -2133,7 +2186,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(bundle_ptr, bundle_count * 0x20)
         {
             idx.bundle_ui_keys.reserve(bundle_count);
-            for e in raw.chunks_exact(0x20) {
+            for e in raw.as_chunks::<0x20>().0 {
                 let key = u32_at(e, 0x00);
                 let ui_key = u32_at(e, 0x08);
                 if key != 0 && ui_key != 0 {
@@ -2149,7 +2202,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(ui_ptr, ui_count * 0x30)
         {
             idx.item_ui.reserve(ui_count);
-            for e in raw.chunks_exact(0x30) {
+            for e in raw.as_chunks::<0x30>().0 {
                 let key = u32_at(e, 0x00);
                 if key != 0 {
                     idx.item_ui.insert(key, (u32_at(e, 0x08), u64_at(e, 0x10) as usize, u16_at(e, 0x18)));
@@ -2164,7 +2217,7 @@ impl ItemDbIndex {
             && let Some(raw) = read(bui_ptr, bui_count * 0x30)
         {
             idx.bundle_ui.reserve(bui_count);
-            for e in raw.chunks_exact(0x30) {
+            for e in raw.as_chunks::<0x30>().0 {
                 let key = u32_at(e, 0x00);
                 if key != 0 {
                     idx.bundle_ui.insert(key, (u32_at(e, 0x08), u64_at(e, 0x10) as usize, u16_at(e, 0x18)));
@@ -2185,7 +2238,7 @@ impl ItemDbIndex {
         if groups_ptr != 0 && count > 0
             && let Some(raw) = read(groups_ptr, count * 0x18)
         {
-            for g in raw.chunks_exact(0x18) {
+            for g in raw.as_chunks::<0x18>().0 {
                 let label_type = u32::from_le_bytes(g[0x00..0x04].try_into().unwrap_or_default());
                 let hashes_ptr = u64::from_le_bytes(g[0x08..0x10].try_into().unwrap_or_default()) as usize;
                 let hash_count = u16::from_le_bytes(g[0x10..0x12].try_into().unwrap_or_default());
@@ -2321,8 +2374,8 @@ impl WardrobeCatalogMap {
             if children_ptr != 0 && children_count > 0
                 && let Some(raw_children) = read(children_ptr, children_count * 8)
             {
-                for chunk in raw_children.chunks_exact(8) {
-                    let node_ptr = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
+                for chunk in raw_children.as_chunks::<8>().0 {
+                    let node_ptr = u64::from_le_bytes(*chunk) as usize;
                     Self::walk_node(
                         base,
                         item_db,
@@ -2354,7 +2407,7 @@ impl WardrobeCatalogMap {
             return;
         }
         let Some(raw) = read(items_ptr, items_count * 0x18) else { return };
-        for chunk in raw.chunks_exact(0x18) {
+        for chunk in raw.as_chunks::<0x18>().0 {
             let item_hash = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default());
             if item_hash == 0 {
                 continue;
@@ -2412,8 +2465,8 @@ impl WardrobeCatalogMap {
         if sub_ptr != 0 && sub_count > 0
             && let Some(raw_sub) = read(sub_ptr, sub_count * 8)
         {
-            for chunk in raw_sub.chunks_exact(8) {
-                let child = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
+            for chunk in raw_sub.as_chunks::<8>().0 {
+                let child = u64::from_le_bytes(*chunk) as usize;
                 Self::walk_node(
                     base,
                     item_db,
@@ -2511,7 +2564,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
         {
             total_outfits = count;
             let mut seen = std::collections::HashSet::with_capacity(count);
-            for chunk in raw.chunks_exact(0x50) {
+            for chunk in raw.as_chunks::<0x50>().0 {
                 let hash = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default());
                 if hash == 0 || !seen.insert(hash) || filter_opposite_gender(hash) {
                     continue;
@@ -2564,7 +2617,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
             // `parent_hash` whenever `entry + 0x18 == 0` (matching `FUN_143e4ada0`).
             let mut hierarchy: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::with_capacity(count);
             let mut ordered_hashes: Vec<u32> = Vec::with_capacity(count);
-            for chunk in raw.chunks_exact(0x58) {
+            for chunk in raw.as_chunks::<0x58>().0 {
                 let hash = u32::from_le_bytes(chunk[0x00..0x04].try_into().unwrap_or_default());
                 if hash == 0 {
                     continue;
@@ -2714,7 +2767,7 @@ fn cash_packages(base: usize) -> Vec<CashPackage> {
     let Some(all) = read(entries as usize, count as usize * 0x70) else { return Vec::new() };
     let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let mut out = Vec::new();
-    for entry in all.chunks_exact(0x70) {
+    for entry in all.as_chunks::<0x70>().0 {
         let id = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());
         let package = &entry[8..];
         if u16_at(package, 0x20) != 1 || u16_at(package, 0x30) != 0 || u16_at(package, 0x40) != 0 || u16_at(package, 0x50) != 0 {
@@ -2769,11 +2822,13 @@ fn add_cash(base: usize) -> Result<String, String> {
     type InventoryId = unsafe extern "system" fn(usize) -> u32;
     type CashIn = unsafe extern "system" fn(u32, u32) -> i64;
     type Grant = unsafe extern "system" fn(usize, *mut u32, *const RewardRequest, *mut u8);
+    // SAFETY: `PLAYER_INVENTORY` is byte-verified at load and called on the game thread.
     let inventory = unsafe { game::<Inventory>(base, PLAYER_INVENTORY)() };
     if inventory == 0 {
         return Err("The player has no inventory yet.".to_owned());
     }
     let id_fn = peek(inventory, 8).and_then(|vtable| peek(vtable as usize + 8, 8)).filter(|f| *f != 0).ok_or("Inventory unreadable.")?;
+    // SAFETY: `id_fn` is virtual slot `+8` of the live player inventory object on the game thread.
     let inventory_id = unsafe { std::mem::transmute::<usize, InventoryId>(id_fn as usize)(inventory) };
     let Some((package, times)) = pick_cash_package(&cash_packages(base)) else {
         return Err("No cash-only reward package available right now.".to_owned());
@@ -2782,7 +2837,15 @@ fn add_cash(base: usize) -> Result<String, String> {
     if package.area != 0 && !areas.contains(&package.area) {
         areas.push(package.area);
     }
-    let cash = || areas.iter().map(|area| unsafe { game::<CashIn>(base, CASH_IN)(inventory_id, *area) }).sum::<i64>();
+    let cash = || {
+        areas
+            .iter()
+            .map(|area| {
+                // SAFETY: `CASH_IN` is byte-verified at load and called on the game thread with the live inventory id.
+                unsafe { game::<CashIn>(base, CASH_IN)(inventory_id, *area) }
+            })
+            .sum::<i64>()
+    };
     let before = cash();
     let refused_id = peek(base + NO_TRANSACTION, 4).map(|v| v as u32);
     let request = RewardRequest {
@@ -2798,6 +2861,7 @@ fn add_cash(base: usize) -> Result<String, String> {
     for _ in 0..times {
         let mut transaction = 0u32;
         let mut flags = 0u8;
+        // SAFETY: `GRANT_REWARD` is byte-verified at load; `inventory`, `&request`, and out pointers are valid on the game thread.
         unsafe { game::<Grant>(base, GRANT_REWARD)(inventory, &mut transaction, &request, &mut flags) };
         if Some(transaction) != refused_id {
             taken += 1;
@@ -2925,6 +2989,7 @@ mod tests {
 
     impl Fake {
         fn new() -> Fake {
+            // SAFETY: reserving a private virtual address range for the synthetic test image.
             let base = unsafe { VirtualAlloc(std::ptr::null(), SPAWN_POOL + 0x1000, MEM_RESERVE, PAGE_READWRITE) } as usize;
             assert_ne!(base, 0);
             Fake { base }
@@ -2933,6 +2998,7 @@ mod tests {
         fn write(&self, at: usize, bytes: &[u8]) {
             let start = (self.base + at) & !0xfff;
             let end = (self.base + at + bytes.len() + 0xfff) & !0xfff;
+            // SAFETY: committing pages inside `self.base`'s reservation and writing `bytes` into them.
             unsafe {
                 assert!(!VirtualAlloc(start as *const _, end - start, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + at) as *mut u8, bytes.len());
@@ -2942,6 +3008,7 @@ mod tests {
 
     impl Drop for Fake {
         fn drop(&mut self) {
+            // SAFETY: `self.base` was reserved by `VirtualAlloc` in `Fake::new` and is released once on drop.
             unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
         }
     }
@@ -2964,6 +3031,7 @@ mod tests {
             }
         }
         let n = bytes(CHECKS[0].hex).len();
+        // SAFETY: `fake.write` committed `n` writable bytes at `fake.base + RUN_IN_PHASE` with exclusive test access.
         let code = unsafe { std::slice::from_raw_parts_mut((fake.base + RUN_IN_PHASE) as *mut u8, n) };
         assert_eq!(victory_loader::redirect_code(code, fake.base + RUN_IN_PHASE, 12).unwrap(), 2);
         assert_ne!(code, &bytes(CHECKS[0].hex)[..]);

@@ -590,7 +590,7 @@ pub extern "system" fn XDspSubmitCommand(
         block.resize(samples, 0.0);
         if s.interleaved {
             let (left, right) = block.split_at_mut(frames);
-            for (i, pair) in raw_in.chunks_exact(2).enumerate() {
+            for (i, pair) in raw_in.as_chunks::<2>().0.iter().enumerate() {
                 left[i] = pair[0];
                 right[i] = pair[1];
             }
@@ -682,7 +682,7 @@ fn run(job: Job) {
             let out = unsafe { std::slice::from_raw_parts_mut(output, samples) };
             if s.interleaved {
                 let (left, right) = out_scratch.split_at(frames);
-                for (i, pair) in out.chunks_exact_mut(2).enumerate() {
+                for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     pair[0] = left[i];
                     pair[1] = right[i];
                 }

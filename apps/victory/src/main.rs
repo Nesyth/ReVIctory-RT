@@ -10,6 +10,8 @@ mod launcher;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod rpf_scan;
+#[cfg(windows)]
+mod prompts;
 mod run;
 mod shader;
 mod translate;
@@ -33,6 +35,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// D3D12 falls back to the in-box runtime, as before.
 #[cfg(windows)]
 mod agility {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Must equal the minor version of the `D3D12Core.dll` shipped
@@ -60,18 +64,82 @@ mod agility {
     #[used]
     pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
 
-    /// Opts into the app-local Agility SDK only when `D3D12\D3D12Core.dll` is
-    /// present next to `victory.exe`. Must run before the first D3D12 call.
-    /// Returns `true` when the local Agility SDK DLL was found and enabled.
-    pub fn init() -> bool {
-        let has_local = std::env::current_exe()
+    /// What [`init`] found in `D3D12\` next to `victory.exe`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Local {
+        /// No `D3D12\D3D12Core.dll`: the OS in-box runtime is used.
+        Missing,
+        /// A `D3D12Core.dll` of [`SDK_VERSION`]: opted in.
+        Enabled,
+        /// A `D3D12Core.dll` of another version (`None`: no version resource
+        /// could be read; `Some((major, minor))`: the DLL's file version).
+        /// Opting in would make every device creation fail with
+        /// `D3D12_ERROR_INVALID_REDIST` (`0x887E0003`), so the OS in-box
+        /// runtime is used instead.
+        Mismatch(Option<(u16, u16)>),
+    }
+
+    /// `<exe_dir>\D3D12\D3D12Core.dll`.
+    pub fn local_dll() -> Option<PathBuf> {
+        std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join("D3D12").join("D3D12Core.dll")))
-            .is_some_and(|dll| dll.is_file());
-        if has_local {
+    }
+
+    /// Classifies the local `D3D12Core.dll`, if any, against `1.<SDK_VERSION>`.
+    pub fn local() -> Local {
+        match local_dll() {
+            Some(dll) if dll.is_file() => match dll_file_version(&dll) {
+                Some((1, minor)) if u32::from(minor) == SDK_VERSION => Local::Enabled,
+                other => Local::Mismatch(other),
+            },
+            _ => Local::Missing,
+        }
+    }
+
+    /// The `(major, minor)` part of a `D3D12Core.dll` file version
+    /// (`1.621.0.0` → `(1, 621)`). Agility SDK redistributables use major `1`
+    /// and a minor matching the exported [`D3D12SDKVersion`].
+    pub fn dll_file_version(path: &Path) -> Option<(u16, u16)> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated; the buffer is sized by the
+        // first call and outlives `VerQueryValueW`'s pointer into it.
+        unsafe {
+            let size = GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut());
+            if size == 0 {
+                return None;
+            }
+            let mut data = vec![0u8; size as usize];
+            if GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+            let root: Vec<u16> = "\\".encode_utf16().chain([0]).collect();
+            let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            if VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) == 0
+                || info.is_null()
+                || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+            {
+                return None;
+            }
+            let fixed = std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>());
+            (fixed.dwSignature == 0xFEEF_04BD)
+                .then_some(((fixed.dwFileVersionMS >> 16) as u16, (fixed.dwFileVersionMS & 0xFFFF) as u16))
+        }
+    }
+
+    /// Opts into the app-local Agility SDK only when `D3D12\D3D12Core.dll` is
+    /// present next to `victory.exe` and is of [`SDK_VERSION`]. Must run
+    /// before the first D3D12 call.
+    pub fn init() -> Local {
+        let local = local();
+        if local == Local::Enabled {
             D3D12SDKVersion.store(SDK_VERSION, Ordering::Release);
         }
-        has_local
+        local
     }
 }
 
@@ -298,11 +366,20 @@ fn main() -> Result<()> {
     let agility_local = agility::init();
     victory_core::logging::init("info");
     #[cfg(windows)]
-    if agility_local {
-        tracing::info!(
+    match agility_local {
+        agility::Local::Enabled => tracing::info!(
             version = agility::SDK_VERSION,
             "D3D12 Agility SDK enabled (local D3D12\\D3D12Core.dll found)"
-        );
+        ),
+        agility::Local::Mismatch(found) => tracing::warn!(
+            expected = format!("1.{}", agility::SDK_VERSION),
+            found = found.map_or_else(|| "unknown".to_owned(), |(maj, min)| format!("{maj}.{min}")),
+            "D3D12 Agility SDK NOT enabled: local D3D12\\D3D12Core.dll is the wrong version; \
+             falling back to the Windows in-box D3D12 runtime. Replace it with Agility SDK 1.{}.x \
+             (the launcher offers to do this)",
+            agility::SDK_VERSION
+        ),
+        agility::Local::Missing => {}
     }
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

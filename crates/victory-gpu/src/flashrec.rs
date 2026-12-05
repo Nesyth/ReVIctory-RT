@@ -381,12 +381,12 @@ fn shrink(rows: &[u8], width: usize, height: usize, pitch: usize, step: usize, p
         for row in 0..step {
             let line = &rows[(y * step + row) * pitch..][..w * step * 4];
             for (sum, pixels) in sums.iter_mut().zip(line.chunks_exact(step * 4)) {
-                for p in pixels.chunks_exact(4) {
+                for p in pixels.as_chunks::<4>().0 {
                     let c = match pixel {
                         Pixel::Rgba => [p[0], p[1], p[2]],
                         Pixel::Bgra => [p[2], p[1], p[0]],
                         Pixel::Rgb10 => {
-                            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                            let v = u32::from_le_bytes(*p);
                             [(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8]
                         }
                     };
@@ -566,8 +566,8 @@ fn keep(from: &mpsc::Receiver<Told>) {
                                 .filter(|p| p.frame + 3 >= bad_frame && p.frame <= bad_frame + 3)
                                 .cloned()
                                 .collect();
-                            if !burst.is_empty() {
-                                let range = (burst.front().unwrap().frame, burst.back().unwrap().frame);
+                            if let (Some(first), Some(last)) = (burst.front(), burst.back()) {
+                                let range = (first.frame, last.frame);
                                 let notes_text = {
                                     let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
                                     noted(&notes, range)
@@ -704,7 +704,7 @@ fn held(at: u64, len: usize, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> St
     if bytes.is_empty() || !read(at, &mut bytes) {
         return "not there".into();
     }
-    let zeros = bytes.chunks_exact(4).filter(|c| **c == [0; 4]).count();
+    let zeros = bytes.as_chunks::<4>().0.iter().filter(|&&c| c == [0; 4]).count();
     format!("{:08x}/{zeros}", folded(&bytes))
 }
 
@@ -1037,9 +1037,11 @@ pub(crate) fn constants(at: u64, size: usize) -> String {
         return format!("{at:#x}:not there");
     }
     let first: Vec<String> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(4)
-        .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .map(|&c| format!("{:08x}", u32::from_le_bytes(c)))
         .collect();
     format!("{at:#x}+{size:#x}:{:08x}({})", folded(&bytes), first.join("."))
 }
@@ -1719,9 +1721,7 @@ mod tests {
 
         let plain = vec![[100.0; 3]; ACROSS * DOWN];
         let mut lit = plain.clone();
-        for k in 0..8 {
-            lit[k] = [200.0, 100.0, 100.0];
-        }
+        lit[..8].fill([200.0, 100.0, 100.0]);
         let make = |frame: u64, flashed: bool| {
             let mut p = picture(frame, 12);
             p.width = 2;
@@ -1756,19 +1756,5 @@ mod tests {
         let hl = flash_highlight_rgb(&ring[0], &ring[1], &ring[2]).unwrap();
         assert_eq!(&hl[0..3], &[255, 40, 180]);
         assert_eq!(&hl[3..6], &[40, 40, 40]);
-    }
-
-    /// How long a 4K frame takes the keeping thread and a saving one.
-    #[test]
-    #[ignore = "a measurement"]
-    fn how_long_a_frame_takes() {
-        let rows: Vec<u8> = (0..3840usize * 2160).flat_map(|n| ((n * n / 977) as u32).to_le_bytes()).collect();
-        let began = std::time::Instant::now();
-        let (w, h, rgb) = shrink(&rows, 3840, 2160, 3840 * 4, 2, Pixel::Rgba);
-        let shrunk = began.elapsed();
-        let _ = parts(&rgb, w, h);
-        let compared = began.elapsed();
-        let png = crate::capture::png(w as u32, h as u32, &rgb);
-        println!("shrunk {shrunk:?}, compared {:?}, png {:?} of {} bytes", compared - shrunk, began.elapsed() - compared, png.len());
     }
 }

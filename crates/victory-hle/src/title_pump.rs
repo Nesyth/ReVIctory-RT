@@ -948,8 +948,10 @@ mod tests {
         let mut fake = Fake { image: vec![0u64; (FRAME + 0x1000) / 8], more: Vec::new() };
         let base = fake.base();
         let title = Title { base, not_busy, first_level, state };
-        // SAFETY (all): the fake's own memory, all of it laid out below.
-        let now = || unsafe { why(&title) };
+        let now = || {
+            // SAFETY: the fake's own memory, all of it laid out below.
+            unsafe { why(&title) }
+        };
         fake.put(RING_OLDEST, 0xffu8);
         fake.put(RING_CAPACITY, 16u8);
         fake.put(RING_FREE, 16u8);
@@ -1052,7 +1054,9 @@ mod tests {
         assert_eq!(now(), busy(true, Holder::Unseen));
         // A batch that only neighbours the pages is not its.
         let pages = fake.more.iter().rev().nth(1).unwrap().as_ptr() as usize;
-        assert_eq!(unsafe { u64_at(pages) } as u32, 0x44 | 2 << 21);
+        // SAFETY: `pages` points to a zeroed `room` owned by `fake`.
+        let entry = unsafe { u64_at(pages) };
+        assert_eq!(entry as u32, 0x44 | 2 << 21);
         set(pages, 0x42u32 | 2 << 21);
         assert_eq!(now(), Why::BusyUnknown);
         assert_ne!(slot(&busy(true, Holder::Unseen)), slot(&busy(false, Holder::Unseen)));

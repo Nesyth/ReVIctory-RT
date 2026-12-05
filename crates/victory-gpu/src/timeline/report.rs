@@ -922,15 +922,31 @@ mod tests {
         let last = super::super::record::ticks();
         let me = record::thread();
         let other = worker.join().unwrap();
-        // A contended lock.
+        // A contended lock. The second thread says so once it has tried and
+        // found the lock held, so the sleep below is certainly part of a
+        // wait it is already in, however loaded the runner is.
         let held = lock.lock().unwrap();
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
         let second = {
-            let lock = lock.clone();
+            let (lock, started) = (lock.clone(), started.clone());
             std::thread::spawn(move || {
+                if lock.try_lock().is_err() {
+                    *started.0.lock().unwrap() = true;
+                    started.1.notify_all();
+                }
                 drop(lock.lock().unwrap());
                 record::thread()
             })
         };
+        {
+            let mut waiting = started.0.lock().unwrap();
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !*waiting {
+                let left = limit.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "the second thread never tried the lock");
+                waiting = started.1.wait_timeout(waiting, left).unwrap().0;
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(held);
         let second = second.join().unwrap();

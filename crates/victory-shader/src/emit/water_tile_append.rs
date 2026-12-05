@@ -61,7 +61,7 @@ fn inline_append(
     let written = append.len();
     let body = &mut code[body];
     body[..written].copy_from_slice(&append);
-    for slot in body[written..].chunks_exact_mut(4) {
-        slot.copy_from_slice(&nop);
+    for slot in body[written..].as_chunks_mut::<4>().0 {
+        *slot = nop;
     }
 }

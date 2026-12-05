@@ -389,24 +389,26 @@ fn arithmetic(alu: Alu, a: u64, b: u64, size: usize, keeps: bool, flags: u32) ->
 unsafe fn change(at: usize, size: usize, locked: bool, f: impl Fn(u64) -> u64) -> Option<u64> {
     if !locked {
         let mut bytes = [0u8; 8];
-        // SAFETY (both): by the caller.
+        // SAFETY: caller guarantees `size` readable bytes at `at` (and `size <= 8`).
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), size) };
         let was = u64::from_le_bytes(bytes);
+        // SAFETY: caller guarantees `size` writable bytes at `at` (and `size <= 8`).
         unsafe { std::ptr::copy_nonoverlapping(f(was).to_le_bytes().as_ptr(), at as *mut u8, size) };
         return Some(was);
     }
     if !at.is_multiple_of(size) {
         return None;
     }
-    // SAFETY (all): by the caller, and aligned.
-    Some(unsafe {
+    // SAFETY: caller guarantees `size` readable and writable bytes at `at`, and `at` is aligned to `size`.
+    let old = unsafe {
         match size {
             1 => u64::from(AtomicU8::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v.into()) as u8)).ok()?),
             2 => u64::from(AtomicU16::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v.into()) as u16)).ok()?),
             4 => u64::from(AtomicU32::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v.into()) as u32)).ok()?),
             _ => AtomicU64::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v))).ok()?,
         }
-    })
+    };
+    Some(old)
 }
 
 impl Store {
@@ -456,11 +458,11 @@ impl Store {
     /// [`Store::size`] bytes can be read and written at `to`.
     pub(super) unsafe fn run(&self, c: &mut CONTEXT, to: usize) -> bool {
         let (size, locked, m) = (self.size, self.locked, mask(self.size));
-        // SAFETY (all `change`s): by the caller.
         match self.op {
             Op::Put(bytes) => {
                 // As one, for those the processor stores as one.
-                // SAFETY (all): by the caller, aligned where it must be.
+                // SAFETY: caller guarantees `size` writable bytes at `to`; typed volatile writes
+                // only execute when `to` is properly aligned.
                 unsafe {
                     let low = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
                     match size {
@@ -474,21 +476,27 @@ impl Store {
             }
             Op::Alu { alu, with, keeps } => {
                 let flags = c.EFlags;
-                let Some(was) = (unsafe { change(to, size, locked, |v| arithmetic(alu, v, with, size, keeps, flags).0) }) else {
+                // SAFETY: caller guarantees `size` readable and writable bytes at `to`.
+                let was = unsafe { change(to, size, locked, |v| arithmetic(alu, v, with, size, keeps, flags).0) };
+                let Some(was) = was else {
                     return false;
                 };
                 c.EFlags = arithmetic(alu, was, with, size, keeps, flags).1;
             }
             Op::Xchg(register) => {
                 let value = register.get(c) & m;
-                let Some(was) = (unsafe { change(to, size, true, |_| value) }) else {
+                // SAFETY: caller guarantees `size` readable and writable bytes at `to`.
+                let was = unsafe { change(to, size, true, |_| value) };
+                let Some(was) = was else {
                     return false;
                 };
                 register.put(c, was & m, size);
             }
             Op::Xadd(register) => {
                 let value = register.get(c);
-                let Some(was) = (unsafe { change(to, size, locked, |v| v.wrapping_add(value) & m) }) else {
+                // SAFETY: caller guarantees `size` readable and writable bytes at `to`.
+                let was = unsafe { change(to, size, locked, |v| v.wrapping_add(value) & m) };
+                let Some(was) = was else {
                     return false;
                 };
                 c.EFlags = arithmetic(Alu::Add, was, value, size, false, c.EFlags).1;
@@ -496,7 +504,9 @@ impl Store {
             }
             Op::Cmpxchg(register) => {
                 let (value, expected) = (register.get(c) & m, c.Rax & m);
-                let Some(was) = (unsafe { change(to, size, locked, |v| if v & m == expected { value } else { v }) }) else {
+                // SAFETY: caller guarantees `size` readable and writable bytes at `to`.
+                let was = unsafe { change(to, size, locked, |v| if v & m == expected { value } else { v }) };
+                let Some(was) = was else {
                     return false;
                 };
                 let was = was & m;

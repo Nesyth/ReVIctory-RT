@@ -214,7 +214,9 @@ pub(super) fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usi
                 given[i] = part;
             }
             Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
+            #[cfg(test)]
+            Touch::Title => {}
+            Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);

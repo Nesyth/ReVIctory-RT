@@ -42,10 +42,6 @@ pub use crate::title_quality::Patched;
 static VIGNETTE_ENABLED: AtomicBool = AtomicBool::new(true);
 static DOF_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Whether each hook group was installed on the title image.
-static VIGNETTE_HOOKED: AtomicBool = AtomicBool::new(false);
-static DOF_HOOKED: AtomicBool = AtomicBool::new(false);
-
 /// 16-byte-aligned all-zero vignette input struct (`+0x67e270` reads it with
 /// `vmovaps`), producing `intensity = 0.0`, `color = 0`, and safe clamped radii.
 #[repr(C, align(16))]
@@ -58,29 +54,9 @@ pub fn set_vignette(on: bool) {
     VIGNETTE_ENABLED.store(on, Relaxed);
 }
 
-/// Current live Vignette state.
-pub fn vignette_enabled() -> bool {
-    VIGNETTE_ENABLED.load(Relaxed)
-}
-
-/// Whether the Vignette hook is active.
-pub fn vignette_hooked() -> bool {
-    VIGNETTE_HOOKED.load(Relaxed)
-}
-
 /// Updates the live Depth of Field flag (takes effect on the next frame).
 pub fn set_dof(on: bool) {
     DOF_ENABLED.store(on, Relaxed);
-}
-
-/// Current live Depth of Field state.
-pub fn dof_enabled() -> bool {
-    DOF_ENABLED.load(Relaxed)
-}
-
-/// Whether the Depth of Field hook is active.
-pub fn dof_hooked() -> bool {
-    DOF_HOOKED.load(Relaxed)
 }
 
 /// Where the PostFX sites live and their expected bytes.
@@ -324,29 +300,27 @@ pub unsafe fn install(base: usize, size: usize, layout: &Layout, vignette: bool,
             vignette_stub(stub, site, vig_ptr, zero_ptr)
         })
     };
+    // SAFETY: as documented.
     let d_main = unsafe {
         install_one(base, size, layout.dof_at, layout.dof_head, &DOF_PROLOGUE, |stub, site| {
             dof_stub(stub, site, dof_ptr)
         })
     };
+    // SAFETY: as documented.
     let d_range = unsafe {
         install_one(base, size, layout.dof_range_at, layout.dof_range_head, &DOF_RANGE_PROLOGUE, |stub, site| {
             dof_range_stub(stub, site, dof_ptr)
         })
     };
+    // SAFETY: as documented.
     let d_focus = unsafe {
         install_one(base, size, layout.dof_focus_at, layout.dof_focus_head, &DOF_FOCUS_PROLOGUE, |stub, site| {
             dof_focus_stub(stub, site, dof_ptr)
         })
     };
-    if v == Patched::Done {
-        VIGNETTE_HOOKED.store(true, Relaxed);
-    }
     let d = if d_main == Patched::Done && d_range == Patched::Done && d_focus == Patched::Done {
-        DOF_HOOKED.store(true, Relaxed);
         Patched::Done
     } else if d_main == Patched::Done {
-        DOF_HOOKED.store(true, Relaxed);
         tracing::warn!(?d_range, ?d_focus, "postfx: secondary DoF hooks did not all install");
         Patched::Done
     } else {

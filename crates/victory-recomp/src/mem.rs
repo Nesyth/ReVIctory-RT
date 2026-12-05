@@ -251,6 +251,8 @@ mod tests {
         }
 
         let img_size = 0x300_0000usize;
+        // SAFETY: reserves and commits synthetic RWX image pages via `VirtualAlloc`, installs tail-jump stubs at
+        // committed RVAs, invokes the recomp alloc/free entry points, restores globals, and frees the region.
         unsafe {
             let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(base, 0);

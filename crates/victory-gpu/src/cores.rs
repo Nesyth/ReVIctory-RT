@@ -57,6 +57,7 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
         if info.Relationship == RelationCache {
             // SAFETY: a cache record (asked for), with at least its first group mask.
             let cache = unsafe { &info.Anonymous.Cache };
+            // SAFETY: `Cache` records always carry at least the initial `GroupMask` union member.
             let mask = unsafe { cache.Anonymous.GroupMask };
             if mask.Group == 0 {
                 for (p, size) in by_processor.iter_mut().enumerate() {
@@ -436,6 +437,7 @@ fn mask_of_sets(ids: &[u32]) -> usize {
     // SAFETY: size query then buffer fill for current process CPU sets.
     unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
     let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: `buffer` holds at least `bytes` bytes, aligned for `SYSTEM_CPU_SET_INFORMATION`.
     let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
     let mut mask = 0usize;
     let mut at = 0usize;
@@ -772,155 +774,6 @@ mod tests {
         assert_eq!((of("victory-relay"), of("victory-heap-sync"), of("victory-textures")), (1, 1, 0));
         let before = |what| priority_of(part_of(what), false);
         assert_eq!((before("victory-submit"), before("victory-wide")), (1, 0));
-    }
-
-    /// Threads like the title's and ours in a dense place (their number,
-    /// processors, priorities and shares of time as read from the running
-    /// title and the profile of play-20261128-170540), and what a piece of the
-    /// submitting thread's work takes among them: 0.5 ms of its own, then 7
-    /// parts of 0.3 ms shared with six helpers. With the title's threads on the
-    /// console's processors and free, and with the priorities raised or not.
-    #[test]
-    #[ignore = "loads the machine for half a minute; its numbers mean something with nothing else running"]
-    fn a_piece_of_the_lanes_work_beside_the_titles_threads() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-        use std::sync::{Arc, Barrier};
-        use std::time::{Duration, Instant};
-        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
-        use windows_sys::Win32::System::Threading::*;
-        // An amount of work, not a time: so many rounds, as many as take a
-        // microsecond on a processor that does nothing else.
-        let rounds = |n: u64| {
-            let mut x = 1u64;
-            for i in 0..n {
-                x = std::hint::black_box(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i);
-            }
-            std::hint::black_box(x);
-        };
-        let of_a_us = (0..20)
-            .map(|_| {
-                let began = Instant::now();
-                rounds(1_000_000);
-                1_000_000 / (began.elapsed().as_micros() as u64).max(1)
-            })
-            .max()
-            .unwrap_or(1);
-        let spin = move |us: u64| rounds(us * of_a_us);
-        let all = process_set();
-        let sets = cpu_sets();
-        let fast = fast_sets(&sets, false);
-        let keep = |fast: &[u32]| {
-            // SAFETY: this thread and the system's own set ids.
-            unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
-        };
-        for (free, raised) in [(false, false), (false, true), (true, false), (true, true), (false, false), (true, true)] {
-            let stop = Arc::new(AtomicBool::new(false));
-            let mut threads = Vec::new();
-            let mut load = |count: usize, mask: Option<usize>, priority: i32, percent: u64, ours: bool| {
-                for _ in 0..count {
-                    let (stop, fast) = (stop.clone(), fast.clone());
-                    let n = threads.len();
-                    threads.push(std::thread::spawn(move || {
-                        // SAFETY: this thread's own placing.
-                        unsafe {
-                            SetThreadPriority(GetCurrentThread(), priority);
-                            if let Some(mask) = mask {
-                                let on = title_set(mask, 0, all, free);
-                                let set = GROUP_AFFINITY { Mask: on, Group: 0, Reserved: [0; 3] };
-                                SetThreadGroupAffinity(GetCurrentThread(), &set, std::ptr::null_mut());
-                                if let Some(p) = title_ideal(n, all).filter(|_| free) {
-                                    SetThreadIdealProcessor(GetCurrentThread(), p);
-                                }
-                            }
-                        }
-                        if ours {
-                            keep(&fast);
-                        }
-                        // Pieces of 0.3 to 3 ms, the rest of the time asleep;
-                        // the share kept over the run.
-                        let mut x = n as u64 * 0x9E37_79B9 + 1;
-                        let began = Instant::now();
-                        let mut did = 0u64;
-                        while !stop.load(Relaxed) {
-                            x ^= x << 13;
-                            x ^= x >> 7;
-                            x ^= x << 17;
-                            let piece = 300 + x % 2700;
-                            spin(piece);
-                            did += piece;
-                            let due = Duration::from_micros(did * 100 / percent);
-                            std::thread::sleep(due.saturating_sub(began.elapsed()).max(Duration::from_micros(50)));
-                        }
-                    }));
-                }
-            };
-            load(8, Some(0xff), 2, 42, false);
-            load(11, Some(0x1f00), 1, 24, false);
-            load(4, Some(0x3fff), 1, 35, false);
-            load(1, Some(0x2000), 15, 60, false);
-            load(12, None, 0, 48, false);
-            load(5, None, 0, 25, true);
-            load(6, None, 0, 12, false);
-            let jobs = Arc::new((AtomicUsize::new(usize::MAX), AtomicUsize::new(0), Barrier::new(7), Barrier::new(7)));
-            let mut helpers = Vec::new();
-            for _ in 0..6 {
-                let (jobs, stop, fast) = (jobs.clone(), stop.clone(), fast.clone());
-                helpers.push(std::thread::spawn(move || {
-                    keep(&fast);
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority_of(Part::Helper, raised)) };
-                    loop {
-                        jobs.2.wait();
-                        if stop.load(Acquire) {
-                            return;
-                        }
-                        while jobs.0.fetch_sub(1, AcqRel) - 1 < 1000 {
-                            spin(300);
-                            jobs.1.fetch_add(1, AcqRel);
-                        }
-                        jobs.3.wait();
-                    }
-                }));
-            }
-            let lane = std::thread::spawn({
-                let (jobs, stop, fast) = (jobs.clone(), stop.clone(), fast.clone());
-                move || {
-                    keep(&fast);
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority_of(Part::Lane, raised)) };
-                    std::thread::sleep(Duration::from_millis(500));
-                    let mut took: Vec<f64> = Vec::new();
-                    for _ in 0..1200 {
-                        let began = Instant::now();
-                        spin(500);
-                        jobs.0.store(7, Release);
-                        jobs.2.wait();
-                        while jobs.0.fetch_sub(1, AcqRel) - 1 < 1000 {
-                            spin(300);
-                            jobs.1.fetch_add(1, AcqRel);
-                        }
-                        jobs.3.wait();
-                        took.push(began.elapsed().as_secs_f64() * 1e3);
-                        std::thread::sleep(Duration::from_micros(200));
-                    }
-                    stop.store(true, Release);
-                    jobs.2.wait();
-                    took.sort_by(f64::total_cmp);
-                    took
-                }
-            });
-            let took = lane.join().unwrap();
-            helpers.into_iter().for_each(|h| h.join().unwrap());
-            threads.into_iter().for_each(|t| t.join().unwrap());
-            println!(
-                "title free {free}, priorities raised {raised}: mean {:.2} ms, median {:.2}, nine tenths {:.2}, 99 % {:.2}, most {:.2}",
-                took.iter().sum::<f64>() / took.len() as f64,
-                took[took.len() / 2],
-                took[took.len() * 9 / 10],
-                took[took.len() * 99 / 100],
-                took[took.len() - 1]
-            );
-        }
     }
 
     const MB: u32 = 1 << 20;

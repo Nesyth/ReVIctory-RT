@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
 
@@ -63,6 +63,7 @@ param(
     [switch]$NoNvidia,
     [switch]$RayTracing,
     [switch]$Safe,
+    [switch]$Report,
     [hashtable]$More = @{}
 )
 
@@ -152,6 +153,51 @@ function Parse-BenchLog {
         }
     }
     $rows | Format-Table -AutoSize
+
+    if ($Report) {
+        # A machine-readable scorecard and a zip of it with the log, for
+        # attaching to a PR or a bug report.
+        $stats = {
+            param($list)
+            if ($list.Count -eq 0) { return $null }
+            $sorted = @($list | Sort-Object)
+            [PSCustomObject]@{
+                count = $list.Count
+                avg   = [Math]::Round(($list | Measure-Object -Average).Average, 2)
+                min   = [Math]::Round($sorted[0], 2)
+                max   = [Math]::Round($sorted[-1], 2)
+                p95   = [Math]::Round($sorted[[Math]::Min($sorted.Count - 1, [Math]::Floor($sorted.Count * 0.95))], 2)
+            }
+        }
+        $reportSpots = foreach ($s in $spots) {
+            [PSCustomObject]@{
+                spot     = $s.Spot
+                seconds  = $s.DurationS
+                frames   = $s.Frames
+                avg_fps  = $s.AvgFpsEnd
+                fps      = & $stats $s.Fps
+                frame_ms = & $stats $s.FrameMs
+                prep_ms  = & $stats $s.PrepMs
+                draws    = & $stats $s.Draws
+            }
+        }
+        $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'Microsoft Basic' } | Select-Object -First 1)
+        $report = [PSCustomObject]@{
+            generated = (Get-Date).ToString('o')
+            log       = (Resolve-Path -LiteralPath $Path).Path
+            gpu       = if ($gpu) { $gpu.Name } else { $null }
+            driver    = if ($gpu) { $gpu.DriverVersion } else { $null }
+            spots     = @($reportSpots)
+        }
+        $json = [System.IO.Path]::ChangeExtension($Path, '.scorecard.json')
+        $zip = [System.IO.Path]::ChangeExtension($Path, '.scorecard.zip')
+        $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $json -Encoding utf8
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+        Compress-Archive -LiteralPath $json, $Path -DestinationPath $zip
+        Write-Host "Scorecard: $json" -ForegroundColor Green
+        Write-Host "Report zip: $zip" -ForegroundColor Green
+    }
 }
 
 if ($ListGpus) {

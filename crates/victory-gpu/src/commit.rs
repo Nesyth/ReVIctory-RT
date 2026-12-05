@@ -182,10 +182,24 @@ fn compact_heap() {
         return;
     }
     COMPACTED_AT.store(now.max(1), Relaxed);
+    crate::bigalloc::collect_mimalloc();
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
     // SAFETY: the process heap, which lives as long as the process; the
     // call only walks it under its own lock.
     unsafe { HeapCompact(GetProcessHeap(), 0) };
+}
+
+/// Periodically purges freed `mimalloc` / Windows heap segments (every 30 s)
+/// so freed Rust/title allocations return their committed pages to the OS even
+/// on high-RAM PCs where the emergency commit valve never trips.
+pub(crate) fn compact_heap_periodic() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 30_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    compact_heap();
 }
 
 /// Each sweep while [`pressed`]: `release` lets go of the caches the

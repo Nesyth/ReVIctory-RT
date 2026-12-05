@@ -850,8 +850,10 @@ dependencies = [
  "clap",
  "memchr",
  "tempfile",
+ "thiserror",
  "tracing",
  "victory-core",
+ "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
@@ -920,6 +922,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
@@ -942,6 +945,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-pe",
+ "windows",
  "windows-sys",
 ]
 
@@ -983,7 +987,6 @@ dependencies = [
  "tracing",
  "victory-gpu",
  "windows",
- "windows-sys",
 ]
 
 [[package]]

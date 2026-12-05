@@ -605,7 +605,7 @@ fn plan_steps(
     if let Some(fills) = fills.filter(|_| part_index == 0) {
         for (step, what) in steps.iter().enumerate() {
             match what {
-                Step::Copy(..) | Step::Placed(..) | Step::Run(..) => fills.over = true,
+                Step::Copy(..) | Step::Placed(..) => fills.over = true,
                 &Step::Fill(dst, src, len, _) if !fills.over => {
                     fills.found.push((EarlyFill { list_id, mark, step, src, len }, dst));
                 }
@@ -990,7 +990,7 @@ impl TurnPrep {
                     prep: list.prep(),
                     id: list.id(),
                     mark: steps_mark(&deferred.copies),
-                    writes_title: deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..) | Step::Run(..))),
+                    writes_title: deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..))),
                     front,
                 }
             })

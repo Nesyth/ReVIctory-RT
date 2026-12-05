@@ -201,7 +201,7 @@ fn seeds() -> [[u32; 4]; 64] {
 }
 
 fn tail(parts: &mut [[u32; 4]; 64], bytes: &[u8]) {
-    for (thread, chunk) in bytes.chunks_exact(16).enumerate() {
+    for (thread, chunk) in bytes.as_chunks::<16>().0.iter().enumerate() {
         let with = std::array::from_fn(|i| u32::from_le_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]));
         step(&mut parts[thread], with);
     }
@@ -220,8 +220,7 @@ fn hash_plain(bytes: &[u8]) -> u32 {
 fn hash_avx2(bytes: &[u8]) -> u32 {
     use std::arch::x86_64::*;
     let mut parts = seeds();
-    let rows = bytes.chunks_exact(1024);
-    let rest = rows.remainder();
+    let (rows, rest) = bytes.as_chunks::<1024>();
     let mul = _mm256_setr_epi32(
         MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32, MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
     );
@@ -301,32 +300,5 @@ mod tests {
         // Fetched whole: no more fetches than without the check.
         assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], true), (5, 1));
         assert_eq!(landed(&four, &[(0, 2), (1, 2), (2, 2), (3, 2)], false), (5, 1));
-    }
-
-    /// What the hash costs (ignored: a measurement): pieces that just came
-    /// down, hashed alone, compared with what the CPU's side holds (as the
-    /// merge begins), and both.
-    #[test]
-    #[ignore]
-    fn hash_costs() {
-        let (bytes, held) = (vec![0x5Au8; 96 << 20], vec![0x5Au8; 96 << 20]);
-        let pieces = || bytes.chunks(64 << 10).zip(held.chunks(64 << 10));
-        let compare = |a: &[u8], b: &[u8]| a.chunks(4096).zip(b.chunks(4096)).filter(|(a, b)| a != b).count() as u32;
-        for _ in 0..5 {
-            let mut all = 0u32;
-            let mut time = |f: &dyn Fn(&[u8], &[u8]) -> u32| {
-                let t = std::time::Instant::now();
-                for (a, b) in pieces() {
-                    all ^= f(a, b);
-                }
-                t.elapsed().as_secs_f64() * 1e3
-            };
-            let (hashed, compared, both) = (
-                time(&|a, _| hash(a)),
-                time(&compare),
-                time(&|a, b| hash(a) ^ compare(a, b)),
-            );
-            println!("96 MB: hashed {hashed:.2} ms, compared {compared:.2} ms, both {both:.2} ms ({all:#x})");
-        }
     }
 }

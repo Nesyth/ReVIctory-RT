@@ -21,6 +21,12 @@ pub const DEFAULT_GAMERTAG: &str = "Player";
 /// Folder under `<data>/<TitleId>/` holding custom save profiles.
 pub const PROFILES_SUBDIR: &str = "save-profiles";
 
+/// Folder under `<data>/<TitleId>/` holding the saves backups.
+pub const SAVE_BACKUPS_SUBDIR: &str = "saves-backup";
+
+/// How many backups of one profile's saves are kept; older ones go first.
+pub const SAVE_BACKUPS_KEPT: usize = 10;
+
 /// Maximum allowed profile name length (fits cleanly on GTA VI's title bar).
 pub const MAX_NAME_LEN: usize = 24;
 
@@ -165,6 +171,104 @@ pub fn saves_dir_for(title_data_dir: &Path, profile: &str) -> PathBuf {
         Ok(clean) => title_data_dir.join(PROFILES_SUBDIR).join(clean),
         Err(_) => title_data_dir.join("saves"),
     }
+}
+
+/// The folder a profile's backups live in: the display name, made a safe
+/// folder name (the same rule as custom profiles).
+fn backup_folder(profile: &str) -> String {
+    if is_default_name(profile) {
+        return DEFAULT_NAME.to_owned();
+    }
+    validate_name(profile).unwrap_or_else(|_| DEFAULT_NAME.to_owned())
+}
+
+/// Whether `dir` holds at least one regular file, at any depth (without
+/// following symlinks or directory junctions).
+fn has_files(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if ty.is_dir() {
+                stack.push(entry.path());
+            } else if ty.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Removes the oldest completed backups under `root`, keeping `keep` of them.
+/// Hidden staging directories (prefixed with `.`) are ignored.
+fn prune_backups(root: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|ty| ty.is_dir())
+                && !entry.file_name().to_string_lossy().starts_with('.')
+        })
+        .map(|entry| entry.path())
+        .collect();
+    dirs.sort();
+    if dirs.len() > keep {
+        for old in &dirs[..dirs.len() - keep] {
+            if let Err(error) = std::fs::remove_dir_all(old) {
+                tracing::warn!(%error, path = %old.display(), "could not prune old save backup");
+            }
+        }
+    }
+}
+
+/// Copies the profile's saves into
+/// `<title>/saves-backup/<profile>/<stamp_ms>/` before a run and keeps the
+/// newest [`SAVE_BACKUPS_KEPT`]. Returns the backup made, or `None` when the
+/// profile has no saves yet (nothing to lose). `stamp_ms` names the backup
+/// (Unix milliseconds, zero-padded so names sort in time order).
+pub fn backup_saves_at(
+    title_data_dir: &Path,
+    profile: &str,
+    stamp_ms: u64,
+) -> std::io::Result<Option<PathBuf>> {
+    let saves = saves_dir_for(title_data_dir, profile);
+    if !has_files(&saves) {
+        return Ok(None);
+    }
+    let root = title_data_dir
+        .join(SAVE_BACKUPS_SUBDIR)
+        .join(backup_folder(profile));
+    let dest = root.join(format!("{stamp_ms:013}"));
+    // Stage into a hidden sibling directory and publish via rename so an
+    // interrupted or failed copy never leaves a partial backup counted toward
+    // SAVE_BACKUPS_KEPT.
+    let staging = root.join(format!(".tmp-{stamp_ms:013}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(error) = copy_dir_recursive(&saves, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    prune_backups(&root, SAVE_BACKUPS_KEPT);
+    Ok(Some(dest))
+}
+
+/// [`backup_saves_at`] with the current time.
+pub fn backup_saves(title_data_dir: &Path, profile: &str) -> std::io::Result<Option<PathBuf>> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    backup_saves_at(title_data_dir, profile, stamp)
 }
 
 /// Lists all save profiles under `title_data_dir`, with `"Default"` always
@@ -540,5 +644,87 @@ mod tests {
         // Fallback scan when no game exe is provided
         std::fs::create_dir_all(data.join("7952987A/saves")).unwrap();
         assert_eq!(resolve_title_data_dir(&data, None), Some(data.join("7952987A")));
+    }
+}
+
+#[cfg(test)]
+mod save_backup_tests {
+    use super::*;
+
+    fn title_dir_with_save(tmp: &Path) -> PathBuf {
+        let title = tmp.join("7952987A");
+        let save = title.join("saves/0009000000000001/scid/slot1/save.dat");
+        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::fs::write(&save, b"progress").unwrap();
+        title
+    }
+
+    #[test]
+    fn a_run_backs_the_saves_up_and_keeps_the_newest_ten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = title_dir_with_save(tmp.path());
+        for stamp in 1..=12u64 {
+            let made = backup_saves_at(&title, "", stamp).unwrap().expect("a backup");
+            assert_eq!(made, title.join("saves-backup/Default").join(format!("{stamp:013}")));
+        }
+        let root = title.join("saves-backup/Default");
+        let mut kept: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        kept.sort();
+        assert_eq!(kept.len(), SAVE_BACKUPS_KEPT);
+        assert_eq!(kept.first().unwrap(), &format!("{:013}", 3));
+        assert_eq!(kept.last().unwrap(), &format!("{:013}", 12));
+        let copied = root
+            .join(format!("{:013}", 12))
+            .join("0009000000000001/scid/slot1/save.dat");
+        assert_eq!(std::fs::read(copied).unwrap(), b"progress");
+    }
+
+    #[test]
+    fn a_profile_without_saves_makes_no_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = tmp.path().join("7952987A");
+        assert!(backup_saves_at(&title, "", 1).unwrap().is_none());
+        assert!(!title.join("saves-backup").exists());
+    }
+
+    #[test]
+    fn a_custom_profile_backs_up_its_own_saves_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = title_dir_with_save(tmp.path());
+        let custom = title.join("save-profiles/Alice/0009000000000001/scid/slot1/save.dat");
+        std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        std::fs::write(&custom, b"alice").unwrap();
+        let made = backup_saves_at(&title, "Alice", 7).unwrap().expect("a backup");
+        assert_eq!(made, title.join("saves-backup/Alice").join(format!("{:013}", 7)));
+        assert!(!title.join("saves-backup/Default").exists());
+    }
+
+    #[test]
+    fn staging_dirs_are_not_counted_toward_retention_and_do_not_linger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = title_dir_with_save(tmp.path());
+        let root = title.join("saves-backup/Default");
+        std::fs::create_dir_all(root.join(".tmp-stale")).unwrap();
+
+        for stamp in 1..=(SAVE_BACKUPS_KEPT as u64) {
+            backup_saves_at(&title, "", stamp).unwrap().expect("a backup");
+        }
+
+        let mut completed: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        completed.sort();
+        assert_eq!(completed.len(), SAVE_BACKUPS_KEPT);
+        assert_eq!(completed.first().unwrap(), &format!("{:013}", 1));
+        assert!(root.join(".tmp-stale").is_dir());
     }
 }

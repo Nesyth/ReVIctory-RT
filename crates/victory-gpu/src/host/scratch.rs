@@ -84,8 +84,8 @@ pub(super) const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 pub(super) const SCRATCH_FIRST: u64 = 256 << 10;
-pub(super) const SPARE_MOST: u64 = 64 << 20;
-pub(super) const SPARE_KEPT: u64 = 256 << 20;
+pub(super) const SPARE_MOST: u64 = 32 << 20;
+pub(super) const SPARE_KEPT: u64 = 128 << 20;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -229,8 +229,8 @@ pub(super) fn trim_spare_chunks() {
 pub(super) static SHARED_RESIDENT_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 pub(super) const SHARED_SPARE_MIN_BUCKET: u64 = 64 << 10;
 pub(super) const SHARED_SPARE_MAX_ONE: u64 = 8 << 20;
-pub(super) const SHARED_SPARE_MOST: u64 = 128 << 20;
-pub(super) const SHARED_SPARE_MOST_LIMITED: u64 = 64 << 20;
+pub(super) const SHARED_SPARE_MOST: u64 = 96 << 20;
+pub(super) const SHARED_SPARE_MOST_LIMITED: u64 = 32 << 20;
 
 pub(super) fn shared_spare_limit(limited: bool) -> u64 {
     if limited { SHARED_SPARE_MOST_LIMITED } else { SHARED_SPARE_MOST }
@@ -275,8 +275,8 @@ pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u6
 /// (`Host::later_shared_buffer`).
 pub(super) static LIST_UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [Mutex::new(Spare::new()), Mutex::new(Spare::new())];
 pub(super) const LIST_UPLOAD_MAX_ONE: u64 = 4 << 20;
-pub(super) const LIST_UPLOAD_MOST: u64 = 64 << 20;
-pub(super) const LIST_UPLOAD_MOST_LIMITED: u64 = 32 << 20;
+pub(super) const LIST_UPLOAD_MOST: u64 = 32 << 20;
+pub(super) const LIST_UPLOAD_MOST_LIMITED: u64 = 16 << 20;
 
 pub(super) fn list_upload_limit(limited: bool) -> u64 {
     if limited { LIST_UPLOAD_MOST_LIMITED } else { LIST_UPLOAD_MOST }

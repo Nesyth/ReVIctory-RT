@@ -108,7 +108,7 @@ fn render(host: &Host, (width, height): (u32, u32), passes: &mut [Pass<'_>]) -> 
         let rows = std::slice::from_raw_parts(mapped.cast::<u8>(), (pitch * height) as usize);
         let mut rgb = Vec::with_capacity((width * height * 3) as usize);
         for y in 0..height as usize {
-            for p in rows[y * pitch as usize..][..width as usize * 4].chunks_exact(4) {
+            for p in rows[y * pitch as usize..][..width as usize * 4].as_chunks::<4>().0 {
                 rgb.extend_from_slice(&p[..3]);
             }
         }
@@ -183,11 +183,13 @@ fn every_tab_is_drawn_and_written() {
         (5_412, Some(0.0)),
     );
     super::feed::publish(
-        "Streaming",
+        "Title streaming (VICTORY_TITLE_STREAM_PROBE)",
         vec![
-            ("Title frames".into(), "31.2 a second".into()),
-            ("Texture level pool".into(), "1840 MB in use of 2048 MB".into()),
-            ("Batch ring".into(), "9.4 begun/s, at most 14 in flight".into()),
+            ("Title frames".into(), "49.2 a second".into()),
+            ("Texture level pool".into(), "2636 MB in use (most 2754, peak 4076) of 6236 MB".into()),
+            ("Batch ring".into(), "14.2 begun/s, 14.0 retired/s, at most 3 in flight, 21 MB in flight or reserved".into()),
+            ("Job lists".into(), "3.2 waiting (most 21), 0.5 issued (most 21), 1.1 to let go, at least 59 free of 64".into()),
+            ("First list".into(), "due yet held at 0% of looks (0 frames), not due yet at 60%".into()),
         ],
     );
     let (width, height) = (1920, 1080);

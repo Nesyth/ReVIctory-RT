@@ -385,12 +385,6 @@ impl Notes {
         self.shard_mut(page).note(page, parts, now)
     }
 
-    /// See [`Shard::parts_since`].
-    #[allow(dead_code)]
-    fn parts_since(&self, page: usize, taken: u64) -> u16 {
-        self.read(shard_of(page)).parts_since(page, taken)
-    }
-
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
@@ -1456,6 +1450,10 @@ fn ask_once_held(ranges: &[(usize, usize)]) {
         ahead.extend(a);
         written.extend(w);
     }
+    commit_ahead_written(written, ahead);
+}
+
+fn commit_ahead_written(written: Vec<(usize, u16)>, ahead: Vec<(usize, usize)>) {
     note_hot(&written);
     if port_journal() {
         let now = note_shared(&written);
@@ -1507,23 +1505,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             ahead.push((first, last));
         }
     }
-    note_hot(&written);
-    if port_journal() {
-        let now = note_shared(&written);
-        let mut j = journal_mut();
-        j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
-        j.ahead.set(ahead);
-        return;
-    }
-    let mut j = journal_mut();
-    let now = next_asking();
-    j.ahead_asked = now;
-    for (page, parts) in written {
-        j.notes.note(page, parts, now);
-    }
-    j.kept = !ahead.is_empty();
-    j.ahead.set(ahead);
+    commit_ahead_written(written, ahead);
 }
 
 /// Like [`ask_run`], also asking singleton pieces so [`ask_once`] completes
@@ -3536,15 +3518,6 @@ impl Blocks {
         }
     }
 
-    /// How many of blocks `[first, last)` are there, a word of 64 at a time.
-    #[allow(dead_code)]
-    fn count_in(&self, first: usize, last: usize) -> usize {
-        if first >= last {
-            return 0;
-        }
-        (first / 64..=(last - 1) / 64).map(|word| (self.word(word) & in_word(word * 64, first, last)).count_ones() as usize).sum()
-    }
-
     /// How many of blocks `[first, last)` are in `self` OR `other`, a word of 64 at a time.
     fn count_union_in(&self, other: &Blocks, first: usize, last: usize) -> usize {
         if first >= last {
@@ -4511,20 +4484,10 @@ fn cover(g: &Guards, from: usize, to: usize, claims: Option<&mut Claims>) -> boo
 /// through its own, so that a write through this one faults too. It is not
 /// noted clean: the copies of title memory at this view have not taken the
 /// page ([`guard`] tells such a block as written, then notes it clean).
-/// One that is clean stays so: had the page been written since its copies
-/// took it, [`open`] would have opened it. Whether it is read-only now.
-#[allow(dead_code)]
-fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
-    protect_alias_was(g, block, claims).0
-}
-
-/// [`protect_alias`], and whether the block was read-only already (or a page
-/// of the runtime's table, which faults), as found once its claim is held:
-/// if not, what came through it until now was not seen, and the table pages
-/// it shows are to be taken as written ([`guard_soft_aliases`]). (Looked at
-/// before the claim, a fault could open the block between the look and the
-/// claim: the block was made read-only again with nothing told of what was
-/// written through it meanwhile.)
+/// Returns whether it is read-only now, and whether the block was read-only
+/// already (or a page of the runtime's table, which faults), as found once its
+/// claim is held: if not, what came through it until now was not seen, and the
+/// table pages it shows are to be taken as written ([`guard_soft_aliases`]).
 fn protect_alias_was(g: &Guards, block: usize, claims: Option<&mut Claims>) -> (bool, bool) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if let Some(claims) = claims

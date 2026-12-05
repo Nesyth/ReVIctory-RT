@@ -343,7 +343,7 @@ unsafe fn apply_asked_inner(base: usize, size: usize, patch_entries: bool) {
     let count = |done: &[Patched]| done.iter().filter(|d| **d == Patched::Done).count();
     if let Ok(spec) = std::env::var("VICTORY_TITLE_CBV_ALIGN") {
         match parse_align(&spec) {
-            None => eprintln!("VIctory: VICTORY_TITLE_CBV_ALIGN={spec}: expected 256 (or views), all, or 0"),
+            None => tracing::warn!(spec, "VICTORY_TITLE_CBV_ALIGN: expected 256 (or views), all, or 0"),
             Some(Align::Off) => {}
             Some(align) => {
                 // SAFETY: as the caller says.
@@ -355,33 +355,29 @@ unsafe fn apply_asked_inner(base: usize, size: usize, patch_entries: bool) {
                     Vec::new()
                 };
                 let (v, e) = (count(&views), count(&entries));
-                println!(
-                    "constant ring: constant buffers on {CBV_ALIGN} bytes: {v} of {} per-draw places{}",
-                    VIEWS.len(),
-                    if align == Align::All && patch_entries {
-                        format!(", {e} of {} allocation entries", ENTRIES.len())
-                    } else if align == Align::All {
-                        ", allocation entries owned by surgical recomp".to_string()
-                    } else {
-                        String::new()
-                    }
+                tracing::info!(
+                    views = v,
+                    views_total = VIEWS.len(),
+                    entries = e,
+                    entries_total = ENTRIES.len(),
+                    ?align,
+                    patch_entries,
+                    "constant ring: the title's constant buffers on {CBV_ALIGN} bytes (VICTORY_TITLE_CBV_ALIGN)"
                 );
-                tracing::info!(views = v, entries = e, ?align, patch_entries, "constant ring: the title's constant buffers on 256 bytes (VICTORY_TITLE_CBV_ALIGN)");
             }
         }
     }
     if let Ok(spec) = std::env::var("VICTORY_TITLE_RING_PAGES") {
         match parse_pages(&spec) {
-            None => eprintln!("VIctory: VICTORY_TITLE_RING_PAGES={spec}: expected 32 to 256 pages of 256 KiB"),
+            None => tracing::warn!(spec, "VICTORY_TITLE_RING_PAGES: expected 32 to 256 pages of 256 KiB"),
             Some(pages) => {
                 // SAFETY: as the caller says.
                 let done = unsafe { apply_immediates(base, size, std::slice::from_ref(&PAGES), pages, "constant ring page count") };
                 let mib = pages / 4;
                 if count(&done) == 1 {
-                    println!("constant ring: {pages} pages of 256 KiB ({mib} MiB, the title's own 8 MiB)");
-                    tracing::info!(pages, mib, "constant ring: the title's ring made bigger (VICTORY_TITLE_RING_PAGES)");
+                    tracing::info!(pages, mib, "constant ring: {pages} pages of 256 KiB ({mib} MiB, vs title's own 8 MiB; VICTORY_TITLE_RING_PAGES)");
                 } else {
-                    println!("constant ring: page count not patched (another build of the title?)");
+                    tracing::warn!("constant ring: page count not patched (another build of the title?)");
                 }
             }
         }

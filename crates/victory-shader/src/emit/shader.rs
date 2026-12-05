@@ -350,6 +350,10 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// The shared memory the title's header gives, in dwords: what
+    /// [`crate::emit::lower::lds_bounds_on`] bounds accesses by, before the
+    /// lowering adds its own dwords (exchanges, counters) on top.
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -417,6 +421,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,

@@ -259,11 +259,6 @@ pub struct ClothingCatalog {
     pub categories: Vec<String>,
 }
 
-/// Fallback cheat vehicle hashes (used if the live vehicle metadata store has
-/// not finished loading yet).
-pub const CHEAT_VEHICLES: [(u8, &str); 8] =
-    [(7, "Cheat #7"), (8, "Cheat #8"), (9, "Cheat #9"), (10, "Cheat #10"), (11, "Cheat #11"), (13, "Cheat #13"), (14, "Cheat #14"), (15, "Cheat #15")];
-
 impl Cheat {
     /// Each kind of cheat once (parameterized variants carry default values).
     pub const ALL: [Cheat; 21] = [

@@ -234,6 +234,12 @@ impl<'a> Lower<'a> {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    let f = if self.s.pixel && matches!(e.target, Target::Color(_)) {
+                        let f = self.scrub_nan(f);
+                        self.clamp_hdr(f)
+                    } else {
+                        f
+                    };
                     (".f32", f)
                 }
                 _ => (".i32", x),

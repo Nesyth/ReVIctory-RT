@@ -110,18 +110,24 @@ unsafe fn critical_section_lock_inner(
 ) {
     // SAFETY: caller ensures `lock` and `tid_slot` are valid for the title.
     let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
+    // SAFETY: caller ensures `lock` points to a valid 8-byte aligned critical-section state word.
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
     let mut state = state_atomic.load(Relaxed);
 
+    // SAFETY: caller ensures `tid_slot` points to this thread's valid TLS TID slot.
     let mut tid = unsafe { tid_slot.read() };
     if tid == u32::MAX {
+        // SAFETY: `init_tid` is the title's valid lazy TLS TID initializer.
         tid = unsafe { init_tid() };
+        // SAFETY: `tid_slot` is writable for the current thread.
         unsafe { tid_slot.write(tid) };
     }
 
     // Reentrant fast path: current thread already owns the lock.
     if (state >> 32) as u32 == tid {
+        // SAFETY: `lock + 0x10` is the recursion-depth `u32` field in the title critical section.
         let depth = unsafe { lock.add(0x10) as *mut u32 };
+        // SAFETY: current thread owns `lock`, granting exclusive access to `depth`.
         unsafe { depth.write(depth.read().wrapping_add(1)) };
         return;
     }
@@ -134,6 +140,7 @@ unsafe fn critical_section_lock_inner(
         loop {
             if state == UNLOCKED_STATE
                 && state_atomic.compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed).is_ok() {
+                    // SAFETY: CAS succeeded, granting this thread exclusive ownership of `lock` and its depth field at `+0x10`.
                     unsafe { (lock.add(0x10) as *mut u32).write(1) };
                     return;
                 }
@@ -152,6 +159,7 @@ unsafe fn critical_section_lock_inner(
         if state == UNLOCKED_STATE {
             match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
                 Ok(_) => {
+                    // SAFETY: CAS succeeded, granting this thread exclusive ownership of `lock` and its depth field at `+0x10`.
                     unsafe { (lock.add(0x10) as *mut u32).write(1) };
                     return;
                 }
@@ -161,6 +169,7 @@ unsafe fn critical_section_lock_inner(
                 }
             }
         }
+        // SAFETY: `slow_wait` is the title's valid contention wait helper and `lock` is a valid critical section.
         if unsafe { slow_wait(lock, tid, state) } != 0 {
             return;
         }
@@ -301,6 +310,7 @@ pub extern "win64" fn recomp_mark_streaming_bit(base_id: u32, packed: u32) {
 }
 
 pub extern "win64" fn recomp_mark_streaming_bit_raw(mgr: *const u8, id: u32) {
+    // SAFETY: caller passes a valid streaming manager pointer matching the title's `+0x4f1e6b0` ABI.
     unsafe { mark_streaming_bit_raw_inner(mgr, id) };
 }
 
@@ -411,6 +421,7 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
+        // SAFETY: caller guarantees `base..base + size` is the mapped title image and `pool` is valid for detours.
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
@@ -457,6 +468,7 @@ mod tests {
     unsafe extern "win64" fn fake_slow_wait(lock: *mut u8, tid: u32, _state: u64) -> u8 {
         WAIT_CALLS.fetch_add(1, Relaxed);
         // Simulate acquiring the lock inside the OS wait helper.
+        // SAFETY: test caller passes an 8-byte aligned 40-byte `lock` buffer covering offsets `0x00` and `0x10`.
         unsafe {
             (&*(lock as *const AtomicU64)).store(((tid as u64) << 32) | 1, Release);
             (lock.add(0x10) as *mut u32).write(1);
@@ -472,6 +484,8 @@ mod tests {
         let mut lock_words = [0u64; 5];
         let lock = lock_words.as_mut_ptr() as *mut u8;
         let mut tid_slot: u32 = u32::MAX;
+        // SAFETY: `lock_words` is 40 bytes and 8-byte aligned, covering offsets `0x00`, `0x10`, and `0x1c`,
+        // and `tid_slot` is a valid local `u32` passed to `critical_section_lock_inner`.
         unsafe {
             (lock as *mut u64).write(UNLOCKED_STATE);
             (lock.add(0x1c) as *mut u32).write(4);
@@ -504,6 +518,7 @@ mod tests {
         let mut rings = vec![0u8; 2 * MPMC_RING_STRIDE];
         // Ring 0 has one ready item at slot 0: head=1, tail=0, seq[0]=1, val[0]=0x1234_5678.
         // Ring 1 is empty: head=5, tail=5.
+        // SAFETY: `rings` holds 2 full `MPMC_RING_STRIDE` rings and `pool_words` is 32 bytes aligned for pool metadata.
         unsafe {
             let r0 = rings.as_mut_ptr();
             (r0 as *mut u32).write(1); // head
@@ -538,6 +553,7 @@ mod tests {
 
         // Pick idx = 503 * 37 + 19 = 18630 -> q = 37, rem = 19, word = 1, bit = 5.
         let idx: u32 = 503 * 37 + 19;
+        // SAFETY: `mgr`, `bitset`, and `sentinel_buf` are sized to cover all written and queried offsets for `idx` and sentinel.
         unsafe {
             (mgr.as_mut_ptr().add(19 * 160 + 0x58) as *mut *mut u32).write(bitset.as_mut_ptr());
             (mgr.as_mut_ptr().add(0x7678) as *mut *mut u8).write(sentinel_buf.as_mut_ptr());
@@ -572,6 +588,7 @@ mod tests {
         let vals = [item0.as_mut_ptr(), item1.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()];
         let mut q_words = [0u64; 10];
         let q = q_words.as_mut_ptr() as *mut u8;
+        // SAFETY: `q_words` (80 bytes, 8-byte aligned), `seqs`, `vals`, and `item0`/`item1` satisfy all offsets read/written by `mpmc_drain_queue_inner`.
         unsafe {
             (q.add(0x28) as *mut u32).write(4); // cap
             (q.add(0x2c) as *mut u32).write(0); // tail

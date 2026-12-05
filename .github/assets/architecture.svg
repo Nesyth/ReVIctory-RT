@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 318" width="880" height="318" role="img" aria-label="ReVIctory Architecture Pipeline">
+  <defs>
+    <linearGradient id="bgA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="100%" stop-color="#11141c"/>
+    </linearGradient>
+    <linearGradient id="topA" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4b5875"/>
+    </marker>
+  </defs>
+
+  <rect width="880" height="318" rx="12" fill="url(#bgA)"/>
+  <rect x="0.75" y="0.75" width="878.5" height="316.5" rx="11.25" fill="none" stroke="#232938" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="3" rx="1.5" fill="url(#topA)"/>
+
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <text x="24" y="32" fill="#eef1f6" font-size="15" font-weight="700">Runtime Architecture · How ReVIctory Translates a Title to Windows</text>
+    <text x="856" y="32" fill="#7c8696" font-size="11" font-weight="600" text-anchor="end">NATIVE x64 PROCESS</text>
+    <line x1="24" y1="44" x2="856" y2="44" stroke="#1e2432"/>
+
+    <!-- Column 1: Input & Load -->
+    <rect x="24" y="60" width="184" height="196" rx="8" fill="#121620" stroke="#293246"/>
+    <text x="38" y="80" fill="#38bdf8" font-size="10.5" font-weight="700" letter-spacing="0.6">1 · LAUNCH &amp; LOAD</text>
+    <rect x="36" y="92" width="160" height="44" rx="6" fill="#0d1018" stroke="#1f2737"/>
+    <text x="46" y="110" fill="#eef1f6" font-size="11.5" font-weight="700">apps/victory</text>
+    <text x="46" y="126" fill="#8b95a7" font-size="10">Launcher · CLI · Warmers</text>
+
+    <rect x="36" y="144" width="160" height="48" rx="6" fill="#0d1018" stroke="#1f2737"/>
+    <text x="46" y="162" fill="#eef1f6" font-size="11.5" font-weight="700">victory-loader</text>
+    <text x="46" y="178" fill="#8b95a7" font-size="10">PE map · byte-checked</text>
+    <text x="46" y="188" fill="#7c8696" font-size="9.5">patches · UI/UW · PS5 pad</text>
+
+    <rect x="36" y="200" width="160" height="46" rx="6" fill="#0d1018" stroke="#1f2737"/>
+    <text x="46" y="218" fill="#eef1f6" font-size="11.5" font-weight="700">victory-recomp</text>
+    <text x="46" y="234" fill="#8b95a7" font-size="10">30+ hot fns · AVX2/512</text>
+
+    <!-- Arrows Col 1 -> Col 2 -->
+    <line x1="208" y1="120" x2="238" y2="120" stroke="#4b5875" stroke-width="1.6" marker-end="url(#arrow)"/>
+    <line x1="208" y1="210" x2="238" y2="210" stroke="#4b5875" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+    <!-- Column 2: Translation Core -->
+    <rect x="242" y="60" width="380" height="196" rx="8" fill="#121620" stroke="#362c1e"/>
+    <text x="256" y="80" fill="#fbbf24" font-size="10.5" font-weight="700" letter-spacing="0.6">2 · CONSOLE RUNTIME &amp; GPU TRANSLATION</text>
+
+    <!-- Shader Compiler -->
+    <rect x="254" y="92" width="172" height="72" rx="6" fill="#0d1018" stroke="#252c3e"/>
+    <text x="264" y="110" fill="#eef1f6" font-size="11.5" font-weight="700">victory-shader + dxil</text>
+    <text x="264" y="126" fill="#aeb7c6" font-size="10">RDNA 2 → DXIL (SM 6.6)</text>
+    <text x="264" y="140" fill="#7c8696" font-size="9.5">Wave64 AMD · Wave32 NV</text>
+    <text x="264" y="153" fill="#7c8696" font-size="9.5">FP16 · CSE · Packed cache</text>
+
+    <!-- GPU Backend -->
+    <rect x="436" y="92" width="174" height="72" rx="6" fill="#0d1018" stroke="#252c3e"/>
+    <text x="446" y="110" fill="#eef1f6" font-size="11.5" font-weight="700">victory-gpu</text>
+    <text x="446" y="126" fill="#aeb7c6" font-size="10">D3D12.X → PC D3D12</text>
+    <text x="446" y="140" fill="#7c8696" font-size="9.5">12-thread thin + split lists</text>
+    <text x="446" y="153" fill="#7c8696" font-size="9.5">VRAM tiers · FSR/DLSS · F1</text>
+
+    <!-- HLE -->
+    <rect x="254" y="174" width="356" height="72" rx="6" fill="#0d1018" stroke="#252c3e"/>
+    <text x="264" y="192" fill="#eef1f6" font-size="11.5" font-weight="700">victory-hle  (Xbox OS, Memory, Storage, Audio &amp; Input)</text>
+    <text x="264" y="209" fill="#aeb7c6" font-size="10">Soft page table · &lt;4 GiB heap guard · DirectStorage + BCPack</text>
+    <text x="264" y="224" fill="#7c8696" font-size="9.5">Async Opus (4T) &amp; reverb DSP (2T) · XInput + Sony HID · Save profiles</text>
+    <text x="264" y="237" fill="#7c8696" font-size="9.5">Offline Xbox Live · Threading &amp; synchronization primitives</text>
+
+    <!-- Arrows Col 2 -> Col 3 -->
+    <line x1="622" y1="128" x2="652" y2="128" stroke="#4b5875" stroke-width="1.6" marker-end="url(#arrow)"/>
+    <line x1="622" y1="210" x2="652" y2="210" stroke="#4b5875" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+    <!-- Column 3: Host Windows Outputs -->
+    <rect x="656" y="60" width="200" height="196" rx="8" fill="#121620" stroke="#1f3126"/>
+    <text x="670" y="80" fill="#4ade80" font-size="10.5" font-weight="700" letter-spacing="0.6">3 · NATIVE WINDOWS PC</text>
+
+    <rect x="668" y="92" width="176" height="46" rx="6" fill="#0d1018" stroke="#1f2737"/>
+    <text x="678" y="110" fill="#eef1f6" font-size="11.5" font-weight="700">Direct3D 12 + Agility</text>
+    <text x="678" y="126" fill="#8b95a7" font-size="10">Delay-loaded · ALLOW_TEARING</text>
+
+    <rect x="668" y="146" width="176" height="46" rx="6" fill="#0d1018" stroke="#1f2737"/>
+    <text x="678" y="164" fill="#eef1f6" font-size="11.5" font-weight="700">FSR 4 &amp; DLSS MFG</text>
+    <text x="678" y="180" fill="#8b95a7" font-size="10">Bundled FFX 2.4 + Streamline</text>
+
+    <rect x="668" y="200" width="176" height="46" rx="6" fill="#0d1018" stroke="#1f2737"/>
+    <text x="678" y="218" fill="#eef1f6" font-size="11.5" font-weight="700">WASAPI · XInput · HID</text>
+    <text x="678" y="234" fill="#8b95a7" font-size="10">Audio · Triggers · Haptics</text>
+
+    <!-- Bottom Diagnostics Strip -->
+    <rect x="24" y="268" width="832" height="36" rx="6" fill="#10131b" stroke="#1e2432"/>
+    <text x="38" y="290" fill="#94a3b8" font-size="11" font-weight="600">OFFLINE DIAGNOSTICS:</text>
+    <text x="184" y="290" fill="#dce3ee" font-size="11">victory-replay</text>
+    <text x="274" y="290" fill="#7c8696" font-size="11">(frame capture replay &amp; pixel divergence)  ·</text>
+    <text x="518" y="290" fill="#dce3ee" font-size="11">victory-formats / pe / pipeline</text>
+    <text x="698" y="290" fill="#7c8696" font-size="11">(RPF9, BCPack, PSO lib)</text>
+  </g>
+</svg>

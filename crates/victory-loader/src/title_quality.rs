@@ -121,7 +121,8 @@ pub fn asked() -> Option<Vec<Store>> {
     match parse(&spec) {
         Ok(stores) => Some(stores),
         Err(why) => {
-            eprintln!("VIctory: VICTORY_TITLE_QUALITY={spec}: {why} (levels: {})", KNOBS.iter().map(|k| k.name).collect::<Vec<_>>().join(", "));
+            let levels = KNOBS.iter().map(|k| k.name).collect::<Vec<_>>().join(", ");
+            tracing::warn!(spec, why, levels, "VICTORY_TITLE_QUALITY: invalid specification");
             None
         }
     }
@@ -293,11 +294,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     let site = format_args!("{:#x}, {:#x}", TITLE.thunk_at, TITLE.apply_at);
     match done {
         Patched::Done => {
-            println!("quality: the title's settings hold {what}");
             tracing::info!(%site, levels = %what, "quality: the title's settings getter and apply at title+site patched to hold the levels asked (VICTORY_TITLE_QUALITY)");
         }
         Patched::Differs => {
-            println!("quality: not patched (another build of the title?)");
             tracing::warn!(%site, "quality: not patched, the title's bytes there are not the ones expected (another build?)");
         }
         Patched::Failed(why) => tracing::warn!(%site, why, "quality: not patched"),

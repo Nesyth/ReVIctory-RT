@@ -119,8 +119,6 @@ mod threading;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
-mod probe_tests;
-#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod typed_half_tests;
@@ -149,9 +147,9 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_native_fp16, host_nvidia, host_settings, legacy_mul_key, mesh_split_on, nvidia_mode,
-    parse_nvidia_mode, quad_guard_key, quad_guard_on, set_host_max_wave, set_host_native_fp16,
-    set_host_nvidia, set_host_rdna, set_thread_max_wave,
+    hdr_clamp_on, host_native_fp16, host_nvidia, host_settings, lds_bounds_on, legacy_mul_key,
+    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
+    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -552,40 +550,6 @@ pub fn native_fp16() -> bool {
 pub fn wave32_relax() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
-}
-
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out.push(fast_math());
-    out.push(u8::from(wave32_relax()));
-    out.push(u8::from(native_fp16()));
-    out.push(u8::from(lower::mesh_split_on()));
-    out.push(u8::from(lower::nvidia_mode()));
-    out
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or

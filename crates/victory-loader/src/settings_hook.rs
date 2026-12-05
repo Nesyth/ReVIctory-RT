@@ -61,11 +61,8 @@ pub const PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
 pub const VTABLE_AT: usize = 0x619_4cc0;
 pub const UPDATE_SLOT: usize = 0x18;
 pub const REQUEST_SLOT: usize = 0x40;
-/// The getter's slot and function (+0x48: `lea rax, [rcx+848h]`).
+/// The getter's slot (+0x48: `lea rax, [rcx+848h]`).
 pub const SETTINGS_OF_SLOT: usize = 0x48;
-pub const SETTINGS_OF_AT: usize = 0x507_3a10;
-/// The manager's global (the manager is `[[+0xaad3ce0] + 8]`).
-pub const MANAGER_AT: usize = 0xaad_3ce0;
 /// The function the update calls with +0x2488 set: applies +0xf40 unless
 /// a deferred apply waits (`SetSystemSettingsAndApply(manager, +0xf40)`),
 /// and the flags.

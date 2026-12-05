@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 264" width="880" height="264" role="img" aria-label="ReVIctory NVIDIA RTX Work in Progress Status">
+  <defs>
+    <linearGradient id="bgN" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="100%" stop-color="#11151a"/>
+    </linearGradient>
+    <linearGradient id="nvStripe" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#76b900"/>
+      <stop offset="65%" stop-color="#84cc16"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <radialGradient id="glowN" cx="12%" cy="0%" r="55%">
+      <stop offset="0%" stop-color="#76b900" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#76b900" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="880" height="264" rx="12" fill="url(#bgN)"/>
+  <rect width="880" height="264" rx="12" fill="url(#glowN)"/>
+  <rect x="0.75" y="0.75" width="878.5" height="262.5" rx="11.25" fill="none" stroke="#232a36" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="3" rx="1.5" fill="url(#nvStripe)"/>
+
+  <!-- Header -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <rect x="24" y="20" width="70" height="22" rx="4" fill="#76b900" fill-opacity="0.20" stroke="#76b900" stroke-opacity="0.65"/>
+    <text x="59" y="35" fill="#bef264" font-size="11" font-weight="700" text-anchor="middle" letter-spacing="0.8">NVIDIA</text>
+    <text x="104" y="36" fill="#eef1f6" font-size="16" font-weight="700">RTX Support (Wave32) · Auto-Detected</text>
+    <rect x="738" y="20" width="118" height="22" rx="11" fill="#f59e0b" fill-opacity="0.16" stroke="#f59e0b" stroke-opacity="0.55"/>
+    <text x="797" y="35" fill="#fbbf24" font-size="10.5" font-weight="700" text-anchor="middle">WORK IN PROGRESS</text>
+    <text x="24" y="56" fill="#8b95a7" font-size="11.5">Measured on GeForce RTX 4070 SUPER (12 GB) · Series X · Workarounds auto-enable on NVIDIA and stay 100% off on AMD</text>
+  </g>
+
+  <line x1="24" y1="68" x2="856" y2="68" stroke="#1e2432" stroke-width="1"/>
+
+  <!-- Top 3 KPI Tiles -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <rect x="24" y="80" width="270" height="74" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="38" y="99" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">CURRENT PERFORMANCE</text>
+    <text x="38" y="126" fill="#fbbf24" font-size="22" font-weight="700">~20 fps</text>
+    <text x="122" y="124" fill="#94a3b8" font-size="11">RTX 4070 SUPER</text>
+    <text x="38" y="144" fill="#7c8696" font-size="10">Diag build · full GPU-timed pass pending</text>
+
+    <rect x="305" y="80" width="270" height="74" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="319" y="99" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">STREAMLINE 2.14.1 BUNDLED</text>
+    <text x="319" y="126" fill="#a3e635" font-size="22" font-weight="700">DLSS + MFG</text>
+    <text x="319" y="144" fill="#7c8696" font-size="10">DLAA / SR (RTX 20+) · 2x/3x/4x FG + Reflex</text>
+
+    <rect x="586" y="80" width="270" height="74" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="600" y="99" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">12 GB VRAM MANAGEMENT</text>
+    <text x="600" y="126" fill="#38bdf8" font-size="22" font-weight="700">~7.8 / 9.5 GB</text>
+    <text x="600" y="144" fill="#7c8696" font-size="10">82–84% budget · ≤8 GB auto Series S</text>
+  </g>
+
+  <!-- 2x1 Detail Strip -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <rect x="24" y="166" width="410" height="80" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="38" cy="184" r="4" fill="#84cc16"/>
+    <text x="49" y="188" fill="#eef1f6" font-size="12" font-weight="700">Wave32 Shader Lowering</text>
+    <text x="38" y="207" fill="#aeb7c6" font-size="11">Deadlock-safe 64-lane widening (SafeSingleWave)</text>
+    <text x="38" y="223" fill="#7c8696" font-size="10.5">Wave32 water volumetric tile rewrite · D3D12 mesh split</text>
+    <text x="38" y="237" fill="#7c8696" font-size="10">Isolated shader cache key (VICTORY_NVIDIA=4)</text>
+
+    <rect x="446" y="166" width="410" height="80" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="460" cy="184" r="4" fill="#84cc16"/>
+    <text x="471" y="188" fill="#eef1f6" font-size="12" font-weight="700">Descriptor &amp; Readback Stability</text>
+    <text x="460" y="207" fill="#aeb7c6" font-size="11">256-byte direct CBVs · 1M-capped descriptor heaps</text>
+    <text x="460" y="223" fill="#7c8696" font-size="10.5">In-order direct readbacks · WC / non-coherent skips</text>
+    <text x="460" y="237" fill="#7c8696" font-size="10">ReBAR windows · FSR 3.1 fallback on non-RTX GPUs</text>
+  </g>
+</svg>

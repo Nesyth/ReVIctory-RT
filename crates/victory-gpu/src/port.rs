@@ -352,8 +352,8 @@ mod tests {
             return;
         }
         const K: usize = 64 << 10;
-        // SAFETY (the whole test): the section, placeholder and views made
-        // here.
+        // SAFETY: operates on the Win32 section, placeholder, and mapped views created
+        // locally in this test, asserting non-null before use and cleaning up before exit.
         unsafe {
             let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
             let section = mem::CreateFileMappingW(

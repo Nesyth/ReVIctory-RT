@@ -331,17 +331,16 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
             // SAFETY: owned by `XAsyncBegin` until `CLEANUP`.
             let ctx = unsafe { &*ctx_ptr };
             let silent = (ctx.options & (ADD_DEFAULT_USER_SILENTLY | ADD_DEFAULT_USER_ALLOWING_UI)) != 0;
-            let title_data = runtime::title().data_dir();
-            if silent || !victory_gpu::overlay::is_enabled() || title_data.is_none() {
+            let Some(title_data) = runtime::title().data_dir().filter(|_| !silent && victory_gpu::overlay::is_enabled()) else {
                 ctx.chosen.store(user() as usize, Ordering::Release);
                 xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>());
                 return S_OK;
-            }
-            let title_data = title_data.unwrap();
+            };
             let block_addr = data.block as usize;
             // Increment Arc refcount for the worker thread.
             // SAFETY: `ctx_ptr` came from `Arc::into_raw`.
             unsafe { Arc::increment_strong_count(ctx_ptr) };
+            // SAFETY: `increment_strong_count` above reserved a strong reference for this `Arc`.
             let worker_ctx = unsafe { Arc::from_raw(ctx_ptr) };
             std::thread::spawn(move || {
                 let active_name = active_user().name.clone();
@@ -434,11 +433,9 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
                 victory_gpu::overlay::picker::cancel();
             }
         }
-        CLEANUP => {
-            if !ctx_ptr.is_null() {
-                // SAFETY: matches `Arc::into_raw` in `add_async`.
-                drop(unsafe { Arc::from_raw(ctx_ptr) });
-            }
+        CLEANUP if !ctx_ptr.is_null() => {
+            // SAFETY: matches `Arc::into_raw` in `add_async`.
+            drop(unsafe { Arc::from_raw(ctx_ptr) });
         }
         _ => {}
     }

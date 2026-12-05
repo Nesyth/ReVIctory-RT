@@ -1389,7 +1389,7 @@ impl<'a> Lower<'a> {
         let verts = self.bvh_triangle_words(first_all, kind);
         let c = self.cur;
         let mut p = Vec::with_capacity(3);
-        for v in verts.chunks_exact(3) {
+        for v in verts.as_chunks::<3>().0 {
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

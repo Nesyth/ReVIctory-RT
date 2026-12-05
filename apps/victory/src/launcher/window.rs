@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::agility::{self, PromptChoice};
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, THREAD_PROFILES, extra, logical_cpus,
+    CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
     thread_counts, threads_for,
 };
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
@@ -56,6 +56,23 @@ const AGILITY_CHECK: u32 = WM_APP + 2;
 /// Background D3D12 Agility SDK download & extraction finished.
 const AGILITY_DONE: u32 = WM_APP + 3;
 static AGILITY_RESULT: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+/// Background cache-clearing operation finished.
+const CACHE_CLEAR_DONE: u32 = WM_APP + 4;
+static CACHE_CLEAR_RESULT: Mutex<Option<CacheClearReport>> = Mutex::new(None);
+/// Background GitHub release update check finished.
+const UPDATE_DONE: u32 = WM_APP + 5;
+static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
+static UPDATE_RESULT: Mutex<Option<Result<(String, String), String>>> = Mutex::new(None);
+
+const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
+const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
+const MAX_RELEASE_BODY_BYTES: usize = 256 * 1024;
+
+struct CacheClearReport {
+    freed_bytes: u64,
+    failed: Vec<&'static str>,
+    config_error: Option<String>,
+}
 const MOUSE_LEAVE: u32 = 0x2a3;
 const EXE: i32 = 100;
 const EXTRA: i32 = 101;
@@ -210,9 +227,12 @@ enum What {
     Browse,
     SkipIntro,
     Prepare,
+    Prompts,
     Shaders,
     Warm,
     WarmAll,
+    ClearCaches,
+    CheckUpdates,
     // Profiles tab
     ProfileNew,
     ProfileDuplicate,
@@ -264,7 +284,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 52] = [
+const WIDGETS: [Widget; 55] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -316,11 +336,14 @@ const WIDGETS: [Widget; 52] = [
     button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [914, 172, 202, 34], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
     // --- Settings -> Game & Cache ---
     button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [1004, 116, 112, 38], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
-    Widget { what: What::SkipIntro, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Skip starting intro", help: "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally.", at: [260, 172, 418, 52] },
-    Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 172, 418, 52] },
+    Widget { what: What::SkipIntro, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Skip starting intro", help: "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally.", at: [260, 166, 418, 44] },
+    Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 166, 418, 44] },
+    Widget { what: What::Prompts, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Button prompts", help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).", at: [260, 218, 856, 46] },
     button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 452, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
     button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 452, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
     button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 452, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
+    button(What::ClearCaches, Scope::Settings(SettingsSub::Game), "CLEAR CACHES", [260, 500, 274, 40], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
+    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [551, 500, 274, 40], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Profiles tab ---
     button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
     button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
@@ -475,6 +498,7 @@ fn upscaler_render_size(profile_idx: usize, (w, h): (u32, u32)) -> Option<(u32, 
         2 => 1.0 / 1.7,
         3 => 0.5,
         4 => 1.0 / 3.0,
+        5 => 1.0,
         _ => return None,
     };
     Some(((w as f32 * scale) as u32, (h as f32 * scale) as u32))
@@ -518,6 +542,7 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                         (2, Some((rw, rh))) => format!("Balanced ({rw}\u{00d7}{rh})"),
                         (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
                         (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
+                        (5, Some((rw, rh))) => format!("Native ({rw}\u{00d7}{rh})"),
                         _ => (*fallback).to_owned(),
                     })
                     .collect();
@@ -591,6 +616,10 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                 })
                 .collect();
             (names, c.threads.min(THREAD_PROFILES.len() - 1))
+        }
+        What::Prompts => {
+            let names: Vec<String> = PROMPT_STYLES.iter().map(|(_, label)| (*label).to_owned()).collect();
+            (names, c.prompts.min(PROMPT_STYLES.len() - 1))
         }
         What::HomeProfile => {
             if save_profiles.is_empty() {
@@ -686,6 +715,7 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
         What::Console => c.series_s = at == 1,
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
+        What::Prompts => c.prompts = at.min(PROMPT_STYLES.len() - 1),
         What::HomeProfile => {
             if let Some(p) = save_profiles.get(at) {
                 c.save_profile = if p.is_default { String::new() } else { p.name.clone() };
@@ -743,6 +773,8 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
             (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)) || has_progress
         }
         What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
+        What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
+        What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
         _ => true,
     }
 }
@@ -1357,6 +1389,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
                 2 => "Balanced",
                 3 => "Performance",
                 4 => "Ultra Performance",
+                5 => "Native",
                 _ => "Performance",
             };
             let fg = if s.choices.framegen {
@@ -1633,6 +1666,14 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
             let (thin, wide) = thread_counts(s.choices.threads);
             ("POOL", format!("{thin} thin \u{00b7} {wide} wide ({} CPU)", logical_cpus()), GOOD)
         }
+        What::Prompts => {
+            let (val, col) = match s.choices.prompts {
+                1 => ("VICTORY_PROMPTS=playstation", GOOD),
+                2 => ("VICTORY_PROMPTS=keyboard", GOOD),
+                _ => ("Xbox stock icons (default)", DIM),
+            };
+            ("ICONS", val.into(), col)
+        }
         What::ToolsPagefile => (
             "ACTIVE",
             format!("{} / 32 GB+ rec.", s.pagefile.live_gb_text()),
@@ -1787,10 +1828,10 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.slate_panel([260, 116, 732, 38], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
 
             // Shaders & Pipeline Cache section.
-            c.line_argb(260, 246, 1116, 246, 1.0, HAIRLINE_ARGB);
-            c.text("SHADERS & PIPELINE CACHE", [260, 262, 340, 20], 12, 700, ACCENT, LINE);
+            c.line_argb(260, 276, 1116, 276, 1.0, HAIRLINE_ARGB);
+            c.text("SHADERS & PIPELINE CACHE", [260, 286, 340, 20], 12, 700, ACCENT, LINE);
             let (csum, ccol) = cache_summary(s.cache);
-            c.text(&csum, [610, 262, 506, 20], 12, 700, ccol, LINE | DT_RIGHT);
+            c.text(&csum, [610, 286, 506, 20], 12, 700, ccol, LINE | DT_RIGHT);
 
             let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col) = match s.cache {
                 CacheHealth::Checking => ("Checking...".into(), "Inspecting cache fingerprint".into(), SUBTEXT, "Checking...".into(), "Counting recorded pipelines".into(), SUBTEXT),
@@ -1813,8 +1854,8 @@ fn draw_settings(c: &Canvas, s: &State) {
                     (sv, ss, sc, pv, ps, pc)
                 }
             };
-            let box_l = [260, 298, 418, 128];
-            let box_r = [698, 298, 418, 128];
+            let box_l = [260, 316, 418, 122];
+            let box_r = [698, 316, 418, 122];
             for (bx, title, val, sub, col) in [
                 (box_l, "TRANSLATED SHADERS", sh_val, sh_sub, sh_col),
                 (box_r, "USED PIPELINES", pl_val, pl_sub, pl_col),
@@ -1854,7 +1895,7 @@ fn draw_settings(c: &Canvas, s: &State) {
                     What::SubDisplay => "5",
                     What::SubUpscaling => "6",
                     What::SubEngine => "9",
-                    What::SubGame => "6",
+                    What::SubGame => "9",
                     _ => "",
                 };
                 if selected {
@@ -2775,6 +2816,253 @@ fn open_profile_folder(window: HWND) {
     open_folder_in_explorer(window, &dir, &label);
 }
 
+/// Deletes the rebuilt-on-demand caches (`shaders`, `pipelines`, `images`) on a
+/// background worker thread; saves, settings and profiles are untouched.
+fn clear_caches(window: HWND) {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    status(window, "Clearing caches...");
+    again(window);
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let report = clear_caches_worker();
+        *CACHE_CLEAR_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        // SAFETY: posting our completion message back to our own launcher window.
+        unsafe { PostMessageW(hwnd as HWND, CACHE_CLEAR_DONE, 0, 0) };
+    });
+}
+
+fn clear_caches_worker() -> CacheClearReport {
+    let cfg = match victory_core::Config::load() {
+        Result::Ok(cfg) => cfg,
+        Result::Err(error) => {
+            return CacheClearReport {
+                freed_bytes: 0,
+                failed: Vec::new(),
+                config_error: Some(format!("{error:#}")),
+            };
+        }
+    };
+    let mut freed_bytes = 0u64;
+    let mut failed = Vec::new();
+    for sub in ["shaders", "pipelines", "images"] {
+        let dir = cfg.cache_dir.join(sub);
+        if let Result::Err(error) = victory_core::ensure_outside_repo(&dir) {
+            tracing::warn!(%error, sub, "refusing to clear cache folder inside repo");
+            failed.push(sub);
+            continue;
+        }
+        if !dir.exists() {
+            continue;
+        }
+        let before = tree_bytes(&dir);
+        match std::fs::remove_dir_all(&dir) {
+            Result::Ok(()) => freed_bytes = freed_bytes.saturating_add(before),
+            Result::Err(error) => {
+                tracing::warn!(%error, sub, "cache folder not fully removed");
+                let after = tree_bytes(&dir);
+                freed_bytes = freed_bytes.saturating_add(before.saturating_sub(after));
+                failed.push(sub);
+            }
+        }
+    }
+    CacheClearReport { freed_bytes, failed, config_error: None }
+}
+
+/// Bytes of every file under `dir`.
+fn tree_bytes(dir: &Path) -> u64 {
+    let Result::Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Result::Ok(kind) if kind.is_dir() => total += tree_bytes(&path),
+            Result::Ok(kind) if kind.is_file() => total += entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Extracts a plain JSON string property (`"name":"value"` or `"name": "value"`).
+fn json_string_field(text: &str, name: &str) -> Option<String> {
+    let key = format!("\"{name}\"");
+    let mut rest = text;
+    while let Some(pos) = rest.find(&key) {
+        let after_key = &rest[pos + key.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let value_start = after_colon.trim_start();
+            if let Some(inner) = value_start.strip_prefix('"') {
+                return inner.split('"').next().map(str::to_owned);
+            }
+        }
+        rest = after_key;
+    }
+    None
+}
+
+/// Ensures any release URL passed to `ShellExecuteW` stays on this repo's
+/// HTTPS GitHub releases path without whitespace or control characters.
+fn safe_release_url(url: &str) -> String {
+    if url.starts_with(RELEASES_PREFIX)
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        url.to_owned()
+    } else {
+        RELEASES_FALLBACK.to_owned()
+    }
+}
+
+/// `GET` the newest release: `(tag, release page)`.
+fn latest_release() -> Result<(String, String), String> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    // SAFETY: handles are checked before use, buffers are sized accurately, and every string is NUL-terminated.
+    unsafe {
+        let agent = wide("ReVIctory");
+        let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+        if session.is_null() {
+            return Result::Err(std::io::Error::last_os_error().to_string());
+        }
+        WinHttpSetTimeouts(session, 5_000, 5_000, 10_000, 10_000);
+        let host = wide("api.github.com");
+        let connect = WinHttpConnect(session, host.as_ptr(), 443, 0);
+        if connect.is_null() {
+            let err = std::io::Error::last_os_error().to_string();
+            WinHttpCloseHandle(session);
+            return Result::Err(err);
+        }
+        let verb = wide("GET");
+        let path = wide("/repos/ReTerryDavis/ReVIctory/releases/latest");
+        let request = WinHttpOpenRequest(connect, verb.as_ptr(), path.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE);
+        if request.is_null() {
+            let err = std::io::Error::last_os_error().to_string();
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Result::Err(err);
+        }
+        let answer = (|| {
+            if WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) == 0 {
+                return Result::Err(std::io::Error::last_os_error().to_string());
+            }
+            if WinHttpReceiveResponse(request, null_mut()) == 0 {
+                return Result::Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut status_code = 0u32;
+            let mut status_len = size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_len,
+                null_mut(),
+            ) == 0
+            {
+                return Result::Err(std::io::Error::last_os_error().to_string());
+            }
+            if status_code != 200 {
+                return Result::Err(format!("GitHub returned HTTP {status_code}"));
+            }
+            let mut body: Vec<u8> = Vec::new();
+            loop {
+                let mut available = 0u32;
+                if WinHttpQueryDataAvailable(request, &mut available) == 0 {
+                    return Result::Err(std::io::Error::last_os_error().to_string());
+                }
+                if available == 0 {
+                    break;
+                }
+                let remaining = MAX_RELEASE_BODY_BYTES.saturating_sub(body.len());
+                if remaining == 0 {
+                    break;
+                }
+                let to_read = (available as usize).min(remaining);
+                let mut chunk = vec![0u8; to_read];
+                let mut read = 0u32;
+                if WinHttpReadData(request, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0 {
+                    return Result::Err(std::io::Error::last_os_error().to_string());
+                }
+                if read == 0 {
+                    break;
+                }
+                chunk.truncate(read as usize);
+                body.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&body);
+            match (json_string_field(&text, "tag_name"), json_string_field(&text, "html_url")) {
+                (Some(tag), Some(url)) if !tag.is_empty() => Result::Ok((tag, safe_release_url(&url))),
+                _ => Result::Err("the release page's answer had no tag or link".to_owned()),
+            }
+        })();
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        answer
+    }
+}
+
+/// Parses a semver-like version string into `(normalized_core_parts, prerelease)`.
+fn parse_version(version: &str) -> Option<(Vec<u32>, Option<&str>)> {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next()?;
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
+    let mut parts = Vec::new();
+    for seg in core.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some((parts, prerelease))
+}
+
+/// Whether `tag` ("v0.5.1") is a newer version than `current` ("0.5.0").
+fn newer_release(tag: &str, current: &str) -> bool {
+    let (Some((tag_core, tag_pre)), Some((cur_core, cur_pre))) =
+        (parse_version(tag), parse_version(current))
+    else {
+        return false;
+    };
+    if tag_core != cur_core {
+        return tag_core > cur_core;
+    }
+    match (tag_pre, cur_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) | (None, None) => false,
+        (Some(a), Some(b)) => a > b,
+    }
+}
+
+/// Asks GitHub for the newest release on a worker thread, then marshals the
+/// result back onto the UI thread (`UPDATE_DONE`) to display dialogs safely.
+fn check_updates(window: HWND) {
+    if UPDATE_CHECKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    status(window, "Checking GitHub for updates...");
+    again(window);
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let result = latest_release();
+        *UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        // SAFETY: posting our completion message back to our own launcher window.
+        unsafe { PostMessageW(hwnd as HWND, UPDATE_DONE, 0, 0) };
+    });
+}
 fn act(window: HWND, what: What) {
     let jobs = match what {
         What::Browse => return browse(window),
@@ -2814,16 +3102,16 @@ fn act(window: HWND, what: What) {
         }
         What::Defaults => {
             let cur = chosen(window);
-            let vendor = with(|s| s.gpu.as_ref().map(|g| g.vendor)).flatten();
-            show(
-                window,
-                Choices {
-                    exe: cur.exe,
-                    adapter: cur.adapter,
-                    save_profile: cur.save_profile,
-                    ..Choices::default_for(vendor)
-                },
-            );
+            let (vendor, vram_mb) = with(|s| s.gpu.as_ref().map(|g| (g.vendor, g.vram_mb))).flatten().map_or((None, 0), |(v, m)| (Some(v), m));
+            let mut next = Choices {
+                exe: cur.exe,
+                adapter: cur.adapter,
+                save_profile: cur.save_profile,
+                prompts: cur.prompts,
+                ..Choices::default_for(vendor)
+            };
+            next.apply_vram_defaults(vram_mb);
+            show(window, next);
             refresh_cache(window);
             return;
         }
@@ -2842,6 +3130,29 @@ fn act(window: HWND, what: What) {
         }
         What::ToolsPagefile => {
             open_pagefile_helper(window);
+            return;
+        }
+        What::ClearCaches => {
+            if BUSY.load(Ordering::Acquire) {
+                return;
+            }
+            // SAFETY: standard Win32 Yes/No confirmation box over our window.
+            let go = unsafe {
+                MessageBoxW(
+                    window,
+                    wide("Delete the translated shaders, compiled pipelines and cached images?\n\nSaves, settings and profiles are kept. Shaders are translated and pipelines compiled again on the next launch, which can take minutes.").as_ptr(),
+                    wide("ReVIctory - Clear caches").as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            } == IDYES;
+            if !go {
+                return;
+            }
+            clear_caches(window);
+            return;
+        }
+        What::CheckUpdates => {
+            check_updates(window);
             return;
         }
         What::Shaders => vec![Job::Shaders],
@@ -3153,6 +3464,100 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             0
         }
+        CACHE_CLEAR_DONE => {
+            BUSY.store(false, Ordering::Release);
+            if let Some(report) = CACHE_CLEAR_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(error) = report.config_error {
+                    status(window, "Could not clear caches.");
+                    say(window, &format!("Could not load cache configuration: {error}"));
+                } else if !report.failed.is_empty() {
+                    let names = report.failed.join(", ");
+                    status(
+                        window,
+                        &format!(
+                            "Partially cleared caches ({} MiB freed); could not remove: {names}.",
+                            report.freed_bytes >> 20
+                        ),
+                    );
+                    say(
+                        window,
+                        &format!(
+                            "Some cache folders could not be removed ({names}).\n\n\
+                             Close any running game or process using them and try again."
+                        ),
+                    );
+                } else {
+                    status(
+                        window,
+                        &format!(
+                            "Caches cleared ({} MiB); the next launch rebuilds them.",
+                            report.freed_bytes >> 20
+                        ),
+                    );
+                }
+            }
+            refresh_cache(window);
+            again(window);
+            0
+        }
+        UPDATE_DONE => {
+            UPDATE_CHECKING.store(false, Ordering::Release);
+            again(window);
+            let Some(result) = UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return 0;
+            };
+            // SAFETY: standard Win32 window state queries on the UI thread.
+            let visible = unsafe { IsWindow(window) != 0 && IsWindowVisible(window) != 0 };
+            let title = wide("ReVIctory - Updates");
+            match result {
+                Result::Err(error) => {
+                    status(window, "Could not check for updates.");
+                    if visible {
+                        let text = wide(&format!("Could not check for updates:\n{error}"));
+                        // SAFETY: our window and NUL-terminated strings on the UI thread.
+                        unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+                    }
+                }
+                Result::Ok((tag, url)) if newer_release(&tag, env!("CARGO_PKG_VERSION")) => {
+                    status(window, &format!("Update available: {tag}."));
+                    if visible {
+                        let text = wide(&format!(
+                            "A newer release is available: {tag} (this build is v{}).\n\nOpen its release page?",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        // SAFETY: our window and NUL-terminated strings on the UI thread.
+                        let answer = unsafe {
+                            MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
+                        };
+                        if answer == IDYES {
+                            let url = safe_release_url(&url);
+                            let operation = wide("open");
+                            // SAFETY: STA COM init + validated HTTPS GitHub releases URL on the UI thread.
+                            unsafe {
+                                let _ = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+                                ShellExecuteW(
+                                    window,
+                                    operation.as_ptr(),
+                                    wide(&url).as_ptr(),
+                                    null(),
+                                    null(),
+                                    SW_SHOWNORMAL,
+                                );
+                            }
+                        }
+                    }
+                }
+                Result::Ok(_) => {
+                    status(window, &format!("Up to date (v{}).", env!("CARGO_PKG_VERSION")));
+                    if visible {
+                        let text = wide(&format!("This build is up to date (v{}).", env!("CARGO_PKG_VERSION")));
+                        // SAFETY: our window and NUL-terminated strings on the UI thread.
+                        unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+                    }
+                }
+            }
+            0
+        }
         DONE => {
             let (code, play) = (w as u32, l == Job::Play as LPARAM);
             show(window, kept());
@@ -3421,6 +3826,7 @@ mod tests {
             What::Console,
             What::Inplace,
             What::Threads,
+            What::Prompts,
         ] {
             let all = values(what, &c).0.len();
             for at in 0..all {
@@ -3787,5 +4193,43 @@ mod tests {
                 ReleaseDC(null_mut(), screen);
             }
         }
+    }
+
+    #[test]
+    fn newer_release_handles_semver_trailing_zeros_and_prereleases() {
+        assert!(newer_release("v0.5.1", "0.5.0"));
+        assert!(newer_release("v0.10.0", "0.5.9"));
+        assert!(!newer_release("v0.5.0", "0.5.0"));
+        assert!(!newer_release("v0.5.0.0", "0.5.0"));
+        assert!(!newer_release("v0.5", "0.5.0"));
+        assert!(!newer_release("v0.5.0-rc1", "0.5.0"));
+        assert!(newer_release("v0.5.0", "0.5.0-rc1"));
+        assert!(newer_release("v0.5.1-rc1", "0.5.0"));
+        assert!(newer_release("v0.5.0-rc2", "0.5.0-rc1"));
+        assert!(!newer_release("not-a-version", "0.5.0"));
+    }
+
+    #[test]
+    fn safe_release_url_restricts_to_repo_releases() {
+        let valid = "https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.5.1";
+        assert_eq!(safe_release_url(valid), valid);
+        assert_eq!(safe_release_url("cmd.exe"), RELEASES_FALLBACK);
+        assert_eq!(safe_release_url("file:///C:/Windows/System32/calc.exe"), RELEASES_FALLBACK);
+        assert_eq!(safe_release_url("https://evil.example/releases/tag/v1.0.0"), RELEASES_FALLBACK);
+        assert_eq!(
+            safe_release_url("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v1.0.0 foo"),
+            RELEASES_FALLBACK
+        );
+    }
+
+    #[test]
+    fn json_string_field_extracts_tag_and_url() {
+        let sample = r#"{"tag_name": "v0.6.0", "html_url":"https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0"}"#;
+        assert_eq!(json_string_field(sample, "tag_name").as_deref(), Some("v0.6.0"));
+        assert_eq!(
+            json_string_field(sample, "html_url").as_deref(),
+            Some("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0")
+        );
+        assert_eq!(json_string_field(sample, "missing"), None);
     }
 }

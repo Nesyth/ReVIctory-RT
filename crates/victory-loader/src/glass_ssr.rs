@@ -136,13 +136,19 @@ mod tests {
         let mut buf = [0x90u8; 64];
         let at = 16usize;
         buf[at..at + EXPECTED.len()].copy_from_slice(&EXPECTED);
-        assert_eq!(unsafe { apply(buf.as_ptr() as usize, buf.len()) }, Patched::Failed("outside the image"));
-        assert_eq!(unsafe { apply_at(buf.as_ptr() as usize, buf.len(), at) }, Patched::Done);
+        // SAFETY: `buf` is a live writable 64-byte buffer; `apply` rejects out-of-bounds offsets before writing.
+        let r_oob = unsafe { apply(buf.as_ptr() as usize, buf.len()) };
+        assert_eq!(r_oob, Patched::Failed("outside the image"));
+        // SAFETY: `buf` is a live writable 64-byte buffer with `EXPECTED` at offset `at`.
+        let r_done = unsafe { apply_at(buf.as_ptr() as usize, buf.len(), at) };
+        assert_eq!(r_done, Patched::Done);
         let mut want = EXPECTED;
         want[MASK_OFFSET] = MASK_WITH_GLASS;
         assert_eq!(&buf[at..at + EXPECTED.len()], &want);
         // Applying again sees 0x07 != 0x05 and leaves bytes untouched.
-        assert_eq!(unsafe { apply_at(buf.as_ptr() as usize, buf.len(), at) }, Patched::Differs);
+        // SAFETY: `buf` is a live writable 64-byte buffer; mismatched bytes are not modified.
+        let r_again = unsafe { apply_at(buf.as_ptr() as usize, buf.len(), at) };
+        assert_eq!(r_again, Patched::Differs);
         assert_eq!(&buf[at..at + EXPECTED.len()], &want);
     }
 }

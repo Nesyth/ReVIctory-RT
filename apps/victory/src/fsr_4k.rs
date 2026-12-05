@@ -10,6 +10,7 @@ const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
+    Native,
     Quality,
     Balanced,
     Performance,
@@ -25,7 +26,7 @@ impl FsrPreset {
                 .map(Some)
                 .with_context(|| {
                     format!(
-                        "VICTORY_FSR_4K={name}: expected quality, balanced, performance, ultra-performance or 0"
+                        "VICTORY_FSR_4K={name}: expected native, quality, balanced, performance, ultra-performance or 0"
                     )
                 }),
             Err(error) => Err(error.into()),
@@ -41,6 +42,7 @@ impl FsrPreset {
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
+            "native" | "nativeaa" | "native_aa" => Some(Self::Native),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
@@ -53,6 +55,7 @@ impl FsrPreset {
 
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
@@ -63,6 +66,7 @@ impl FsrPreset {
     // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
     pub(super) fn mode(self) -> u8 {
         match self {
+            Self::Native => 0,
             Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
@@ -72,6 +76,7 @@ impl FsrPreset {
 
     pub(super) fn render_scale(self) -> f32 {
         match self {
+            Self::Native => 1.0,
             Self::Quality => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
@@ -185,11 +190,14 @@ mod tests {
 
     #[test]
     fn render_sizes_follow_the_output_size() {
+        assert_eq!(FsrPreset::from_name("native"), Some(FsrPreset::Native));
+        assert_eq!(FsrPreset::Native.mode(), 0);
         for (output, quality, balanced, performance) in [
             ([3840, 2160], [2560, 1440], [2258, 1270], [1920, 1080]),
             ([2560, 1440], [1706, 960], [1505, 847], [1280, 720]),
             ([1920, 1080], [1280, 720], [1129, 635], [960, 540]),
         ] {
+            assert_eq!(FsrPreset::Native.render_size_for(output), output);
             assert_eq!(FsrPreset::Quality.render_size_for(output), quality);
             assert_eq!(FsrPreset::Balanced.render_size_for(output), balanced);
             assert_eq!(FsrPreset::Performance.render_size_for(output), performance);
@@ -203,6 +211,7 @@ mod tests {
         };
         let bytes = std::fs::read(path).unwrap();
         for (preset, size) in [
+            (FsrPreset::Native, [3840, 2160]),
             (FsrPreset::Quality, [2560, 1440]),
             (FsrPreset::Balanced, [2258, 1270]),
             (FsrPreset::Performance, [1920, 1080]),

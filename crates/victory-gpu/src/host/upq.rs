@@ -66,10 +66,14 @@ const STEP: u64 = 8 << 20;
 fn keep() -> Option<u64> {
     static KEEP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
+        let default_mb = match super::dedicated_vram_mb() {
+            1..=8192 => 64,
+            _ => 128,
+        };
         let mb = std::env::var("VICTORY_UP_QUEUE_KEEP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256);
+            .unwrap_or(default_mb);
         (mb > 0).then_some(mb << 20)
     })
 }
@@ -129,6 +133,9 @@ pub(super) struct Slot {
     bounce: Option<(ID3D12Resource, u64)>,
     /// When its submission came back (`crate::host::now_ms`).
     used: u64,
+    /// When a submission actually needed more than a quarter of `bounce.1`
+    /// (so an oversized startup buffer carrying 1–2 MB/frame shrinks back).
+    big_used: u64,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by one submission at a time.
@@ -197,7 +204,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Slot { allocator, list, bounce: None, used: 0 })
+            Ok(Slot { allocator, list, bounce: None, used: 0, big_used: 0 })
         })()
         .ok()
     }
@@ -289,8 +296,13 @@ pub(super) unsafe fn send_with_wait(
         };
         super::name(&made, || format!("copies in the card's memory: what goes up, {} MB", size >> 20));
         slot.bounce = Some((made, size));
+        slot.big_used = super::now_ms();
         q.held += size;
         HELD.store(q.held, Relaxed);
+    } else if let Some(&(_, cap)) = slot.bounce.as_ref()
+        && total >= cap / 4
+    {
+        slot.big_used = super::now_ms();
     }
     let (bounce, _) = slot.bounce.clone()?;
     // SAFETY: the slot's last submission has run (it came back with its
@@ -358,10 +370,29 @@ pub(super) fn trim() {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(q)) = guard.as_mut() else { return };
     let now = super::now_ms();
+    let pressured = super::host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| {
+            budget > 0 && u128::from(used) * 100 >= u128::from(budget) * u128::from(crate::vram::target_percent())
+        });
+    let oversized_ms = if pressured { 2_000 } else { 10_000 };
+    // Drop any oversized bounce buffer (>= 32 MiB) that hasn't carried >= 25%
+    // of its capacity recently — even if tiny 1–2 MB frames kept reusing it.
+    for slot in &mut q.free {
+        if let Some((_, size)) = slot.bounce
+            && size >= (32 << 20)
+            && now.saturating_sub(slot.big_used) >= oversized_ms
+        {
+            slot.bounce = None;
+            q.held -= size;
+            crate::vram::TRIMMED[0].fetch_add(size, Relaxed);
+        }
+    }
+    let keep_idle = if pressured { 8 << 20 } else { 16 << 20 };
     let things: Vec<(u64, u64)> =
         q.free.iter().map(|s| (s.bounce.as_ref().map_or(0, |b| b.1), now.saturating_sub(s.used))).collect();
     // (Idle slots' buffers are not in use: their submissions ran.)
-    for i in crate::vram::idle_beyond(&things, 32 << 20) {
+    for i in crate::vram::idle_beyond(&things, keep_idle) {
         if let Some((_, gone)) = q.free[i].bounce.take() {
             q.held -= gone;
             crate::vram::TRIMMED[0].fetch_add(gone, Relaxed);

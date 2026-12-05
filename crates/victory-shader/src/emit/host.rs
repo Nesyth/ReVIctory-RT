@@ -121,10 +121,6 @@ impl GpuVendor {
     pub const fn is_nvidia(self) -> bool {
         matches!(self, Self::Nvidia)
     }
-
-    pub const fn is_amd(self) -> bool {
-        matches!(self, Self::Amd)
-    }
 }
 
 /// Summary of the preferred hardware D3D12 adapter (DXGI-only, no device creation).

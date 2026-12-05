@@ -415,6 +415,7 @@ mod tests {
     #[test]
     fn movie_sound_is_watched_and_passed_on() {
         assert_eq!(wrap("BinkOpen", 0x1000), None);
+        // SAFETY: `wrap("BinkSetSoundSystem", ...)` returns a function pointer with the `SetSoundSystem` ABI.
         let set: SetSoundSystem = unsafe {
             std::mem::transmute(wrap("BinkSetSoundSystem", dll_set as *const () as usize).unwrap())
         };
@@ -436,12 +437,17 @@ mod tests {
         let movie_at = &mut movie as *mut Movie as usize;
         assert_eq!(sound_open(snd.as_mut_ptr(), 48_000, 2, 0, movie_at, 0), 1);
         let snd_at = snd.as_mut_ptr();
-        let slot = |at: usize| unsafe { snd_at.add(at).cast::<usize>().read_unaligned() };
+        let slot = |at: usize| {
+            // SAFETY: `at` is a callback slot offset within the 0x1c0-byte `snd` buffer.
+            unsafe { snd_at.add(at).cast::<usize>().read_unaligned() }
+        };
         assert_eq!(slot(LOCK_AT), lock as *const () as usize);
         assert_eq!(slot(CLOSE_AT), close as *const () as usize);
 
         // Samples go through to the title, and are measured on the way.
+        // SAFETY: `LOCK_AT` holds our `lock` function pointer written by `sound_open`.
         let lock_fn: Lock = unsafe { std::mem::transmute(slot(LOCK_AT)) };
+        // SAFETY: `UNLOCK_AT` holds our `unlock` function pointer written by `sound_open`.
         let unlock_fn: TwoArgs = unsafe { std::mem::transmute(slot(UNLOCK_AT)) };
         let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
         assert_eq!(lock_fn(snd_at, &mut at, &mut len), 1);
@@ -454,6 +460,7 @@ mod tests {
             let flow = &flows[&(snd_at as usize)];
             assert_eq!((flow.bytes, flow.peak_total, flow.width), (64, 1234, 1920));
         }
+        // SAFETY: `CLOSE_AT` holds our `close` function pointer written by `sound_open`.
         let close_fn: Close = unsafe { std::mem::transmute(slot(CLOSE_AT)) };
         close_fn(snd_at, 0, 0, 0);
         assert_eq!(CLOSED.load(Ordering::Relaxed), 1);

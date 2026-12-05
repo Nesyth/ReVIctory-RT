@@ -280,11 +280,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     let site = format_args!("{:#x}", TITLE.window_at + TITLE.site);
     match done {
         Patched::Done => {
-            println!("submissions: the title's cache-flush lists go in the same call as the lists around them");
             tracing::info!(%site, "submissions: the title's submission thread at title+site patched to put its cache-flush list in the call of the lists around it (VICTORY_TITLE_SUBMIT_MERGE)");
         }
         Patched::Differs => {
-            println!("submissions: the title's submission thread not patched (another build of the title?)");
             tracing::warn!(%site, "submissions: the title's submission thread not patched, its bytes there are not the ones expected (another build?)");
         }
         Patched::Failed(why) => tracing::warn!(%site, why, "submissions: the title's submission thread not patched"),

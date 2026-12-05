@@ -108,7 +108,7 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() { 64 << 20 } else { 128 << 20 }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -166,7 +166,7 @@ pub(super) fn trim() {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let now = super::now_ms();
     let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
-    let mut go = crate::vram::idle_beyond(&things, 64 << 20);
+    let mut go = crate::vram::idle_beyond(&things, 32 << 20);
     go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
     for i in go {
         // (Not in use: its submission ran.)

@@ -82,8 +82,11 @@ unsafe fn spatial_radius_cull_avx512(
         // SAFETY: title guarantees 8-float chunks up to `end_chunk * 8` are readable.
         // Using unaligned loads because title SoA arrays are 32-byte aligned, not necessarily 64-byte.
         let vx = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
+        // SAFETY: `elem_off + 16 <= end_chunk * 8`; title guarantees `ys` is readable over that range.
         let vy = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
+        // SAFETY: `elem_off + 16 <= end_chunk * 8`; title guarantees `zs` is readable over that range.
         let vz = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
+        // SAFETY: `elem_off + 16 <= end_chunk * 8`; title guarantees `r_sq_ptr` is readable over that range.
         let vr = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off)) };
 
         let dx = _mm512_sub_ps(vx, cx);
@@ -97,6 +100,8 @@ unsafe fn spatial_radius_cull_avx512(
         let mask = m_rad & m_cnt;
 
         if mask != 0 {
+            // SAFETY: caller guarantees `out_indices` and `out_dist_sq` have capacity for all passing entities,
+            // and `avx512f` is enabled on this function.
             unsafe {
                 _mm512_mask_compressstoreu_epi32(
                     out_indices.add(out_pos as usize).cast(),
@@ -160,9 +165,13 @@ unsafe fn spatial_radius_cull_avx2(
 
     let mut rem = end_chunk - start_chunk;
     while rem != 0 {
+        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `xs` is readable over that range.
         let vx = unsafe { _mm256_loadu_ps(xs.add(elem_off)) };
+        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `ys` is readable over that range.
         let vy = unsafe { _mm256_loadu_ps(ys.add(elem_off)) };
+        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `zs` is readable over that range.
         let vz = unsafe { _mm256_loadu_ps(zs.add(elem_off)) };
+        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `r_sq_ptr` is readable over that range.
         let vr = unsafe { _mm256_loadu_ps(r_sq_ptr.add(elem_off)) };
 
         let dx = _mm256_sub_ps(vx, cx);
@@ -177,11 +186,13 @@ unsafe fn spatial_radius_cull_avx2(
 
         if mask != 0 {
             let mut d2_arr = [0.0f32; 8];
+            // SAFETY: `d2_arr` holds 8 `f32`s (32 bytes) and `avx2` is enabled on this function.
             unsafe { _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2) };
             let base_idx = elem_off as u32;
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
+                // SAFETY: `lane < 8` (8-bit mask), and caller guarantees output buffers have capacity at `out_pos`.
                 unsafe {
                     *out_indices.add(out_pos as usize) = base_idx.wrapping_add(lane as u32);
                     *out_dist_sq.add(out_pos as usize) = *d2_arr.get_unchecked(lane);
@@ -213,6 +224,7 @@ unsafe fn spatial_radius_cull_scalar(
         if grid.count <= idx as i32 {
             continue;
         }
+        // SAFETY: `idx < grid.count` and `< end_chunk * 8`; caller guarantees SoA inputs and output buffers are valid.
         unsafe {
             let dx = *grid.xs.add(idx) - center[0];
             let dy = *grid.ys.add(idx) - center[1];
@@ -370,6 +382,7 @@ mod tests {
             let ref_end = if start_chunk >= end_chunk {
                 base_dst
             } else {
+                // SAFETY: `grid` SoA arrays have `cap` (40) elements (`end_chunk <= 5`) and `ref_idx`/`ref_d2` have `cap + 16` capacity.
                 unsafe {
                     spatial_radius_cull_scalar(
                         ref_idx.as_mut_ptr(),
@@ -418,6 +431,7 @@ mod tests {
             {
                 let mut avx2_idx = vec![0xdead_beefu32; cap + 16];
                 let mut avx2_d2 = vec![-1.0f32; cap + 16];
+                // SAFETY: `avx2` and `fma` were just detected, `grid` covers `end_chunk * 8` floats, and output buffers have `cap + 16` slots.
                 let avx2_end = unsafe {
                     spatial_radius_cull_avx2(
                         avx2_idx.as_mut_ptr(),

@@ -139,6 +139,7 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
+        // SAFETY: caller guarantees `base..base + size` is the mapped title image and `pool` is valid for detours.
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
@@ -177,7 +178,9 @@ mod tests {
     fn lookup_shader_param_matches_inlined_table_semantics() {
         let mut table_mem = vec![0u8; 64];
         // table starts at +8; header has count at +3 and pairs offset at +0x0e.
+        // SAFETY: `table_mem` is 64 bytes long, so offset `+8` is in bounds.
         let t = unsafe { table_mem.as_mut_ptr().add(8) };
+        // SAFETY: all written header fields and 3 key/value `u32` pairs fit within `table_mem[8..64]`.
         unsafe {
             t.add(3).write(3); // 3 entries
             (t.add(0x0e) as *mut u16).write(0x10);
@@ -194,6 +197,7 @@ mod tests {
         }
 
         let mut obj = vec![0u8; 0xd00];
+        // SAFETY: `obj` is `0xd00` bytes long, so offset `+0xc98` fits an 8-byte pointer write.
         unsafe {
             (obj.as_mut_ptr().add(0xc98) as *mut *mut u8).write(table_mem.as_mut_ptr());
         }
@@ -219,6 +223,7 @@ mod tests {
 
         let mut map_words = [0u64; 16];
         let map = map_words.as_mut_ptr() as *mut u8;
+        // SAFETY: `map_words` is 128 bytes and 8-byte aligned; offsets `0x18`, `0x1c`, `0x20` are in bounds and aligned.
         unsafe {
             (map.add(0x1c) as *mut u32).write(1); // hash mode
             (map.add(0x18) as *mut u32).write(4); // cap
@@ -231,6 +236,7 @@ mod tests {
         assert_eq!(recomp_open_hash_lookup_u32(map, u32::MAX, &mut out), 0);
 
         // Direct-indexed mode (`[map + 0x1c] == 0`, count = 5).
+        // SAFETY: offsets `0x1c` and `0x6c` are aligned and within the 128-byte `map_words` buffer.
         unsafe {
             (map.add(0x1c) as *mut u32).write(0);
             (map.add(0x6c) as *mut u16).write(5);
@@ -242,6 +248,7 @@ mod tests {
         // Single-element mode (count = 1).
         let mut inner_words = [0u64; 4];
         let inner = inner_words.as_mut_ptr() as *mut u8;
+        // SAFETY: `inner_words` (32 bytes) and `map_words` (128 bytes) are 8-byte aligned and contain all written offsets.
         unsafe {
             (inner.add(0x1c) as *mut u32).write(0xabc);
             (map.add(0x6c) as *mut u16).write(1);

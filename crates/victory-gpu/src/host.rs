@@ -207,7 +207,7 @@ pub(crate) fn available_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 600_000;
+    const KEPT_MS: u64 = 180_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 3_000;
     if budget == 0 {
@@ -516,7 +516,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 300_000;
+    const KEPT_MS: u64 = 120_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
@@ -601,6 +601,7 @@ pub(crate) fn ram_sample() -> Option<(u64, u64, u64, u64, u64, u64)> {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `MEMORYSTATUSEX` is a plain C struct where all-zero bits are valid.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: plain data the call fills in.
@@ -684,6 +685,8 @@ fn sweep() {
         crate::list::trim_idle();
         crate::shadow::trim_snapshot_pool();
         crate::shadow::trim_mapped_card_pool();
+        crate::card_pool::trim(0);
+        crate::bigalloc::trim();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
     let memory = host().and_then(|h| {
@@ -696,10 +699,13 @@ fn sweep() {
         h.video_memory()
     });
     crate::pool::room(memory);
-    if let Some([budget, used, ..]) = memory
-        && used > budget / 10 * 8
-    {
+    let over_80 = memory.is_some_and(|[budget, used, ..]| budget > 0 && used > budget / 10 * 8);
+    if over_80 {
         crate::shadow::trim_card_uav_pool();
+        crate::shadow::trim_mapped_card_pool();
+        crate::card_pool::trim(0);
+    } else {
+        crate::card_pool::trim(1);
     }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
@@ -845,7 +851,8 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 pub(crate) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let low_vram = matches!(dedicated_vram_mb(), 1..=12288);
+        let default = if crate::residency::limited_host_ram() || low_vram { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -1429,7 +1436,7 @@ fn create() -> windows::core::Result<Host> {
 static DEDICATED_VRAM_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Dedicated VRAM reported by the host D3D12 adapter, in MiB (0: unknown).
-pub(crate) fn dedicated_vram_mb() -> u64 {
+pub fn dedicated_vram_mb() -> u64 {
     DEDICATED_VRAM_MB.load(Ordering::Relaxed)
 }
 
@@ -1679,6 +1686,8 @@ fn trim_unneeded() {
     }
     upq::trim();
     send::trim();
+    crate::bigalloc::trim_periodic();
+    crate::commit::compact_heap_periodic();
 }
 
 /// Lets go of the spare batch buffers (under the commit floor,
@@ -2700,12 +2709,8 @@ enum Step {
     /// the card could bring the bytes instead.
     Fill(usize, usize, usize, Option<card_steps::FillTo>),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
-    /// once per submission, whichever lists ask, until a `Copy` or `Run`
-    /// intervenes.
+    /// once per submission, whichever lists ask, until a `Copy` intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
-    /// Work that may write title memory.
-    #[allow(dead_code)]
-    Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
@@ -2713,7 +2718,7 @@ enum Step {
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date and uploads it on the
     /// list's prelude when changed: once per submission, whichever lists
-    /// sample it, until a `Copy` or `Run` intervenes.
+    /// sample it, until a `Copy` intervenes.
     Texture(crate::texture::PreludeUpload),
     /// A title buffer copy that the list does on the card ([`place`]): what
     /// is done on the CPU for it.
@@ -2732,7 +2737,6 @@ enum Blocker {
     HostRead { from: usize, to: usize },
     Host,
     Placed { src: usize, dst: usize, len: usize, reads_on_cpu: bool },
-    Run,
 }
 
 /// An upload or later-shared buffer held by a list until reset, with optional
@@ -3317,10 +3321,9 @@ const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
-const WHY_RUN: usize = 7;
-const WHY_MOST: usize = 8;
-const WHY_WRITES: usize = 9;
-const WHY_FENCE: usize = 10;
+const WHY_MOST: usize = 7;
+const WHY_WRITES: usize = 8;
+const WHY_FENCE: usize = 9;
 
 /// Since the last frame-rate line: submissions sent without a wait;
 /// settles; settles by reason ([`WHY_SYNC`]..); flights settled;
@@ -3332,7 +3335,7 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
-static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+static LATE_WAITED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
@@ -3579,7 +3582,6 @@ fn blamed(why: usize, us: u64) {
                 WHY_SYNC => "a synchronous submission, a present or the sweep",
                 WHY_VALUE => "a memory value",
                 WHY_STALE => "title memory changed under shader writes",
-                WHY_RUN => "a step of ours",
                 WHY_MOST => "lists in the air",
                 WHY_FENCE => "a blocking fence wait",
                 _ => "another reason",
@@ -3688,7 +3690,6 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 Blocker::HostRead { .. } | Blocker::Host => {}
-                Blocker::Run => return Some(WHY_RUN),
                 Blocker::Placed { src, dst, len, reads_on_cpu } => {
                     let source = touches(written, src, src + len);
                     if source && reads_on_cpu {
@@ -4417,7 +4418,7 @@ fn late_line(frames: f64) {
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, the card had run them {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         a texture {:.1}), a step of ours {:.1}, {} lists in the air {:.1}, \
+         a texture {:.1}), {} lists in the air {:.1}, \
          bottom-of-pipe writes (VICTORY_LATE_WAIT_WRITES=0) {:.1}, a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
@@ -4432,7 +4433,6 @@ fn late_line(frames: f64) {
         s[15],
         s[16],
         s[17],
-        s[WHY_RUN],
         late_most(),
         s[WHY_MOST],
         s[WHY_WRITES],
@@ -4445,13 +4445,12 @@ fn late_line(frames: f64) {
         tracing::info!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              the card had run them {:.1}, a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}",
             w[WHY_SYNC],
             w[WHY_CARD_DONE],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
-            w[WHY_RUN],
             w[WHY_MOST],
             w[WHY_WRITES],
             w[WHY_FENCE],
@@ -7880,6 +7879,14 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_writing_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|&(_, cap)| cap > (1 << 20))
+                && let Some((buf, _)) = slot.take()
+            {
+                retire_resource(buf);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -9128,22 +9135,8 @@ impl HostList {
         self.deferred().texture_aliases.insert(view, source) != Some(source)
     }
 
-    /// Runs `work` when the list is submitted, in order with its copies.
-    /// `work` may write title memory (refreshes after it copy again).
-    #[allow(dead_code)]
-    pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        let mut deferred = self.deferred();
-        let idx = deferred.copies.len();
-        deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.blockers.push((idx, Blocker::Run));
-        deferred.has_copy_or_run = true;
-        deferred.placed.gone();
-        deferred.title_written();
-        drop(deferred);
-        self.changed_buffers();
-    }
-
-    /// As [`HostList::defer`], for work that writes only host memory.
+    /// Runs `work` when the list is submitted, in order with its copies,
+    /// for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         let idx = deferred.copies.len();
@@ -9345,29 +9338,13 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work, _) => {
+                Step::Host(work, _) => {
                     #[cfg(feature = "diagnostics")]
                     let arm = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
-                    if matches!(step, Step::Run(_)) {
-                        batch.fill();
-                        if !batch.due.is_empty() {
-                            batch.refresh_textures();
-                        }
-                        batch.title_written();
-                        // (It may write anywhere, a heap's records too.)
-                        send_stage::before_heap_write();
-                        crate::port_journal::prep_wrote();
-                    }
                     let _step = crate::timeline::span("a step of ours");
                     work();
-                    // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
-                    if matches!(step, Step::Run(_)) {
-                        crate::watch::note_global_our_write();
-                        crate::watch::ask_once_end();
-                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);

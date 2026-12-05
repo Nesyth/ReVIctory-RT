@@ -613,16 +613,16 @@ fn run_persistent_batches(
                             }
                             return;
                         }
-                        if live.is_none() {
-                            match LiveWorker::spawn(threads, save_library) {
-                                Ok(w) => live = Some(w),
+                        let w = match live.as_mut() {
+                            Some(w) => w,
+                            None => match LiveWorker::spawn(threads, save_library) {
+                                Ok(w) => live.insert(w),
                                 Err(e) => {
                                     let _ = failure.set(e);
                                     return;
                                 }
-                            }
-                        }
-                        let w = live.as_mut().unwrap();
+                            },
+                        };
                         let list: Vec<String> = rest.iter().map(usize::to_string).collect();
                         if writeln!(w.stdin, "batch {}", list.join(",")).and_then(|()| w.stdin.flush()).is_err() {
                             // Worker died before accepting batch; respawn and retry.

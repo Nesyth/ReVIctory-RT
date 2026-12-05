@@ -560,6 +560,7 @@ unsafe fn fill_descriptor_table(
 #[inline(always)]
 pub(crate) unsafe fn fill_graphics_direct(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: caller guarantees valid `ctx`, `layout`, and `table_dst` pointers, and `IMAGE_BASE` is initialized before detours run.
     unsafe { fill_descriptor_table(ctx, layout, table_dst, base, GFX_LAYOUT, true) };
 }
 
@@ -567,16 +568,19 @@ pub(crate) unsafe fn fill_graphics_direct(ctx: *mut u8, layout: *const u8, table
 #[inline(always)]
 pub(crate) unsafe fn fill_compute_direct(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: caller guarantees valid `ctx`, `layout`, and `table_dst` pointers, and `IMAGE_BASE` is initialized before detours run.
     unsafe { fill_descriptor_table(ctx, layout, table_dst, base, CMP_LAYOUT, false) };
 }
 
 /// Replacement for `vic_FillGraphicsDescriptorTable` (`+0x4d9efd0`).
 unsafe extern "win64" fn recomp_gfx_table_fill(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
+    // SAFETY: caller passes valid graphics descriptor-table pointers per `+0x4d9efd0` ABI.
     unsafe { fill_graphics_direct(ctx, layout, table_dst) };
 }
 
 /// Replacement for `vic_FillComputeDescriptorTable` (`+0x4eec8e0`).
 unsafe extern "win64" fn recomp_cmp_table_fill(ctx: *mut u8, layout: *const u8, table_dst: *mut u8) {
+    // SAFETY: caller passes valid compute descriptor-table pointers per `+0x4eec8e0` ABI.
     unsafe { fill_compute_direct(ctx, layout, table_dst) };
 }
 
@@ -794,21 +798,28 @@ mod tests {
 
         let rec_a = [0xAAu8; 32];
         let rec_b = [0xBBu8; 32];
+        // SAFETY: `heap_mem` is 4096 bytes long, so slot 5 (`5 * 32`) is in bounds.
         let dst = unsafe { heap_mem.as_mut_ptr().add(5 * 32) };
 
         // First write to slot 5: must write and mark even if slot was unseen.
-        assert!(unsafe { write_32_in_heap(dst, rec_a.as_ptr(), hv) });
+        // SAFETY: `dst` points to slot 5 inside `heap_mem`, `rec_a` is 32 bytes, and `hv` describes `heap_mem`.
+        let wrote = unsafe { write_32_in_heap(dst, rec_a.as_ptr(), hv) };
+        assert!(wrote);
         assert_eq!(&heap_mem[5 * 32..6 * 32], &rec_a);
         assert_eq!(slots[5].swap(0, Relaxed), 1);
         assert_eq!(chunks[0].swap(0, Relaxed), 1);
 
         // Second identical write to slot 5: elided (returns false, no re-mark).
-        assert!(!unsafe { write_32_in_heap(dst, rec_a.as_ptr(), hv) });
+        // SAFETY: `dst` points to slot 5 inside `heap_mem`, `rec_a` is 32 bytes, and `hv` describes `heap_mem`.
+        let wrote = unsafe { write_32_in_heap(dst, rec_a.as_ptr(), hv) };
+        assert!(!wrote);
         assert_eq!(slots[5].load(Relaxed), 0);
         assert_eq!(chunks[0].load(Relaxed), 0);
 
         // Changed write to slot 5: must write and re-mark.
-        assert!(unsafe { write_32_in_heap(dst, rec_b.as_ptr(), hv) });
+        // SAFETY: `dst` points to slot 5 inside `heap_mem`, `rec_b` is 32 bytes, and `hv` describes `heap_mem`.
+        let wrote = unsafe { write_32_in_heap(dst, rec_b.as_ptr(), hv) };
+        assert!(wrote);
         assert_eq!(&heap_mem[5 * 32..6 * 32], &rec_b);
         assert_eq!(slots[5].load(Relaxed), 1);
         assert_eq!(chunks[0].load(Relaxed), 1);
@@ -831,10 +842,14 @@ mod tests {
         };
         let zero = [0u8; 32];
         let dst = heap_mem.as_mut_ptr();
-        assert!(unsafe { write_32_in_heap(dst, zero.as_ptr(), hv) });
+        // SAFETY: `dst` points to slot 0 of `heap_mem`, `zero` is 32 bytes, and `hv` describes `heap_mem`.
+        let wrote = unsafe { write_32_in_heap(dst, zero.as_ptr(), hv) };
+        assert!(wrote);
         assert_eq!(slots[0].swap(0, Relaxed), 1);
         // Now second zero write IS elided.
-        assert!(!unsafe { write_32_in_heap(dst, zero.as_ptr(), hv) });
+        // SAFETY: `dst` points to slot 0 of `heap_mem`, `zero` is 32 bytes, and `hv` describes `heap_mem`.
+        let wrote = unsafe { write_32_in_heap(dst, zero.as_ptr(), hv) };
+        assert!(!wrote);
         assert_eq!(slots[0].load(Relaxed), 0);
     }
 
@@ -844,6 +859,7 @@ mod tests {
         // (SRVs with clean object + null fallback, UAVs with clean + null,
         // CBVs with clean + null) without invoking title resolve callbacks.
         let mut ctx_buf = vec![0u8; 0x20000];
+        // SAFETY: `ctx_buf` is `0x20000` bytes long, so offset `+0x18000` is in bounds.
         let ctx = unsafe { ctx_buf.as_mut_ptr().add(0x18000) };
 
         // Fake descriptors.
@@ -863,6 +879,8 @@ mod tests {
         cbv_obj[0x38 / 8] = cbv_rec.as_ptr() as usize;
 
         // Place object pointers into ctx at slot 3 (SRV), slot 4 (UAV), slot 5 (CBV).
+        // SAFETY: `ctx` sits at `+0x18000` inside `ctx_buf`, so subtracting each `GFX_LAYOUT` displacement and adding
+        // the slot offset stays within `ctx_buf` at aligned pointer addresses.
         unsafe {
             *(ctx.wrapping_sub(GFX_LAYOUT.srv_ptr_sub).add(3 * 8) as *mut *mut u8) = srv_obj.as_mut_ptr().cast();
             *(ctx.wrapping_sub(GFX_LAYOUT.uav_ptr_sub).add(4 * 8) as *mut *mut u8) = uav_obj.as_mut_ptr().cast();
@@ -924,6 +942,8 @@ mod tests {
         // Allocate a sparse synthetic image covering only the pages needed:
         // resolve thunks + null tables via `MEM_RESERVE` + targeted `MEM_COMMIT`.
         let img_size = 0x800_0000usize;
+        // SAFETY: reserves and commits synthetic RWX image pages via `VirtualAlloc`, installs tail-jump stubs and
+        // test tables at committed RVAs, exercises `fill_descriptor_table`, restores `MARKS_PTR`, and frees the region.
         unsafe {
             let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(base, 0);
@@ -1016,15 +1036,15 @@ mod tests {
             assert_eq!(&heap_mem[12 * 32..13 * 32], &null_uav_recs[2]);
             assert_eq!(&heap_mem[13 * 32..14 * 32], &RESOLVED_CBV_DESC);
             assert_eq!(&heap_mem[14 * 32..15 * 32], &null_cbv_rec);
-            for s in 10..15 {
-                assert_eq!(slots[s].swap(0, Relaxed), 1, "slot {s} must be marked");
+            for (s, slot) in (10..15).zip(&slots[10..15]) {
+                assert_eq!(slot.swap(0, Relaxed), 1, "slot {s} must be marked");
             }
             assert_eq!(chunks[0].swap(0, Relaxed), 1);
 
             // Second identical call: all 5 writes elided, 0 marks set!
             fill_descriptor_table(ctx, layout.as_ptr(), table_dst, base, GFX_LAYOUT, true);
-            for s in 10..15 {
-                assert_eq!(slots[s].load(Relaxed), 0, "slot {s} should be elided on identical rewrite");
+            for (s, slot) in (10..15).zip(&slots[10..15]) {
+                assert_eq!(slot.load(Relaxed), 0, "slot {s} should be elided on identical rewrite");
             }
             assert_eq!(chunks[0].load(Relaxed), 0);
 
@@ -1053,6 +1073,8 @@ mod tests {
         }
 
         let img_size = 0x900_0000usize;
+        // SAFETY: reserves and commits synthetic RWX image pages via `VirtualAlloc`, populates test null tables
+        // and fake device vtable, exercises the gated copiers, restores globals, and releases the region.
         unsafe {
             let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(base, 0);

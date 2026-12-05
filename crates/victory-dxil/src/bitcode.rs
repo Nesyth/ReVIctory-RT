@@ -113,9 +113,8 @@ pub enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
-    // Kept for LLVM bitcode opcode completeness; f32->f16 uses dx.op.legacyF32ToF16
-    // (`f16_result` / `f16_toward_zero`) to match RDNA rounding/overflow semantics.
-    #[allow(dead_code)]
+    // f32->f16 uses dx.op.legacyF32ToF16 (`f16_result` / `f16_toward_zero`)
+    // where RDNA rounding/overflow semantics are required.
     FpTrunc = 7,
     FpExt = 8,
     Bitcast = 11,
@@ -131,7 +130,6 @@ pub mod pred {
     pub const OLE: u8 = 5;
     // Not emitted: the AMD D3D12 driver treats it as UNE, so `v_cmp_lg`
     // lowers as OLT | OGT instead.
-    #[allow(dead_code)]
     pub const ONE: u8 = 6;
     pub const ORD: u8 = 7;
     pub const UNO: u8 = 8;
@@ -612,6 +610,32 @@ impl Module {
         live
     }
 
+    /// Blocks reached from the entry in reverse postorder, so every block
+    /// follows its forward predecessors.
+    fn reverse_postorder(&self) -> Vec<usize> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        post
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -769,26 +793,7 @@ impl Module {
         // its forward predecessors (drivers take a branch to an earlier
         // block for a loop's back edge).
         let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
+        let post = self.reverse_postorder();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in post.iter().enumerate() {
             pos[b] = n as u64;
@@ -1341,27 +1346,6 @@ mod tests {
         ] {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
-    fn bench_write() {
-        for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let m = synthetic(regs, stages, read);
-            let bytes = m.write();
-            let runs = 5;
-            let t = std::time::Instant::now();
-            for _ in 0..runs {
-                std::hint::black_box(m.write());
-            }
-            let per = t.elapsed() / runs;
-            println!(
-                "write {regs} regs x {stages} stages ({} insts): {per:?}, {} bytes, fnv {:#018x}",
-                m.insts.len(),
-                bytes.len(),
-                fnv(&bytes)
-            );
         }
     }
 }

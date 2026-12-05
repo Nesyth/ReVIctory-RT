@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 356" width="880" height="356" role="img" aria-label="ReVIctory AMD Primary Target Status">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="100%" stop-color="#11141c"/>
+    </linearGradient>
+    <linearGradient id="amdStripe" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="55%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="fpsBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="amberBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="12%" cy="0%" r="55%">
+      <stop offset="0%" stop-color="#ef4444" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ef4444" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="880" height="356" rx="12" fill="url(#bg)"/>
+  <rect width="880" height="356" rx="12" fill="url(#glow)"/>
+  <rect x="0.75" y="0.75" width="878.5" height="354.5" rx="11.25" fill="none" stroke="#232938" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="3" rx="1.5" fill="url(#amdStripe)"/>
+
+  <!-- Header -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <rect x="24" y="20" width="54" height="22" rx="4" fill="#ef4444" fill-opacity="0.18" stroke="#ef4444" stroke-opacity="0.6"/>
+    <text x="51" y="35" fill="#fca5a5" font-size="11" font-weight="700" text-anchor="middle" letter-spacing="0.8">AMD</text>
+    <text x="88" y="36" fill="#eef1f6" font-size="16" font-weight="700">Primary Target · RDNA 3 &amp; 4 (Wave64 Native)</text>
+    <text x="856" y="35" fill="#7c8696" font-size="11.5" font-weight="600" text-anchor="end">LAUNCHER v0.5.0 · 2026-12-04</text>
+    <text x="24" y="56" fill="#8b95a7" font-size="11.5">Measured on Ryzen 9 9950X3D · 64 GB RAM · Radeon RX 9070 XT (16 GB) · Series X 4K · Default Presets</text>
+  </g>
+
+  <line x1="24" y1="68" x2="856" y2="68" stroke="#1e2432" stroke-width="1"/>
+
+  <!-- Top 4 KPI Tiles -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <!-- Tile 1: Unlocked FPS -->
+    <rect x="24" y="80" width="198" height="84" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="38" y="100" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">UNLOCKED FRAME RATE</text>
+    <text x="38" y="128" fill="#4ade80" font-size="24" font-weight="700">~47 fps</text>
+    <text x="130" y="126" fill="#94a3b8" font-size="11">up to 68</text>
+    <rect x="38" y="138" width="170" height="5" rx="2.5" fill="#1e2432"/>
+    <rect x="38" y="138" width="132" height="5" rx="2.5" fill="url(#fpsBar)"/>
+    <text x="38" y="156" fill="#7c8696" font-size="10">47.2 med · 33–66 cruise/idle</text>
+
+    <!-- Tile 2: Locked Cap -->
+    <rect x="234" y="80" width="198" height="84" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="248" y="100" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">DEFAULT CAP · PACING</text>
+    <text x="248" y="128" fill="#eef1f6" font-size="24" font-weight="700">30 fps</text>
+    <rect x="348" y="110" width="68" height="19" rx="9.5" fill="#22c55e" fill-opacity="0.16" stroke="#22c55e" stroke-opacity="0.5"/>
+    <text x="382" y="123" fill="#4ade80" font-size="10" font-weight="700" text-anchor="middle">STEADY</text>
+    <text x="248" y="146" fill="#94a3b8" font-size="10.5">Triple-buffered ALLOW_TEARING</text>
+    <text x="248" y="158" fill="#7c8696" font-size="10">Win11 EcoQoS opt-out · Dual-CCD</text>
+
+    <!-- Tile 3: Submit Prep & Thin -->
+    <rect x="444" y="80" width="198" height="84" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="458" y="100" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">CPU &amp; SUBMIT PREP</text>
+    <text x="458" y="128" fill="#fbbf24" font-size="24" font-weight="700">~8.6 ms</text>
+    <rect x="458" y="138" width="170" height="5" rx="2.5" fill="#1e2432"/>
+    <rect x="458" y="138" width="110" height="5" rx="2.5" fill="url(#amberBar)"/>
+    <text x="458" y="156" fill="#7c8696" font-size="10">30+ recomp fns · async Opus/DSP</text>
+
+    <!-- Tile 4: Memory & VRAM -->
+    <rect x="654" y="80" width="202" height="84" rx="8" fill="#121620" stroke="#222838"/>
+    <text x="668" y="100" fill="#8b95a7" font-size="10.5" font-weight="600" letter-spacing="0.6">MEMORY &amp; VRAM CUTS</text>
+    <text x="668" y="128" fill="#38bdf8" font-size="24" font-weight="700">-10 GiB</text>
+    <text x="766" y="126" fill="#94a3b8" font-size="11">WS RAM</text>
+    <text x="668" y="146" fill="#94a3b8" font-size="10.5">-7.5 GiB commit · 8–16 GB tiers</text>
+    <text x="668" y="158" fill="#7c8696" font-size="10">&lt;4 GiB heap guard · BAR cap</text>
+  </g>
+
+  <!-- 2x3 Feature Cards -->
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <!-- Row 1 Col 1 -->
+    <rect x="24" y="176" width="270" height="76" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="38" cy="194" r="4" fill="#22c55e"/>
+    <text x="49" y="198" fill="#eef1f6" font-size="12" font-weight="700">Upscaling &amp; Frame Gen</text>
+    <text x="38" y="216" fill="#aeb7c6" font-size="11">FSR 4 (default) &amp; FSR 3.1 · HUD-less FG</text>
+    <text x="38" y="232" fill="#7c8696" font-size="10.5">Native AA → Ultra Perf · Series X &amp; S</text>
+    <text x="38" y="245" fill="#7c8696" font-size="10">4K on Series X · 1080p on Series S</text>
+
+    <!-- Row 1 Col 2 -->
+    <rect x="305" y="176" width="270" height="76" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="319" cy="194" r="4" fill="#22c55e"/>
+    <text x="330" y="198" fill="#eef1f6" font-size="12" font-weight="700">Visuals &amp; Anti-Flicker</text>
+    <text x="319" y="216" fill="#aeb7c6" font-size="11">Stencil no-RT lighting + GBuffer normals</text>
+    <text x="319" y="232" fill="#7c8696" font-size="10.5">Occlusion far stand-in · UAV snapshots</text>
+    <text x="319" y="245" fill="#7c8696" font-size="10">Raw twins · car bodywork · night lights</text>
+
+    <!-- Row 1 Col 3 -->
+    <rect x="586" y="176" width="270" height="76" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="600" cy="194" r="4" fill="#22c55e"/>
+    <text x="611" y="198" fill="#eef1f6" font-size="12" font-weight="700">Streaming &amp; Shaders</text>
+    <text x="600" y="216" fill="#aeb7c6" font-size="11">Zero-freeze soft page table + race guard</text>
+    <text x="600" y="232" fill="#7c8696" font-size="10.5">All shaders native Wave64 · FP16 chains</text>
+    <text x="600" y="245" fill="#7c8696" font-size="10">Packed shader cache · 2-tier PSO lib</text>
+
+    <!-- Row 2 Col 1 -->
+    <rect x="24" y="264" width="270" height="76" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="38" cy="282" r="4" fill="#22c55e"/>
+    <text x="49" y="286" fill="#eef1f6" font-size="12" font-weight="700">Audio &amp; Controllers</text>
+    <text x="38" y="304" fill="#aeb7c6" font-size="11">Multi-threaded Opus &amp; reverb offload</text>
+    <text x="38" y="320" fill="#7c8696" font-size="10.5">Native DualSense &amp; DS4 (USB + BT HID)</text>
+    <text x="38" y="333" fill="#7c8696" font-size="10">Opt-in PS5 triggers, light bar &amp; haptics</text>
+
+    <!-- Row 2 Col 2 -->
+    <rect x="305" y="264" width="270" height="76" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="319" cy="282" r="4" fill="#22c55e"/>
+    <text x="330" y="286" fill="#eef1f6" font-size="12" font-weight="700">Display, UI &amp; Profiles</text>
+    <text x="319" y="304" fill="#aeb7c6" font-size="11">Custom sizes + Hor+ Ultrawide scaling</text>
+    <text x="319" y="320" fill="#7c8696" font-size="10.5">Save Profiles &amp; in-game Account Picker</text>
+    <text x="319" y="333" fill="#7c8696" font-size="10">Auto Win10 Agility SDK one-click setup</text>
+
+    <!-- Row 2 Col 3 -->
+    <rect x="586" y="264" width="270" height="76" rx="8" fill="#10131b" stroke="#1e2432"/>
+    <circle cx="600" cy="282" r="4" fill="#f59e0b"/>
+    <text x="611" y="286" fill="#eef1f6" font-size="12" font-weight="700">Ray Tracing &amp; Opt-In Speedups</text>
+    <text x="600" y="304" fill="#aeb7c6" font-size="11">-RayTracing works (~15 fps, optimising)</text>
+    <text x="600" y="320" fill="#7c8696" font-size="10.5">Opt-in VICTORY_THIN_SPLIT (~40% faster)</text>
+    <text x="600" y="333" fill="#7c8696" font-size="10">Opt-in VICTORY_BCPACK_FAST_BC7 (BMI2)</text>
+  </g>
+</svg>

@@ -417,11 +417,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, asked: Asked) {
     let site = format_args!("{:#x}", TITLE.window_at + TITLE.site);
     match done {
         Patched::Done => {
-            println!("texture streaming: the title's level pump retires finished batches before it issues more");
-            tracing::info!(%site, "texture streaming: the title's level pump at title+site patched to retire what is done first (VICTORY_TITLE_PUMP_RETIRE)");
+            tracing::info!(%site, "texture streaming: the title's level pump at title+site patched to retire finished batches before issuing more (VICTORY_TITLE_PUMP_RETIRE)");
         }
         Patched::Differs => {
-            println!("texture streaming: level pump not patched (another build of the title?)");
             tracing::warn!(%site, "texture streaming: level pump not patched, the title's bytes there are not the ones expected (another build?)");
         }
         Patched::Failed(why) => tracing::warn!(%site, why, "texture streaming: level pump not patched"),

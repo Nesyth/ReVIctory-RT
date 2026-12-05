@@ -164,6 +164,7 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
+        // SAFETY: caller guarantees `base..base + size` is the mapped title image and `pool` is valid for detours.
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {

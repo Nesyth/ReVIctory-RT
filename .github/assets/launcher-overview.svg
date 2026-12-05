@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 284" width="880" height="284" role="img" aria-label="ReVIctory Tactical Slate Launcher v0.5.0 Layout">
+  <defs>
+    <linearGradient id="bgL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="100%" stop-color="#11141c"/>
+    </linearGradient>
+    <linearGradient id="topL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="55%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="284" rx="12" fill="url(#bgL)"/>
+  <rect x="0.75" y="0.75" width="878.5" height="282.5" rx="11.25" fill="none" stroke="#232938" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="3" rx="1.5" fill="url(#topL)"/>
+
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <!-- Simulated Top Bar -->
+    <rect x="20" y="16" width="840" height="34" rx="6" fill="#0f121a" stroke="#1e2432"/>
+    <text x="34" y="37" fill="#f8fafc" font-size="12.5" font-weight="800">ReVIctory</text>
+    <text x="102" y="37" fill="#7c8696" font-size="10.5" font-weight="600">v0.5.0</text>
+    <!-- Tabs -->
+    <rect x="164" y="21" width="54" height="24" rx="4" fill="#f59e0b" fill-opacity="0.16" stroke="#f59e0b" stroke-opacity="0.5"/>
+    <text x="191" y="37" fill="#fbbf24" font-size="11" font-weight="700" text-anchor="middle">Play</text>
+    <rect x="226" y="21" width="70" height="24" rx="4" fill="#151a26" stroke="#232b3d"/>
+    <text x="261" y="37" fill="#dce3ee" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+    <rect x="304" y="21" width="68" height="24" rx="4" fill="#151a26" stroke="#232b3d"/>
+    <text x="338" y="37" fill="#dce3ee" font-size="11" font-weight="600" text-anchor="middle">Profiles</text>
+    <!-- GPU Pill -->
+    <rect x="614" y="21" width="234" height="24" rx="4" fill="#121722" stroke="#293246"/>
+    <circle cx="628" cy="33" r="3.5" fill="#22c55e"/>
+    <text x="639" y="37" fill="#dce3ee" font-size="10.5" font-weight="600">GPU Selector · Auto Vendor &amp; VRAM</text>
+
+    <!-- Column 1: Play Hub -->
+    <rect x="20" y="62" width="246" height="164" rx="8" fill="#121620" stroke="#2a2820"/>
+    <rect x="20" y="62" width="246" height="2.5" rx="1" fill="#f59e0b"/>
+    <text x="34" y="84" fill="#fbbf24" font-size="11" font-weight="700" letter-spacing="0.6">TAB 1 · PLAY (HERO HUB)</text>
+    <text x="34" y="104" fill="#eef1f6" font-size="11.5" font-weight="600">4-Column Telemetry Strip:</text>
+    <text x="34" y="122" fill="#aeb7c6" font-size="10.5">• Active Save Profile + Manage</text>
+    <text x="34" y="138" fill="#aeb7c6" font-size="10.5">• Display, Upscaler &amp; Cap summary</text>
+    <text x="34" y="154" fill="#aeb7c6" font-size="10.5">• System Health (Pagefile &amp; Cache)</text>
+    <text x="34" y="170" fill="#aeb7c6" font-size="10.5">• Live job progress &amp; Cancel strip</text>
+    <rect x="34" y="186" width="218" height="26" rx="4" fill="#f59e0b" fill-opacity="0.18" stroke="#f59e0b" stroke-opacity="0.6"/>
+    <text x="143" y="203" fill="#fbbf24" font-size="11" font-weight="700" text-anchor="middle">WARM FIRST  →  PLAY</text>
+
+    <!-- Column 2: Settings (4 Sub-Pages) -->
+    <rect x="278" y="62" width="356" height="164" rx="8" fill="#121620" stroke="#222a3a"/>
+    <rect x="278" y="62" width="356" height="2.5" rx="1" fill="#38bdf8"/>
+    <text x="292" y="84" fill="#38bdf8" font-size="11" font-weight="700" letter-spacing="0.6">TAB 2 · SETTINGS (4 SUB-PAGES + INLINE HELP)</text>
+
+    <rect x="290" y="94" width="162" height="56" rx="5" fill="#0d1018" stroke="#1e2535"/>
+    <text x="299" y="110" fill="#eef1f6" font-size="11" font-weight="700">Display &amp; Output</text>
+    <text x="299" y="125" fill="#8b95a7" font-size="9.5">720p–5K2K · Hor+ UW</text>
+    <text x="299" y="139" fill="#8b95a7" font-size="9.5">Cap · Borderless · Series X/S</text>
+
+    <rect x="460" y="94" width="162" height="56" rx="5" fill="#0d1018" stroke="#1e2535"/>
+    <text x="469" y="110" fill="#eef1f6" font-size="11" font-weight="700">Upscaling &amp; Quality</text>
+    <text x="469" y="125" fill="#8b95a7" font-size="9.5">FSR 4/3.1 · DLSS · MFG</text>
+    <text x="469" y="139" fill="#8b95a7" font-size="9.5">Native AA–Ultra · RT · PC High</text>
+
+    <rect x="290" y="158" width="162" height="56" rx="5" fill="#0d1018" stroke="#1e2535"/>
+    <text x="299" y="174" fill="#eef1f6" font-size="11" font-weight="700">Engine &amp; Memory</text>
+    <text x="299" y="189" fill="#8b95a7" font-size="9.5">Fast/Safe · Threads · In-place</text>
+    <text x="299" y="203" fill="#8b95a7" font-size="9.5">Pagefile setup · VICTORY_*</text>
+
+    <rect x="460" y="158" width="162" height="56" rx="5" fill="#0d1018" stroke="#1e2535"/>
+    <text x="469" y="174" fill="#eef1f6" font-size="11" font-weight="700">Game &amp; Cache</text>
+    <text x="469" y="189" fill="#8b95a7" font-size="9.5">Exe check · Skip Intro</text>
+    <text x="469" y="203" fill="#8b95a7" font-size="9.5">Translate · Warm Used/All · Logs</text>
+
+    <!-- Column 3: Profiles -->
+    <rect x="646" y="62" width="214" height="164" rx="8" fill="#121620" stroke="#1f2f26"/>
+    <rect x="646" y="62" width="214" height="2.5" rx="1" fill="#22c55e"/>
+    <text x="660" y="84" fill="#4ade80" font-size="11" font-weight="700" letter-spacing="0.6">TAB 3 · PROFILES</text>
+    <text x="660" y="104" fill="#eef1f6" font-size="11.5" font-weight="600">Isolated Save Manager</text>
+    <text x="660" y="124" fill="#aeb7c6" font-size="10.5">• Create &amp; switch profiles</text>
+    <text x="660" y="140" fill="#aeb7c6" font-size="10.5">• Rename &amp; delete safely</text>
+    <text x="660" y="156" fill="#aeb7c6" font-size="10.5">• Separate runs &amp; testing</text>
+    <text x="660" y="176" fill="#7c8696" font-size="10">Synced with the in-game</text>
+    <text x="660" y="191" fill="#7c8696" font-size="10">Account Picker (Y / Tools)</text>
+
+    <!-- Bottom Helper Strip -->
+    <rect x="20" y="238" width="840" height="32" rx="6" fill="#10131b" stroke="#1e2432"/>
+    <text x="34" y="258" fill="#dce3ee" font-size="10.5" font-weight="600">BUILT-IN AUTOMATION:</text>
+    <text x="176" y="258" fill="#8b95a7" font-size="10.5">Win10 Agility SDK 1.621.0 one-click installer  ·  32 GB+ Pagefile helper  ·  Bundled zlib FidelityFX &amp; Streamline DLLs  ·  Q/E tabs · Enter play · Esc back</text>
+  </g>
+</svg>

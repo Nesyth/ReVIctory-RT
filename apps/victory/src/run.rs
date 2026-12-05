@@ -173,6 +173,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before anything else lands below 4 GiB: room for the title's
+        // 32-bit graphics heap (`VICTORY_LOW_WINDOW_MB`).
+        victory_hle::modules::xmem::reserve_low_window();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -288,6 +291,15 @@ pub fn run(
         save_profile,
         saves_dir.display()
     );
+    // Last run's saves kept before this one touches them: a launch is the
+    // only moment the layer knows a session is about to start.
+    if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
+        match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
+            Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+        }
+    }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
@@ -364,9 +376,42 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
+        use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        let style = match std::env::var("VICTORY_PROMPTS") {
+            Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
+            Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
+            _ => None,
+        };
+        // The hook reads addresses that are fixed in this title build only.
+        const SUPPORTED: &str =
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        if let Some(style) = style {
+            if hash.as_str() == SUPPORTED {
+                let offsets = HookOffsets {
+                    movie_address_builder: PointerOffset(0x62f_3388),
+                    string_assign: CodeOffset(0xeb_ba60),
+                };
+                // SAFETY: the title image matches these offsets and has not run.
+                match unsafe { crate::prompts::hook::install(&image, offsets, style) } {
+                    Ok(()) => tracing::info!(?style, "button prompts enabled"),
+                    Err(error) => tracing::warn!(%error, ?style, "could not enable button prompts"),
+                }
+            } else {
+                tracing::warn!(
+                    build = %hash,
+                    ?style,
+                    "button prompts are unavailable for this title build"
+                );
+            }
+        }
+    }
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe {
+            victory_loader::write_sites::apply_asked(&image_name, image.base(), size);
+            victory_loader::watchdog::apply_asked(image.base(), size, &hash);
+        }
     }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
     // VICTORY_RECOMP_RING / VICTORY_RECOMP_READBACK): replaces hot
@@ -510,6 +555,42 @@ pub fn run(
     // without it): more batches in its ring, bigger texture job lists.
     #[cfg(windows)]
     if execute {
+        // Auto-scale the title's own texture level pool by dedicated GPU VRAM
+        // when the user has not explicitly set `VICTORY_TITLE_TEX_POOL_MB`,
+        // keeping lower-VRAM cards (8-12 GB) out of WDDM paging and trimming
+        // unnecessary RAM/VRAM over-allocation on 16 GB cards too.
+        if std::env::var_os("VICTORY_TITLE_TEX_POOL_MB").is_none() {
+            let vram_mb = victory_hle::dedicated_vram_mb();
+            let series_s = matches!(console, Console::SeriesS);
+            let mut auto_pool_mb: Option<u32> = match vram_mb {
+                // Series X (Anaconda) asserts if its TileHeap hits 100% below
+                // 2,048 MB during heavy streaming; Series S fits in 1,536 MB.
+                1..=8192 => Some(if series_s { 1536 } else { 2048 }),
+                8193..=10240 => Some(2048),
+                10241..=12288 => Some(2560),
+                12289..=16896 => Some(if series_s { 2048 } else { 3600 }),
+                _ => None,
+            };
+            // On PCs with <= 16 GiB physical RAM, also cap the title texture
+            // pool to 2,048 MB (1,536 MB on Series S) so CPU working set +
+            // WDDM commit stay safe.
+            if let Some(ram_mb) = total_ram_mb()
+                && ram_mb <= 17_408
+            {
+                let cap = if series_s { 1536 } else { 2048 };
+                auto_pool_mb = Some(auto_pool_mb.map_or(cap, |mb| mb.min(cap)));
+            }
+            if let Some(mb) = auto_pool_mb {
+                // SAFETY: set once on the main startup thread before the title
+                // begins executing or spawning worker threads.
+                unsafe { std::env::set_var("VICTORY_TITLE_TEX_POOL_MB", mb.to_string()) };
+                tracing::info!(
+                    vram_mb,
+                    title_tex_pool_mb = mb,
+                    "auto-scaled title texture level pool to GPU VRAM / host RAM tier"
+                );
+            }
+        }
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
@@ -556,9 +637,9 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
         // (Series S: the title fits its interface to the output itself.)
         let own_interface = matches!(console, Console::SeriesS);
+        // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_none(), own_interface) };
     }
     // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
@@ -570,10 +651,24 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
         // Opt-in persistent LOD and culling overrides (VICTORY_LOD_SCALE,
         // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
+    // The title's pad effects on a DualSense or DualShock 4
+    // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log
+    // (VICTORY_PAD_EFFECTS_LOG); off without them.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
+        // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
+        // SAFETY: as above.
+        unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -1017,6 +1112,16 @@ mod cpu_check_tests {
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
     }
+}
+
+#[cfg(windows)]
+fn total_ram_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain zeroed POD struct sized by `dwLength`.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: valid mutable pointer to initialized `MEMORYSTATUSEX`.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys >> 20)
 }
 
 #[cfg(not(windows))]

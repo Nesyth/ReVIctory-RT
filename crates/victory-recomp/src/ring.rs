@@ -323,6 +323,7 @@ mod tests {
         let mut ctx = vec![0u8; 0x100];
         let mut cursor = ring_base + u64::from(page_size);
         let mut left = page_size;
+        // SAFETY: `ctx` is `0x100` bytes; offsets `0x90` (`u64`) and `0x98` (`u32`) are in bounds and aligned.
         unsafe {
             *(ctx.as_mut_ptr().add(0x90) as *mut u64) = cursor;
             *(ctx.as_mut_ptr().add(0x98) as *mut u32) = left;
@@ -338,8 +339,11 @@ mod tests {
             (200_000, 256), // overflows remaining bytes -> must return null and leave state unchanged
         ] {
             let (exp_ret, exp_cursor, exp_left) = reference_bump(cursor, left, size, align, ring_base);
+            // SAFETY: `ctx` is a valid `0x100`-byte test ring context with initialized cursor and remaining count.
             let got_ret = unsafe { bump_alloc_fast_inner(ctx.as_mut_ptr(), size, align, ring_base) } as u64;
+            // SAFETY: offset `0x90` is an initialized, aligned `u64` within `ctx`.
             let got_cursor = unsafe { *(ctx.as_ptr().add(0x90) as *const u64) };
+            // SAFETY: offset `0x98` is an initialized, aligned `u32` within `ctx`.
             let got_left = unsafe { *(ctx.as_ptr().add(0x98) as *const u32) };
             assert_eq!((got_ret, got_cursor, got_left), (exp_ret, exp_cursor, exp_left));
             cursor = got_cursor;
@@ -356,14 +360,18 @@ mod tests {
         // Power-of-two (256 KiB): shift path.
         for page in [0usize, 1, 17, 63] {
             let ptr = (ring_base + (page as u64) * 0x40000 + 0x1230) as *mut u8;
+            // SAFETY: `page < num_pages`, so the indexed page record lies within `records`.
             unsafe { inc_page_users_inner(ptr, ring_base, 0x40000, records.as_ptr() as usize) };
+            // SAFETY: `page * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF` is an aligned `u32` within `records`.
             let count = unsafe { *(records.as_ptr().add(page * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF) as *const u32) };
             assert_eq!(count, 1);
         }
 
         // Non-power-of-two fallback (e.g. 0x30000).
         let ptr = (ring_base + 5 * 0x30000 + 0x40) as *mut u8;
+        // SAFETY: page index 5 is `< num_pages`, so the target record lies within `records`.
         unsafe { inc_page_users_inner(ptr, ring_base, 0x30000, records.as_ptr() as usize) };
+        // SAFETY: page 5's user-count field is an aligned `u32` within `records`.
         let count = unsafe { *(records.as_ptr().add(5 * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF) as *const u32) };
         assert_eq!(count, 1);
     }
@@ -385,6 +393,8 @@ mod tests {
         }
 
         let img_size = 0x800_0000usize;
+        // SAFETY: reserves and commits synthetic RWX image pages via `VirtualAlloc`, installs a tail-jump stub and
+        // ring globals at committed RVAs, exercises `recomp_ring_alloc_gfx`, restores globals, and frees the region.
         unsafe {
             let base = VirtualAlloc(std::ptr::null(), img_size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(base, 0);

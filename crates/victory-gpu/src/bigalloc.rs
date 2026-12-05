@@ -100,10 +100,10 @@ fn class(size: usize) -> usize {
 }
 
 /// Bytes of kept blocks at most, and the largest block kept.
-const KEPT_BYTES: usize = 256 << 20;
-const KEPT_LARGEST: usize = 64 << 20;
+const KEPT_BYTES: usize = 64 << 20;
+const KEPT_LARGEST: usize = 32 << 20;
 /// Places for kept blocks.
-const KEPT_PLACES: usize = 128;
+const KEPT_PLACES: usize = 64;
 
 /// Kept blocks (address and size; 0: a free place) and their bytes, under a
 /// lock of its own that never allocates.
@@ -189,6 +189,55 @@ fn let_go(at: *mut u8, size: usize) {
     }
     KEPT_COUNTS[3].fetch_add(1, Relaxed);
     system_free(at);
+}
+
+/// Releases all cached >= 1 MiB virtual blocks back to the OS immediately.
+pub(crate) fn trim() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut to_free = [(0usize, 0usize); KEPT_PLACES];
+    let mut count = 0usize;
+    {
+        let mut k = kept();
+        for slot in &mut k.blocks {
+            if slot.0 != 0 {
+                to_free[count] = std::mem::take(slot);
+                count += 1;
+            }
+        }
+        k.bytes = 0;
+    }
+    for &(at, _) in &to_free[..count] {
+        KEPT_COUNTS[3].fetch_add(1, Relaxed);
+        system_free(at as *mut u8);
+    }
+}
+
+/// Periodically drains cached >= 1 MiB blocks (every 15 s) so burst
+/// allocations do not stay committed indefinitely.
+#[cfg(windows)]
+pub(crate) fn trim_periodic() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 15_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    trim();
+}
+
+/// Forces `mimalloc` to purge unused segments back to the OS when `mimalloc`
+/// is the active backing allocator (a no-op on `std::alloc::System`).
+#[cfg(windows)]
+pub(crate) fn collect_mimalloc() {
+    if !use_mimalloc() {
+        return;
+    }
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect` is thread-safe and linked via the `mimalloc` crate.
+    unsafe { mi_collect(true) };
 }
 
 /// Whether a block of `layout` is asked of the system directly.

@@ -122,10 +122,12 @@ fn asked(var: &str, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
     let spec = std::env::var(var).ok()?;
     let value = parse(&spec, range.clone());
     if value.is_none() && !is_off(&spec) {
-        eprintln!(
-            "VIctory: {var}={spec}: expected {} to {}, or 0/off for the title's own",
-            range.start(),
-            range.end()
+        tracing::warn!(
+            var,
+            spec,
+            min = *range.start(),
+            max = *range.end(),
+            "invalid detail setting: expected value in range, or 0/off for the title's own"
         );
     }
     value
@@ -252,7 +254,6 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                 tracing::warn!(site = %offset, what = site.what, why, "detail: not patched");
             }
         }
-        println!("detail: {} ({value}) at title+{offset}: {done:?}", site.what);
         // (Only in the build whose code writes these globals.)
         if done == Patched::Done {
             held.extend(globals);

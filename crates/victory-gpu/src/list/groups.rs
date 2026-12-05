@@ -408,7 +408,7 @@ pub(crate) enum Plan {
 /// compute work before them (argument clamps, expansions) and indirect ones
 /// host copies; copies, resolves and clears may be done by host shaders.
 /// Anything not known is everything.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn widen(scope: u32) -> u32 {
     use sync::*;
     if scope == NONE {
@@ -746,7 +746,6 @@ pub(crate) fn plan(items: &[Item], enhanced: bool, texture: impl Fn(This) -> Tex
 
 /// [`plan`], and with `targets` ([`targets`]; enhanced barriers only) a
 /// texture's target writes before go into the global barrier.
-#[allow(dead_code)]
 pub(crate) fn plan_with(items: &[Item], enhanced: bool, targets: bool, texture: impl Fn(This) -> Texture) -> Plan {
     plan_with_info(items, enhanced, targets, texture).0
 }
@@ -1503,12 +1502,16 @@ mod gpu {
                 WaitForSingleObject(event, INFINITE);
                 assert!(device.GetDeviceRemovedReason().is_ok(), "the device lives");
                 let values: Vec<u32> = read(&back, bytes as usize)
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
                     .collect();
                 let t: Vec<u64> = read(&stamps_back, 16)
-                    .chunks_exact(8)
-                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from_le_bytes(c))
                     .collect();
                 (values, t[1].wrapping_sub(t[0]) as f64 / frequency * 1e3)
             };

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 314" width="880" height="314" role="img" aria-label="ReVIctory VRAM Residency Tiers and Memory Architecture">
+  <defs>
+    <linearGradient id="bgM" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="100%" stop-color="#11141c"/>
+    </linearGradient>
+    <linearGradient id="topM" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="60%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="314" rx="12" fill="url(#bgM)"/>
+  <rect x="0.75" y="0.75" width="878.5" height="312.5" rx="11.25" fill="none" stroke="#232938" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="3" rx="1.5" fill="url(#topM)"/>
+
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Inter, sans-serif">
+    <!-- Header -->
+    <text x="24" y="32" fill="#eef1f6" font-size="15" font-weight="700">Streaming &amp; Graphics Memory · Automatic VRAM Residency Tiers</text>
+    <text x="856" y="32" fill="#38bdf8" font-size="11" font-weight="700" text-anchor="end">-10 GiB WS RAM · -7.5 GiB COMMIT</text>
+    <line x1="24" y1="45" x2="856" y2="45" stroke="#1e2432"/>
+
+    <!-- Legend -->
+    <rect x="24" y="56" width="10" height="10" rx="2" fill="#38bdf8"/>
+    <text x="40" y="65" fill="#aeb7c6" font-size="10.5">BAR Window Cap (target - 5%)</text>
+    <rect x="218" y="56" width="10" height="10" rx="2" fill="#22c55e"/>
+    <text x="234" y="65" fill="#aeb7c6" font-size="10.5">Evict Sweep Line</text>
+    <rect x="352" y="56" width="10" height="10" rx="2" fill="#f59e0b"/>
+    <text x="368" y="65" fill="#aeb7c6" font-size="10.5">New-Texture Ceiling</text>
+    <rect x="506" y="56" width="10" height="10" rx="2" fill="#1e2536"/>
+    <text x="522" y="65" fill="#7c8696" font-size="10.5">OS / Driver Headroom (100% Windows Budget)</text>
+
+    <!-- 4 Tier Rows (Bar area: x=176, width=500 -> 5px per %) -->
+    <!-- Tier 1: <= 8 GB -->
+    <rect x="24" y="76" width="832" height="36" rx="6" fill="#121620" stroke="#222938"/>
+    <text x="36" y="98" fill="#eef1f6" font-size="11.5" font-weight="700">≤ 8 GB VRAM</text>
+    <rect x="176" y="87" width="500" height="14" rx="4" fill="#1b2130"/>
+    <rect x="176" y="87" width="430" height="14" rx="4" fill="#f59e0b" fill-opacity="0.82"/>
+    <rect x="176" y="87" width="390" height="14" rx="4" fill="#22c55e" fill-opacity="0.88"/>
+    <rect x="176" y="87" width="365" height="14" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+    <text x="690" y="98" fill="#fbbf24" font-size="10.5" font-weight="600">78% / 86% · Auto Series S</text>
+
+    <!-- Tier 2: 8-12 GB -->
+    <rect x="24" y="118" width="832" height="36" rx="6" fill="#121620" stroke="#222938"/>
+    <text x="36" y="140" fill="#eef1f6" font-size="11.5" font-weight="700">8 – 12 GB VRAM</text>
+    <rect x="176" y="129" width="500" height="14" rx="4" fill="#1b2130"/>
+    <rect x="176" y="129" width="440" height="14" rx="4" fill="#f59e0b" fill-opacity="0.82"/>
+    <rect x="176" y="129" width="400" height="14" rx="4" fill="#22c55e" fill-opacity="0.88"/>
+    <rect x="176" y="129" width="375" height="14" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+    <text x="690" y="140" fill="#dce3ee" font-size="10.5">BAR 75% · Evict 80% · Cap 88%</text>
+
+    <!-- Tier 3: 12-16 GB -->
+    <rect x="24" y="160" width="832" height="36" rx="6" fill="#121620" stroke="#222938"/>
+    <text x="36" y="182" fill="#eef1f6" font-size="11.5" font-weight="700">12 – 16 GB VRAM</text>
+    <rect x="176" y="171" width="500" height="14" rx="4" fill="#1b2130"/>
+    <rect x="176" y="171" width="425" height="14" rx="4" fill="#f59e0b" fill-opacity="0.82"/>
+    <rect x="176" y="171" width="375" height="14" rx="4" fill="#22c55e" fill-opacity="0.88"/>
+    <rect x="176" y="171" width="350" height="14" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+    <text x="690" y="182" fill="#dce3ee" font-size="10.5">BAR 70% · Evict 75% · Cap 85%</text>
+
+    <!-- Tier 4: > 16 GB -->
+    <rect x="24" y="202" width="832" height="36" rx="6" fill="#121620" stroke="#222938"/>
+    <text x="36" y="224" fill="#eef1f6" font-size="11.5" font-weight="700">&gt; 16 GB VRAM</text>
+    <rect x="176" y="213" width="500" height="14" rx="4" fill="#1b2130"/>
+    <rect x="176" y="213" width="465" height="14" rx="4" fill="#f59e0b" fill-opacity="0.82"/>
+    <rect x="176" y="213" width="425" height="14" rx="4" fill="#22c55e" fill-opacity="0.88"/>
+    <rect x="176" y="213" width="400" height="14" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+    <text x="690" y="224" fill="#dce3ee" font-size="10.5">BAR 80% · Evict 85% · Cap 93%</text>
+
+    <!-- Bottom 3 Pillars -->
+    <rect x="24" y="250" width="270" height="50" rx="6" fill="#10131b" stroke="#1e2432"/>
+    <text x="36" y="269" fill="#38bdf8" font-size="11" font-weight="700">Soft Page Table + Race Guard</text>
+    <text x="36" y="286" fill="#8b95a7" font-size="10">Lazy 64 KiB maps · VICTORY_COMING_WAITS</text>
+
+    <rect x="305" y="250" width="270" height="50" rx="6" fill="#10131b" stroke="#1e2432"/>
+    <text x="317" y="269" fill="#4ade80" font-size="11" font-weight="700">&lt; 4 GiB Graphics Heap Guard</text>
+    <text x="317" y="286" fill="#8b95a7" font-size="10">256 MiB placeholder · zero commit cost</text>
+
+    <rect x="586" y="250" width="270" height="50" rx="6" fill="#10131b" stroke="#1e2432"/>
+    <text x="598" y="269" fill="#fbbf24" font-size="11" font-weight="700">Block Repack &amp; Neutral Slots</text>
+    <text x="598" y="286" fill="#8b95a7" font-size="10">Repacks idle blocks · never reads stale data</text>
+  </g>
+</svg>

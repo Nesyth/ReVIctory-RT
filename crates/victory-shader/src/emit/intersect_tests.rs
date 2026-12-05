@@ -860,8 +860,8 @@ fn mask_operations_on_a_joined_number_give_the_number() {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            for t in 0..THREADS as usize {
-                assert_eq!(out[0][t], want, "{label} {constants:x?} thread {t}");
+            for (t, &got) in out[0][..THREADS as usize].iter().enumerate() {
+                assert_eq!(got, want, "{label} {constants:x?} thread {t}");
             }
         }
         ran += 1;

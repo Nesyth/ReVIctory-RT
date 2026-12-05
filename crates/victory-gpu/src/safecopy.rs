@@ -732,57 +732,6 @@ mod tests {
         }
     }
 
-    /// What the copies cost (ignored: a measurement): 64 KiB pieces of
-    /// scattered memory into a buffer the card reads, by the kernel and here.
-    #[test]
-    #[ignore]
-    fn copy_costs() {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        assert!(on());
-        let Some(host) = crate::host::host() else { return };
-        const N: usize = 128 << 20;
-        let from = Pages::new(N);
-        from.fill();
-        let (_buffer, shared) = host.shared_buffer(N as u64).expect("a shared buffer");
-        let plain = Pages::new(N);
-        plain.fill();
-        for (what, to) in [("a buffer the card reads", shared), ("plain memory", plain.0)] {
-            for piece in [256usize, 4 << 10, 64 << 10] {
-                let count = (N / piece).min(4096);
-                // A different, scattered piece each time.
-                let at = |i: usize| (i * 7919 % (N / piece)) * piece;
-                let time = |f: &dyn Fn(usize) -> bool| {
-                    let mut best = f64::MAX;
-                    for _ in 0..5 {
-                        let t = std::time::Instant::now();
-                        for i in 0..count {
-                            assert!(f(at(i)));
-                        }
-                        best = best.min(t.elapsed().as_secs_f64());
-                    }
-                    (best * 1e6 / count as f64, count as f64 * piece as f64 / best / 1e9)
-                };
-                // SAFETY: inside the buffers.
-                let kernel = time(&|o| unsafe {
-                    let mut done = 0;
-                    ReadProcessMemory(GetCurrentProcess(), from.0.add(o).cast(), to.add(o).cast(), piece, &mut done) != 0
-                });
-                // SAFETY: as above.
-                let here = time(&|o| unsafe { copy(to.add(o), from.0.add(o), piece) });
-                // SAFETY: as above.
-                let std_copy = time(&|o| unsafe {
-                    std::ptr::copy_nonoverlapping(from.0.add(o), to.add(o), piece);
-                    true
-                });
-                println!(
-                    "{piece:>6} bytes into {what}: kernel {:.2} us ({:.1} GB/s), rep movsb {:.2} us ({:.1} GB/s), memcpy {:.2} us ({:.1} GB/s)",
-                    kernel.0, kernel.1, here.0, here.1, std_copy.0, std_copy.1
-                );
-            }
-        }
-    }
-
     /// Missing, forbidden and read-only pages: the copy fails, at any byte,
     /// and the process goes on.
     #[test]

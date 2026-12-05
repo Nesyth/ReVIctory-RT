@@ -99,25 +99,49 @@ pub(crate) fn wanted() -> bool {
             tier,
             on,
             floor_kb = floor() >> 10,
+            all = all(),
             "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND=1)"
         );
         on
     })
 }
 
-fn parse_floor(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(1 << 20, |kb| kb.max(64).saturating_mul(1024))
+/// `VICTORY_LEVELS_ALL=1`: any large 2D single-layer mipmapped texture the
+/// title fills may be made level by level, even when all its memory is
+/// already committed (off by default; [`wanted`] still has to be on).
+pub(crate) fn all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEVELS_ALL").is_some_and(|v| v == "1"))
 }
 
-/// The bytes from which a texture is made this way: a megabyte, or
-/// `VICTORY_LEVELS_MIN_KB`. (The accounting of run 189: the levels not
-/// held are 1.9 MB a copy on some 1,600 copies; a 512x512 texture has six
-/// tiles at most, and most of the calls for nothing.)
+/// The floor for an explicit `VICTORY_LEVELS_MIN_KB` (at least 64 KiB), or
+/// else: 256 KiB on a card of 9 GiB or less, a megabyte above that.
+fn parse_floor_for(value: Option<&str>, vram_budget: Option<u64>) -> u64 {
+    const SMALL_VRAM_CEILING: u64 = 9 << 30;
+    if let Some(kb) = value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return kb.max(64).saturating_mul(1024);
+    }
+    if vram_budget.is_some_and(|budget| budget > 0 && budget <= SMALL_VRAM_CEILING) {
+        256 << 10
+    } else {
+        1 << 20
+    }
+}
+
+/// The bytes from which a texture is made this way: a megabyte (256 KiB on a
+/// card of 9 GiB or less), or `VICTORY_LEVELS_MIN_KB`. (The accounting of run
+/// 189: the levels not held are 1.9 MB a copy on some 1,600 copies; a 512x512
+/// texture has six tiles at most, and most of the calls for nothing.)
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
+    *BYTES.get_or_init(|| {
+        let value = std::env::var("VICTORY_LEVELS_MIN_KB").ok();
+        if value.as_deref().and_then(|v| v.trim().parse::<u64>().ok()).is_some() {
+            return parse_floor_for(value.as_deref(), None);
+        }
+        let budget = host().and_then(|h| h.video_memory()).map(|memory| memory[0]);
+        parse_floor_for(None, budget)
+    })
 }
 
 /// The bytes of the tiles given to textures now: the card's memory they
@@ -1480,11 +1504,11 @@ void look() {
 
     #[test]
     fn floor_saturates_instead_of_wrapping() {
-        assert_eq!(parse_floor(None), 1 << 20);
-        assert_eq!(parse_floor(Some("0")), 64 << 10);
-        assert_eq!(parse_floor(Some("2048")), 2048 << 10);
-        assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
-        assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
+        assert_eq!(parse_floor_for(None, None), 1 << 20);
+        assert_eq!(parse_floor_for(Some("0"), None), 64 << 10);
+        assert_eq!(parse_floor_for(Some("2048"), None), 2048 << 10);
+        assert_eq!(parse_floor_for(Some(&(1u64 << 54).to_string()), None), u64::MAX);
+        assert_eq!(parse_floor_for(Some(&u64::MAX.to_string()), None), u64::MAX);
     }
 
     #[test]
@@ -1590,5 +1614,26 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::parse_floor_for;
+
+    #[test]
+    fn the_floor_follows_the_card_and_the_explicit_setting() {
+        // Unset: a megabyte, 256 KiB on a card of 9 GiB or less (0 treated as unknown).
+        assert_eq!(parse_floor_for(None, None), 1 << 20);
+        assert_eq!(parse_floor_for(None, Some(0)), 1 << 20);
+        assert_eq!(parse_floor_for(None, Some(16 << 30)), 1 << 20);
+        assert_eq!(parse_floor_for(None, Some(9 << 30)), 256 << 10);
+        assert_eq!(parse_floor_for(None, Some(8 << 30)), 256 << 10);
+        // Explicit wins, in kilobytes, at least 64 KiB.
+        assert_eq!(parse_floor_for(Some("2048"), Some(8 << 30)), 2 << 20);
+        assert_eq!(parse_floor_for(Some("64"), None), 64 << 10);
+        assert_eq!(parse_floor_for(Some("1"), None), 64 << 10);
+        // Not a number: as unset.
+        assert_eq!(parse_floor_for(Some("yes"), Some(8 << 30)), 256 << 10);
     }
 }

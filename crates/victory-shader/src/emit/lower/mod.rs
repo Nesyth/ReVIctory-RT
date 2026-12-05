@@ -34,14 +34,19 @@ pub(super) use cube::with_view_kinds;
 mod valu;
 
 mod export;
+mod hdr;
 mod image_buf;
 mod lds_gs;
 mod memory;
 mod operands;
+mod scrub;
 mod salu;
 mod settings;
 mod wave_plan;
 
+pub use hdr::hdr_clamp_on;
+pub use lds_gs::lds_bounds_on;
+pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, host_max_wave, host_native_fp16, host_nvidia, host_settings, legacy_mul_key,
     nvidia_mode, parse_nvidia_mode, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
@@ -879,6 +884,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.title_lds_dwords = s.lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1059,6 +1065,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,

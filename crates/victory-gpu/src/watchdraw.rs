@@ -621,9 +621,9 @@ fn sixteen_bit(format: u32) -> bool {
 /// `bytes` as halves or as 32-bit floats.
 fn values(half: bool, bytes: &[u8]) -> Vec<f32> {
     if half {
-        bytes.chunks_exact(2).map(|b| half_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect()
+        bytes.as_chunks::<2>().0.iter().map(|&b| half_to_f32(u16::from_le_bytes(b))).collect()
     } else {
-        bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()
     }
 }
 

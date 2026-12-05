@@ -332,6 +332,7 @@ fn ahead_of_other_programs() {
     } != 0;
     if !power_unthrottled {
         throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        // SAFETY: fallback execution-speed power-throttling opt-out on the current process.
         power_unthrottled = unsafe {
             SetProcessInformation(
                 GetCurrentProcess(),

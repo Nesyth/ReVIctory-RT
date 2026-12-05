@@ -54,10 +54,11 @@ pub trait Keep {
 /// # Safety
 /// `at` points at a value of `size` bytes.
 unsafe fn plain(kind: i32, at: *const c_void, size: usize) -> Part {
-    // SAFETY: the caller's.
+    // SAFETY: caller guarantees `at` points to `size` readable initialized bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) };
     Part::Plain {
         kind,
-        data: Blob(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec()),
+        data: Blob(bytes.to_vec()),
     }
 }
 
@@ -300,8 +301,10 @@ pub fn make(
     bytes.resize(bytes.len().next_multiple_of(8), 0);
     // Aligned for the pointers in it.
     let mut words: Vec<u64> = bytes
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect();
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: words.len() * 8,

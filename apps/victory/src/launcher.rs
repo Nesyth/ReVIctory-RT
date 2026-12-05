@@ -778,23 +778,42 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     });
 }
 
+/// Whether a finished run asked to start again (`victory_core::restart::AGAIN`).
+fn starts_again(code: u32) -> bool {
+    code == victory_core::restart::AGAIN as u32
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
     let game = Path::new(&c.exe);
     let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
     let home = home()?;
     std::fs::create_dir_all(home.join("logs"))?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let here = here();
-    let env = job_env(job, c, dir, &home, &here, stamp)?;
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
-        let mut cmd = play_command(c, game, &env, &here)?;
-        let out = std::fs::File::create(&log_path)?;
-        cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
-        let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
         window::hide(window);
-        Ok(child.wait()?.code().unwrap_or(-1) as u32)
+        // A run asked to start again is a new run: a new stamp (its own play
+        // log) and the settings the game's menu saved meanwhile (`overlay.txt`)
+        // read again, so restarting keeps neither the old log nor the old ones.
+        let mut next: Option<Choices> = None;
+        loop {
+            let c = next.as_ref().unwrap_or(c);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let env = job_env(job, c, dir, &home, &here, stamp)?;
+            let mut cmd = play_command(c, game, &env, &here)?;
+            let out = std::fs::File::create(&log_path)?;
+            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
+            let code = child.wait()?.code().unwrap_or(-1) as u32;
+            // The in-game menu's "Restart game" leaves this code: start again.
+            if !starts_again(code) {
+                return Ok(code);
+            }
+            next = Some(kept());
+        }
     } else {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let env = job_env(job, c, dir, &home, &here, stamp)?;
         let exe = std::env::current_exe()?;
         run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
     }
@@ -878,6 +897,13 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_restart_code_starts_the_game_again() {
+        assert!(starts_again(victory_core::restart::AGAIN as u32));
+        assert!(!starts_again(0));
+        assert!(!starts_again(u32::MAX));
+    }
 
     #[test]
     fn quotes_windows_arguments_and_builds_env_block() {

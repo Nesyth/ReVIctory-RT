@@ -587,37 +587,30 @@ pub struct DlssDispatch {
 }
 
 /// Streamline API function pointers resolved from `sl.interposer.dll` + plugins.
-#[allow(dead_code)]
 struct Api {
     _module: usize,
-    _init: ffi::SlInit,
     shutdown: ffi::SlShutdown,
-    is_supported: ffi::SlIsFeatureSupported,
     evaluate: ffi::SlEvaluateFeature,
     set_tag_for_frame: Option<ffi::SlSetTagForFrame>,
     set_tag: Option<ffi::SlSetTag>,
     set_constants: ffi::SlSetConstants,
-    get_feature_version: Option<ffi::SlGetFeatureVersion>,
     upgrade_interface: ffi::SlUpgradeInterface,
     get_native_interface: Option<ffi::SlGetNativeInterface>,
-    get_feature_function: ffi::SlGetFeatureFunction,
     get_new_frame_token: ffi::SlGetNewFrameToken,
-    set_d3d_device: ffi::SlSetD3DDevice,
     dlss_set_options: Option<ffi::SlDlssSetOptions>,
     dlss_get_state: Option<ffi::SlDlssGetState>,
     dlssg_set_options: Option<ffi::SlDlssGSetOptions>,
     dlssg_get_state: Option<ffi::SlDlssGGetState>,
     reflex_set_options: Option<ffi::SlReflexSetOptions>,
-    reflex_sleep: Option<ffi::SlReflexSleep>,
     pcl_set_marker: Option<ffi::SlPclSetMarker>,
     dlss_supported: bool,
     dlssg_supported: bool,
     dlss_version: String,
-    dlssg_version: String,
 }
 
 // SAFETY: Streamline C entry points are process-wide symbols synchronized via `STATE`.
 unsafe impl Send for Api {}
+// SAFETY: Streamline C entry points are process-wide symbols synchronized via `STATE`.
 unsafe impl Sync for Api {}
 
 static STREAMLINE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -842,14 +835,19 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 unsafe fn proc_addr<T>(module: windows_sys::Win32::Foundation::HMODULE, name: &[u8]) -> Option<T> {
     // SAFETY: `module` is a live loaded DLL handle and `name` is NUL-terminated.
     let p = unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, name.as_ptr()) }?;
-    Some(unsafe { std::mem::transmute_copy(&p) })
+    // SAFETY: caller guarantees `T` matches the exported function pointer signature.
+    let f = unsafe { std::mem::transmute_copy(&p) };
+    Some(f)
 }
 
 unsafe fn feature_fn<T>(get_fn: ffi::SlGetFeatureFunction, feature: u32, name: &[u8]) -> Option<T> {
     let mut ptr: *mut c_void = null_mut();
+    // SAFETY: `get_fn` is a valid Streamline entry point and `name` is NUL-terminated.
     let res = unsafe { get_fn(feature, name.as_ptr().cast(), &mut ptr) };
     if res == ffi::RESULT_OK && !ptr.is_null() {
-        Some(unsafe { std::mem::transmute_copy(&ptr) })
+        // SAFETY: caller guarantees `T` matches the Streamline feature function pointer signature.
+        let f = unsafe { std::mem::transmute_copy(&ptr) };
+        Some(f)
     } else {
         None
     }
@@ -1069,6 +1067,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     INITIALIZED.store(true, Relaxed);
 
     // Query feature support against this exact adapter's LUID.
+    // SAFETY: `device` is a valid D3D12 device.
     let mut luid = unsafe { device.GetAdapterLuid() };
     let adapter_info = ffi::AdapterInfo {
         base: ffi::BaseStructure::new(ffi::GUID_ADAPTER_INFO, 1),
@@ -1078,6 +1077,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     };
 
     let dlss_res = if dlss_requested() {
+        // SAFETY: Streamline is initialized and `adapter_info` holds a valid pointer to `luid`.
         unsafe { is_supported(ffi::FEATURE_DLSS, &adapter_info) }
     } else {
         -1
@@ -1085,6 +1085,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     let dlss_supported = dlss_res == ffi::RESULT_OK;
 
     let dlssg_res = if want_fg {
+        // SAFETY: Streamline is initialized and `adapter_info` holds a valid pointer to `luid`.
         unsafe { is_supported(ffi::FEATURE_DLSS_G, &adapter_info) }
     } else {
         -1
@@ -1110,6 +1111,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     }
 
     // Bind native D3D12 device to Streamline before fetching feature functions.
+    // SAFETY: Streamline is initialized and `device` is a valid live D3D12 device pointer.
     let dev_res = unsafe { set_d3d_device(device.as_raw()) };
     if dev_res != ffi::RESULT_OK {
         tracing::warn!(dev_res, "Streamline slSetD3DDevice failed");
@@ -1118,13 +1120,14 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     }
 
     // Resolve feature-specific functions from loaded plugins.
+    // SAFETY: Streamline is initialized with the D3D12 device bound; each symbol name is
+    // NUL-terminated and matches the corresponding Streamline SDK function signature.
     let (
         dlss_set_options,
         dlss_get_state,
         dlssg_set_options,
         dlssg_get_state,
         reflex_set_options,
-        reflex_sleep,
         pcl_set_marker,
     ) = unsafe {
         (
@@ -1144,9 +1147,6 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
                 .then(|| feature_fn::<ffi::SlReflexSetOptions>(get_feature_function, ffi::FEATURE_REFLEX, b"slReflexSetOptions\0"))
                 .flatten(),
             dlssg_supported
-                .then(|| feature_fn::<ffi::SlReflexSleep>(get_feature_function, ffi::FEATURE_REFLEX, b"slReflexSleep\0"))
-                .flatten(),
-            dlssg_supported
                 .then(|| feature_fn::<ffi::SlPclSetMarker>(get_feature_function, ffi::FEATURE_PCL, b"slPCLSetMarker\0"))
                 .flatten(),
         )
@@ -1161,7 +1161,9 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
             version_sl: ffi::Version::default(),
             version_ngx: ffi::Version::default(),
         };
-        if unsafe { f(feature, &mut ver) } == ffi::RESULT_OK {
+        // SAFETY: `f` is a valid Streamline entry point and `ver` is a valid initialized out-struct.
+        let res = unsafe { f(feature, &mut ver) };
+        if res == ffi::RESULT_OK {
             if ver.version_ngx.major > 0 {
                 format!("{}.{}.{}", ver.version_ngx.major, ver.version_ngx.minor, ver.version_ngx.build)
             } else if ver.version_sl.major > 0 {
@@ -1189,30 +1191,23 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
 
     Some(Api {
         _module: module as usize,
-        _init: init,
         shutdown,
-        is_supported,
         evaluate,
         set_tag_for_frame,
         set_tag,
         set_constants,
-        get_feature_version,
         upgrade_interface,
         get_native_interface,
-        get_feature_function,
         get_new_frame_token,
-        set_d3d_device,
         dlss_set_options,
         dlss_get_state,
         dlssg_set_options,
         dlssg_get_state,
         reflex_set_options,
-        reflex_sleep,
         pcl_set_marker,
         dlss_supported,
         dlssg_supported,
         dlss_version,
-        dlssg_version,
     })
 }
 
@@ -1406,6 +1401,7 @@ pub fn evaluate_dlss(list: &crate::external::Recording<'_>, inputs: &DlssDispatc
     {
         let mut st = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         if st.last_dlss_opts != Some(dlss_opts) {
+            // SAFETY: Streamline is initialized and `viewport`/`dlss_opts` are valid initialized structs.
             let opt_res = unsafe { set_opts(&viewport, &dlss_opts) };
             if opt_res != ffi::RESULT_OK && opt_res != ffi::RESULT_WARN_OUT_OF_VRAM {
                 once!(warn, opt_res, "Streamline: slDLSSSetOptions failed");
@@ -1503,7 +1499,9 @@ pub fn dlss_estimated_vram_bytes() -> u64 {
         base: ffi::BaseStructure::new(ffi::GUID_DLSS_STATE, 1),
         estimated_vram_usage_in_bytes: 0,
     };
-    if unsafe { get_state(&viewport, &mut st) } == ffi::RESULT_OK {
+    // SAFETY: Streamline is initialized and `viewport`/`st` are valid initialized structs.
+    let res = unsafe { get_state(&viewport, &mut st) };
+    if res == ffi::RESULT_OK {
         st.estimated_vram_usage_in_bytes
     } else {
         0
@@ -1565,6 +1563,7 @@ fn set_reflex_mode(api: &Api, on: bool) {
         virtual_key: 0,
         id_thread: 0,
     };
+    // SAFETY: Streamline is initialized and `reflex_opts` is a valid initialized struct.
     let r = unsafe { set_reflex(&reflex_opts) };
     if r != ffi::RESULT_OK {
         once!(warn, r, on, "Streamline: slReflexSetOptions failed");
@@ -1598,6 +1597,8 @@ impl DlssSwap {
 
         // Per Streamline Manual Hooking guide (section 4.1): upgrade DXGI factory
         // so `CreateSwapChainForHwnd` returns Streamline's DLSS-G proxy swap chain.
+        // SAFETY: `factory`, `proxy_queue`, `hwnd`, and `desc` are valid live DXGI/Win32 objects;
+        // on success `slUpgradeInterface` returns an owning COM pointer to the proxy factory.
         let swap_chain: IDXGISwapChain3 = unsafe {
             let mut raw: *mut c_void = factory.as_raw();
             let res = (api.upgrade_interface)(&mut raw);
@@ -1670,7 +1671,9 @@ impl DlssSwap {
                 last_present_inputs_processing_completion_fence_value: 0,
                 b_is_dynamic_mfg_supported: 0,
             };
-            if unsafe { get_state(&viewport, &mut st, &probe_opts) } == ffi::RESULT_OK
+            // SAFETY: Streamline is initialized and `viewport`, `st`, and `probe_opts` are valid structs.
+            let state_res = unsafe { get_state(&viewport, &mut st, &probe_opts) };
+            if state_res == ffi::RESULT_OK
                 && st.num_frames_to_generate_max > 0
             {
                 max_gen = st.num_frames_to_generate_max;
@@ -1748,6 +1751,7 @@ impl DlssSwap {
             enable_user_interface_recomposition: ffi::BOOL_FALSE,
             dynamic_target_frame_rate: 0.0,
         };
+        // SAFETY: Streamline is initialized and `viewport`/`opts` are valid initialized structs.
         let _ = unsafe { set_opts(&viewport, &opts) };
         let mut st = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         st.dlssg_active = false;
@@ -1794,7 +1798,9 @@ impl DlssSwap {
         } else {
             let idx = FRAME_COUNTER.fetch_add(1, Relaxed);
             let mut fresh: *mut c_void = null_mut();
-            if unsafe { (api.get_new_frame_token)(&mut fresh, &idx) } == ffi::RESULT_OK {
+            // SAFETY: Streamline is initialized and `fresh`/`idx` are valid pointers.
+            let res = unsafe { (api.get_new_frame_token)(&mut fresh, &idx) };
+            if res == ffi::RESULT_OK {
                 fresh
             } else {
                 null_mut()
@@ -1808,6 +1814,7 @@ impl DlssSwap {
         if !token.is_null()
             && let Some(marker) = api.pcl_set_marker
         {
+            // SAFETY: Streamline is initialized and `token` is a non-null Streamline frame token.
             unsafe {
                 let _ = marker(ffi::PCL_MARKER_SIMULATION_START, token);
                 let _ = marker(ffi::PCL_MARKER_SIMULATION_END, token);
@@ -1903,6 +1910,7 @@ impl DlssSwap {
                 enable_user_interface_recomposition: ffi::BOOL_FALSE,
                 dynamic_target_frame_rate: 0.0,
             };
+            // SAFETY: Streamline is initialized and `viewport`/`opts` are valid initialized structs.
             let res = unsafe { set_opts(&viewport, &opts) };
             let ok = res == ffi::RESULT_OK || res == ffi::RESULT_WARN_OUT_OF_VRAM;
             if res == ffi::RESULT_WARN_OUT_OF_VRAM {
@@ -1927,6 +1935,7 @@ impl DlssSwap {
         if !token.is_null()
             && let Some(marker) = api.pcl_set_marker
         {
+            // SAFETY: Streamline is initialized and `token` is a valid non-null frame token.
             let _ = unsafe { marker(ffi::PCL_MARKER_PRESENT_START, token) };
         }
 
@@ -1967,6 +1976,7 @@ impl DlssSwap {
             ..Default::default()
         };
         let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: `device` is a valid D3D12 device and `heap`/`desc` are valid texture descriptors.
         let made = unsafe {
             device.CreateCommittedResource(
                 &heap,
@@ -1978,6 +1988,13 @@ impl DlssSwap {
             )
         };
         let tex = made.ok().and(tex)?;
+        if crate::ledger::on() {
+            static FG_UI: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            crate::ledger::note(&tex, crate::ledger::slot_in(&FG_UI, "framegen UI texture", true), bytes, || {
+                format!("DLSS-FG UI {}x{} f{}", size.0, size.1, format.0)
+            });
+        }
         self.ui = Some((tex.clone(), size, format));
         Some(tex)
     }
@@ -2044,7 +2061,8 @@ impl DlssSwap {
                 ..Default::default()
             };
             let mut dst: Option<ID3D12Resource> = None;
-            if unsafe {
+            // SAFETY: `host.device` is a valid D3D12 device and `heap`/`desc` are valid texture descriptors.
+            let made = unsafe {
                 host.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -2053,8 +2071,8 @@ impl DlssSwap {
                     None,
                     &mut dst,
                 )
-            }
-            .is_ok()
+            };
+            if made.is_ok()
                 && let Some(dst) = dst
             {
                 self.hudless_full = Some((dst, buffer, format));
@@ -2129,6 +2147,7 @@ impl DlssSwap {
         if self.active_token != 0
             && let Some(marker) = api.pcl_set_marker
         {
+            // SAFETY: Streamline is initialized and `self.active_token` is a non-null frame token from `before_present`.
             let _ = unsafe { marker(ffi::PCL_MARKER_PRESENT_END, self.active_token as *const c_void) };
         }
         let mut presented_now = 1u32;
@@ -2147,7 +2166,9 @@ impl DlssSwap {
                 last_present_inputs_processing_completion_fence_value: 0,
                 b_is_dynamic_mfg_supported: 0,
             };
-            if unsafe { get_state(&viewport, &mut st, null()) } == ffi::RESULT_OK {
+            // SAFETY: Streamline is initialized and `viewport`/`st` are valid initialized structs.
+            let state_res = unsafe { get_state(&viewport, &mut st, null()) };
+            if state_res == ffi::RESULT_OK {
                 if st.num_frames_actually_presented > 0 {
                     presented_now = st.num_frames_actually_presented;
                 }
@@ -2207,6 +2228,7 @@ pub fn shutdown() {
     if INITIALIZED.swap(false, Relaxed)
         && let Some(api) = API.get().and_then(Option::as_ref)
     {
+        // SAFETY: all Streamline proxies have been released and `INITIALIZED` ensures `slShutdown` runs once.
         let _ = unsafe { (api.shutdown)() };
     }
 }
@@ -2240,12 +2262,14 @@ mod tests {
         // Verify proj * inv_proj == I for both inverted and standard depth.
         for inv_depth in [true, false] {
             let (p, ip) = perspective_matrices(1.2, 16.0 / 9.0, 0.1, 1000.0, inv_depth);
-            for r in 0..4 {
-                for c in 0..4 {
-                    let mut sum = 0.0f32;
-                    for k in 0..4 {
-                        sum += p[r][k] * ip[k][c];
+            for (r, p_row) in p.iter().enumerate() {
+                let mut row = [0.0f32; 4];
+                for (&a, ip_row) in p_row.iter().zip(&ip) {
+                    for (acc, &b) in row.iter_mut().zip(ip_row) {
+                        *acc += a * b;
                     }
+                }
+                for (c, sum) in row.into_iter().enumerate() {
                     let want = if r == c { 1.0 } else { 0.0 };
                     assert!((sum - want).abs() < 1e-4, "inv_depth={inv_depth} ({r},{c}) got {sum}");
                 }
@@ -2261,10 +2285,14 @@ mod tests {
             CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
         };
         // Find an NVIDIA adapter via DXGI.
+        // SAFETY: creates a standard DXGI factory with valid flags.
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
         let mut nv_adapter = None;
         for i in 0..16 {
-            let Ok(a) = (unsafe { factory.EnumAdapters1(i) }) else { break };
+            // SAFETY: `factory` is a valid DXGI factory and `i` is a valid adapter index.
+            let enumerated = unsafe { factory.EnumAdapters1(i) };
+            let Ok(a) = enumerated else { break };
+            // SAFETY: `a` is a valid enumerated DXGI adapter.
             let desc = unsafe { a.GetDesc1() }.unwrap();
             if desc.VendorId == 0x10de {
                 nv_adapter = Some(a);
@@ -2273,6 +2301,7 @@ mod tests {
         }
         let adapter = nv_adapter.expect("no NVIDIA GPU found for hardware DLSS-G test");
         let mut device: Option<ID3D12Device> = None;
+        // SAFETY: `adapter` is a valid NVIDIA DXGI adapter and `device` is a valid out-pointer.
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
         let device = device.unwrap();
 
@@ -2295,6 +2324,7 @@ mod tests {
 
         let factory2: IDXGIFactory2 = factory.cast().unwrap();
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: `class` is NUL-terminated UTF-16 and all window parameters are valid.
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -2325,7 +2355,9 @@ mod tests {
         let (mut dlss_fg, swap_chain) = DlssSwap::create(&factory2, hwnd, &desc, &queue)
             .expect("DlssSwap::create must succeed without crashing");
         for _ in 0..3 {
+            // SAFETY: `swap_chain` is a live swap chain.
             let _idx = unsafe { swap_chain.GetCurrentBackBufferIndex() };
+            // SAFETY: `swap_chain` is a live swap chain with valid present parameters.
             let status = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
             assert!(status.is_ok(), "Present failed: {status:?}");
             dlss_fg.after_present(false);
@@ -2334,6 +2366,7 @@ mod tests {
         drop(dlss_fg);
         drop(swap_chain);
         drop(queue);
+        // SAFETY: `hwnd` was created on this thread via `CreateWindowExW` and its swap chain has been dropped.
         let _ = unsafe { DestroyWindow(hwnd) };
         shutdown();
     }

@@ -450,51 +450,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
-    fn benchmark_private_data_release() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const RELEASES: usize = 50_000;
-        for count in [128, 512, 1024] {
-            let live: Vec<_> = (0..count).map(|_| new_test_object()).collect();
-            let set = slot::<extern "system" fn(This, *const Iid, u32, *const u8) -> HRESULT>(
-                live[0], 0x20,
-            );
-            let release = slot::<extern "system" fn(This) -> u32>(live[0], 0x10);
-            for &object in &live {
-                assert_eq!(set(object, &TAG, 1, b"a".as_ptr()), S_OK);
-            }
-            let mut samples = [0.0; 5];
-            for sample in &mut samples {
-                let mut retiring: Vec<_> = (0..256).map(|_| new_test_object()).collect();
-                let retiring_count = retiring.len();
-                let start = Instant::now();
-                for index in 0..RELEASES {
-                    let object = new_test_object();
-                    if index % 4 == 0 {
-                        assert_eq!(set(object, &TAG, 1, b"b".as_ptr()), S_OK);
-                    }
-                    let old = std::mem::replace(&mut retiring[index % retiring_count], object);
-                    black_box(release(black_box(old)));
-                }
-                *sample = start.elapsed().as_secs_f64() * 1e9 / RELEASES as f64;
-                for object in retiring {
-                    assert_eq!(release(object), 0);
-                }
-            }
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "{count:4} live entries: {:8.1} ns/object (median)",
-                samples[2]
-            );
-            for object in live {
-                assert_eq!(release(object), 0);
-            }
-        }
-    }
-
-    #[test]
     fn final_release_clears_private_data_before_drop() {
         #[repr(C)]
         struct OwnedObject(Object);

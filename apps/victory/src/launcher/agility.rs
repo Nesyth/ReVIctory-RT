@@ -34,14 +34,34 @@ pub(super) fn dll_dir() -> PathBuf {
     here().join("D3D12")
 }
 
-/// True when `D3D12\D3D12Core.dll` is already present next to `victory.exe`.
+/// True when `D3D12\D3D12Core.dll` is present next to `victory.exe` AND is
+/// of the SDK version `victory.exe` asks for. A DLL of another version (say,
+/// one copied from another tool) makes the runtime refuse to create any device
+/// (`0x887E0003`), so it counts as not installed.
 pub(super) fn local_dll_installed() -> bool {
     is_valid_pe_dll(&dll_dir().join(REQUIRED_DLL))
+        && crate::agility::local() == crate::agility::Local::Enabled
+}
+
+/// A sentence about a local `D3D12Core.dll` of the wrong version, for the
+/// prompts; empty when there is none.
+fn mismatch_note() -> String {
+    match crate::agility::local() {
+        crate::agility::Local::Mismatch(found) => format!(
+            "The D3D12Core.dll already in that folder is {}, not {SDK_VERSION}, so D3D12 refuses it; \
+             it will be replaced.\n\n",
+            found.map_or_else(
+                || "of an unknown version".to_owned(),
+                |(maj, min)| format!("version {maj}.{min}"),
+            ),
+        ),
+        _ => String::new(),
+    }
 }
 
 /// True when the active Windows D3D12 runtime rejects Shader Model 6.6
-/// directly indexed descriptor heaps AND no local `D3D12\D3D12Core.dll` has
-/// been placed next to `victory.exe` yet.
+/// directly indexed descriptor heaps AND no local `D3D12\D3D12Core.dll` of
+/// the right version has been placed next to `victory.exe` yet.
 ///
 /// On Windows 11 (or Windows 10 with the DLL already installed), returns `false`.
 pub(super) fn needs_install() -> bool {
@@ -70,8 +90,9 @@ pub(super) fn prompt_on_startup(owner: HWND) -> bool {
          and the game will close shortly after opening.\n\n\
          Would you like ReVIctory to automatically download (~34 MB from Microsoft NuGet) \
          and install D3D12Core.dll into:\n{}\n\n\
-         Click Yes to install automatically, or No to skip for now.",
-        dir.display()
+         {}Click Yes to install automatically, or No to skip for now.",
+        dir.display(),
+        mismatch_note()
     ));
     // SAFETY: modal Win32 message box owned by our launcher window.
     unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
@@ -86,10 +107,11 @@ pub(super) fn prompt_before_launch(owner: HWND) -> PromptChoice {
         "Windows 10's built-in D3D12 runtime will reject all shaders without the \
          Microsoft D3D12 Agility SDK ({SDK_VERSION}).\n\n\
          Download and install D3D12Core.dll into:\n{}\n\n\
-         Yes = Download & install automatically (~34 MB)\n\
+         {}Yes = Download & install automatically (~34 MB)\n\
          No = Continue anyway\n\
          Cancel = Go back",
-        dir.display()
+        dir.display(),
+        mismatch_note()
     ));
     // SAFETY: modal Win32 message box owned by our launcher window.
     let ans = unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
@@ -215,6 +237,16 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
             core.display()
         ));
     }
+    match crate::agility::dll_file_version(&core) {
+        Some((1, minor)) if u32::from(minor) == crate::agility::SDK_VERSION => {}
+        found => {
+            return Err(format!(
+                "{} was extracted but reports version {}, not {SDK_VERSION}.",
+                core.display(),
+                found.map_or_else(|| "unknown".to_owned(), |(maj, min)| format!("{maj}.{min}"))
+            ));
+        }
+    }
     Ok(target)
 }
 
@@ -265,5 +297,23 @@ mod tests {
         bytes[1] = b'Z';
         std::fs::write(&ok, bytes).unwrap();
         assert!(is_valid_pe_dll(&ok));
+    }
+
+    #[test]
+    fn sdk_version_needs_a_version_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("D3D12Core.dll");
+        let mut bytes = vec![0u8; 128 * 1024];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        std::fs::write(&fake, bytes).unwrap();
+        assert_eq!(crate::agility::dll_file_version(&fake), None);
+        assert_eq!(crate::agility::dll_file_version(&dir.path().join("missing.dll")), None);
+        // Real system DLL should report a valid (major, minor) tuple (e.g. 10.0 on Win10/11).
+        let sys_dll = Path::new(r"C:\Windows\System32\kernel32.dll");
+        if sys_dll.is_file() {
+            let (maj, _) = crate::agility::dll_file_version(sys_dll).expect("kernel32 version");
+            assert!(maj >= 6, "unexpected kernel32 major version {maj}");
+        }
     }
 }

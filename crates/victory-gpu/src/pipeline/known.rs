@@ -407,6 +407,7 @@ pub fn process_rss_bytes() -> u64 {
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C struct where all-zero bits are valid.
     let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     // SAFETY: valid struct with `cb` initialized, querying current process.
@@ -760,8 +761,8 @@ impl GraphicsState {
             let (numbers, after) = after.split_first_chunk::<24>()?;
             rest = after;
             let mut v = [0u32; 6];
-            for (v, b) in v.iter_mut().zip(numbers.chunks_exact(4)) {
-                *v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for (v, &b) in v.iter_mut().zip(numbers.as_chunks::<4>().0) {
+                *v = u32::from_le_bytes(b);
             }
             elements.push((CString::new(name).ok()?, v));
         }

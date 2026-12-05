@@ -86,13 +86,22 @@ fn lines_for(target: Option<u64>, room: Option<u64>, gap: bool) -> (u64, u64) {
     (drain, room.map_or(93, |p| p.clamp(50, 97)).max(drain + LEAST_GAP))
 }
 
-/// [`lines_for`] with what the environment says.
+/// [`lines_for`] with what the environment says, scaling defaults down on
+/// `<= 12 GB` GPUs so lower-VRAM cards start evicting before hitting WDDM
+/// paging limits.
 fn lines() -> (u64, u64) {
     static SET: OnceLock<[Option<u64>; 2]> = OnceLock::new();
     let [target, room] = *SET.get_or_init(|| {
         ["VICTORY_VRAM_TARGET_PERCENT", "VICTORY_TEXTURE_ROOM_PERCENT"]
             .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()))
     });
+    if target.is_none() && room.is_none() && gap_on() {
+        return match crate::host::dedicated_vram_mb() {
+            1..=8192 => (80, 88),
+            8193..=12288 => (82, 90),
+            _ => lines_for(None, None, true),
+        };
+    }
     lines_for(target, room, gap_on())
 }
 
@@ -1181,9 +1190,9 @@ mod tests {
     #[test]
     fn under_the_line_the_rule_of_before_with_only_usable_room_free() {
         // 10,000 MB of 15,000: under 90 %; with 3,000 usable, 7,000 by the
-        // rule of before: under 85 %, kept ten minutes.
+        // rule of before: under 85 %, kept three minutes.
         let p = plan(15_000 * MB, 10_000 * MB, 3_000 * MB, 0, 0, 90);
-        assert_eq!(p, Plan { idle_ms: 600_000, most: u64::MAX, drain: false, empties_only: false });
+        assert_eq!(p, Plan { idle_ms: 180_000, most: u64::MAX, drain: false, empties_only: false });
         // Holes in sparse blocks are not usable: 13,000 is past 85 % of
         // 15,000, under the line of 13,500.
         let p = plan(15_000 * MB, 13_000 * MB, 0, 0, 0, 90);

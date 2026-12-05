@@ -103,12 +103,6 @@ impl Sources {
         }
     }
 
-    /// The list may write title memory anywhere.
-    #[allow(dead_code)]
-    pub(super) fn gone(&mut self) {
-        self.0.clear();
-    }
-
     /// The list copies at its place.
     fn copied(&mut self, dst: usize, src: usize, len: usize) {
         self.written(dst, len);
@@ -344,7 +338,7 @@ pub(super) fn read_by_but(runs: &[&HostList], written: &[(usize, usize)], done: 
                     Blocker::Fill { src, len, .. } => (touches(&ranges, src, src + len), 2),
                     Blocker::Texture { at, len } => (touches(&ranges, at, at + len), 3),
                     Blocker::HostRead { from, to } => (touches(&ranges, from, to), 4),
-                    Blocker::Host | Blocker::Run => (false, 0),
+                    Blocker::Host => (false, 0),
                 };
                 #[cfg(feature = "diagnostics")]
                 if read {
@@ -573,8 +567,7 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        // SAFETY (both): an open list; live buffers (the list holds the
-        // copies and its scratch memory), ranges inside them.
+        // SAFETY: `self.list` is an open command list and `host` is a valid D3D12 host.
         unsafe { copy_barrier(host, &self.list, true) };
         match (&own, &scratch) {
             (Some(from), _) => {
@@ -584,6 +577,8 @@ impl HostList {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
                     };
+                    // SAFETY: `self.list` is open; `between`, `from.buffer`, and `to.buffer` are
+                    // live buffers kept alive by the list, and the copy ranges are in bounds.
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -591,15 +586,22 @@ impl HostList {
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
+                    // SAFETY: `self.list` is open; `to.buffer` and `from.buffer` are distinct
+                    // live buffers kept alive by the list, and the copy ranges are in bounds.
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
+            (None, Some((from, offset, _))) => {
+                // SAFETY: `self.list` is open; `to.buffer` and scratch buffer `from` are live
+                // buffers kept alive by the list, and the copy ranges are in bounds.
+                unsafe {
+                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                }
+            }
             (None, None) => return false,
         }
+        // SAFETY: `self.list` is an open command list and `host` is a valid D3D12 host.
         unsafe { copy_barrier(host, &self.list, false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -733,36 +735,8 @@ mod tests {
         s.written(0x8020, 4);
         assert_eq!((s.from(0x1000, 0x10), s.from(0x2000, 0x10)), (None, None));
         assert_eq!(s.from(0x1100, 0x10), Some(0x9000));
-        s.gone();
-        assert_eq!(s.from(0x1100, 0x10), None);
         // Onto itself: not kept.
         s.copied(0x3000, 0x3080, 0x100);
         assert_eq!(s.from(0x3000, 0x10), None);
-    }
-
-    /// What copies with two sides cost to make (ignored: a measurement for
-    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
-    /// memory.
-    #[test]
-    #[ignore]
-    fn small_buffers_cost() {
-        let Some(host) = super::host() else {
-            return;
-        };
-        const N: usize = 1000;
-        let used = || host.video_memory().map_or(0, |m| m[1] >> 20);
-        let before = used();
-        let t = std::time::Instant::now();
-        let card: Vec<_> = (0..N).map(|_| host.uav_buffer(1 << 16)).collect();
-        let card_us = t.elapsed().as_micros() as f64 / N as f64;
-        let after = used();
-        let t = std::time::Instant::now();
-        let pc: Vec<_> = (0..N).map(|_| host.shared_buffer(1 << 16)).collect();
-        let pc_us = t.elapsed().as_micros() as f64 / N as f64;
-        println!(
-            "{N} buffers of 64 KiB: on the card {card_us:.0} us each, {} MB of its memory; in the PC's memory {pc_us:.0} us each",
-            after.saturating_sub(before)
-        );
-        drop((card, pc));
     }
 }

@@ -1368,41 +1368,6 @@ mod tests {
         }
     }
 
-    /// Release benchmark of one inverse transform per subframe size, tabled
-    /// against untabled:
-    /// `cargo test --release -p victory-formats imdct_throughput -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn imdct_throughput() {
-        for n in [128usize, 256, 512] {
-            let inputs: Vec<Vec<f32>> = (0..64).map(|seed| noise(n, seed)).collect();
-            let mut out = vec![0f32; n];
-            let rounds = 20_000;
-            let mut time = |f: fn(&[f32], &mut [f32], f32)| {
-                let mut best = f64::MAX;
-                for _ in 0..3 {
-                    let started = std::time::Instant::now();
-                    for i in 0..rounds {
-                        f(
-                            std::hint::black_box(&inputs[i % inputs.len()]),
-                            &mut out,
-                            1.0,
-                        );
-                        std::hint::black_box(&out);
-                    }
-                    best = best.min(started.elapsed().as_secs_f64() * 1e9 / rounds as f64);
-                }
-                best
-            };
-            let before = time(imdct_half_untabled);
-            let after = time(imdct_half);
-            println!(
-                "n {n}: untabled {before:.0} ns, tabled {after:.0} ns, {:.1}x",
-                before / after
-            );
-        }
-    }
-
     /// Windowed MDCT blocks of a signal, put back together the way the
     /// decoder does (half IMDCT, then window and overlap), give the signal.
     #[test]

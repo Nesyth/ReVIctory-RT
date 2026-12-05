@@ -59,10 +59,8 @@ fn state(at: usize) -> u32 {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    assert_ne!(
-        unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) },
-        0
-    );
+    let queried = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    assert_ne!(queried, 0);
     info.State
 }
 
@@ -806,8 +804,10 @@ fn a_view_that_cannot_be_unmapped_is_untouchable_and_tried_again() {
             info.Protect
         }
     };
-    // SAFETY (both): the table shows it, or it is mapped.
-    let touch = |at: usize| unsafe { word(at).read_volatile() };
+    let touch = |at: usize| {
+        // SAFETY: the page at `at` is shown by the table or already mapped.
+        unsafe { word(at).read_volatile() }
+    };
     scatter(cpu, &pages[..1]);
     assert_eq!(touch(cpu), 90);
     // Once, twice: done in the same go.
@@ -1185,146 +1185,6 @@ fn what_is_not_told_changed_is_what_was_read() {
 fn runs_are_pages_side_by_side() {
     assert_eq!(runs([1, 2, 3, 5, 7, 8].map(|k| k * PAGE).into_iter()), [(PAGE, 3), (5 * PAGE, 1), (7 * PAGE, 2)]);
     assert!(runs(std::iter::empty()).is_empty());
-}
-
-/// What a page costs in the table: copies of 2,048 pages over each other,
-/// against the same done with views (`super::super::map_aliases`).
-/// `cargo test --release -p victory-hle --lib soft_bench -- --ignored --nocapture`
-#[test]
-#[ignore = "a benchmark"]
-fn soft_bench() {
-    let _alone = alone();
-    const N: usize = 2048;
-    let pages = allocate(N);
-    let (pool, heap) = (reserve(N), reserve(N));
-    let to: Vec<*mut c_void> = (0..N).map(|k| (pool + k * PAGE) as *mut c_void).collect();
-    assert_eq!(
-        XMemMapPhysicalPagesScatter(to.as_ptr(), N, pages.as_ptr()),
-        1
-    );
-    for soft in [true, false] {
-        let started = std::time::Instant::now();
-        for round in 0..10 {
-            // Every page shows another one each round.
-            let shift = (round * 7 % N) * PAGE;
-            let ranges = [
-                (
-                    heap as u64,
-                    (pool + shift) as u64,
-                    (N * PAGE - shift) as u64,
-                ),
-                ((heap + N * PAGE - shift) as u64, pool as u64, shift as u64),
-            ];
-            let ranges: Vec<(u64, u64, u64)> = ranges.into_iter().filter(|r| r.2 > 0).collect();
-            if soft {
-                assert_eq!(copies(&ranges), Some(true));
-            } else {
-                assert!(super::super::map_aliases(&ranges));
-            }
-        }
-        println!(
-            "{}: {:.2} us a page",
-            if soft { "table" } else { "views" },
-            started.elapsed().as_secs_f64() * 1e6 / (10 * N) as f64
-        );
-        if soft {
-            assert_eq!(copies(&[(heap as u64, 0, (N * PAGE) as u64)]), Some(true));
-        } else {
-            assert!(super::super::map_aliases(&[(
-                heap as u64,
-                0,
-                (N * PAGE) as u64
-            )]));
-        }
-    }
-    assert_eq!(
-        XMemMapPhysicalPagesScatter(to.as_ptr(), N, std::ptr::null()),
-        1
-    );
-    assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
-}
-
-/// What an unmapping (and a mapping) of one page takes by how many threads
-/// do them at once, with and without another that asks the system about
-/// pages meanwhile.
-/// `VICTORY_SOFT_PAGES=1 cargo test --release -p victory-hle --lib leave_bench -- --ignored --nocapture`
-#[test]
-#[ignore = "a benchmark"]
-fn leave_bench() {
-    let _alone = alone();
-    const N: usize = 8192;
-    let pages = allocate(N);
-    let cpu = reserve(N);
-    let _aside = Aside::of(2);
-    for load in [false, true] {
-        for threads in [1usize, 2, 3, 4, 8] {
-            let stop = AtomicBool::new(false);
-            let mut us = [0.0; 2];
-            std::thread::scope(|scope| {
-                if load {
-                    for _ in 0..4 {
-                        scope.spawn(|| {
-                            while !stop.load(Ordering::Relaxed) {
-                                let at = Box::new([0u8; 1 << 20]);
-                                std::hint::black_box(state(std::hint::black_box(&at[..]).as_ptr() as usize));
-                                for k in (0..1 << 20).step_by(4096) {
-                                    std::hint::black_box(at[k]);
-                                }
-                            }
-                        });
-                    }
-                }
-                for round in 0..4 {
-                    scatter(cpu, &pages);
-                    let next = AtomicUsize::new(0);
-                    let each = |f: &(dyn Fn(usize) + Sync)| {
-                        next.store(0, Ordering::SeqCst);
-                        let began = std::time::Instant::now();
-                        std::thread::scope(|s| {
-                            for _ in 0..threads {
-                                s.spawn(|| {
-                                    loop {
-                                        let k = next.fetch_add(1, Ordering::SeqCst);
-                                        if k >= N {
-                                            break;
-                                        }
-                                        f(cpu + k * PAGE);
-                                    }
-                                });
-                            }
-                        });
-                        began.elapsed().as_secs_f64() * 1e6 / N as f64
-                    };
-                    let map = each(&|at| {
-                        map_now(at);
-                        // SAFETY: mapped.
-                        unsafe { word(at).write_volatile(1) };
-                    });
-                    let gone = each(&|at| {
-                        unmap_view(at);
-                    });
-                    // (Not the system's any more: as the fault's are.)
-                    let mut table = table_mut();
-                    for k in 0..N {
-                        if let Some(e) = table.get_mut(&(cpu + k * PAGE)) {
-                            e.mapped = false;
-                            victory_gpu::title_memory_soft(cpu + k * PAGE, PAGE, true);
-                        }
-                    }
-                    drop(table);
-                    if round > 0 {
-                        us[0] += map / 3.0;
-                        us[1] += gone / 3.0;
-                    }
-                }
-                stop.store(true, Ordering::Relaxed);
-            });
-            println!("{threads} threads, load {load}: a map {:.2} us, an unmapping {:.2} us (wall time over the pages)", us[0], us[1]);
-        }
-    }
-    scatter(cpu, &vec![0; N]);
-    settled();
-    assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
 }
 
 /// The title's own maps into its page pool (level 2): in the table, the

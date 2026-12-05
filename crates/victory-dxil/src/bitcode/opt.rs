@@ -287,27 +287,7 @@ impl Module {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let order = post;
+        let order = self.reverse_postorder();
         let mut number = vec![usize::MAX; n];
         for (k, &b) in order.iter().enumerate() {
             number[b] = k;
@@ -495,11 +475,8 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                    _ => None,
-                },
+            Op::Cast(Cast::Bitcast, V::Inst(j)) => match self.insts[*j as usize].op {
+                Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
                 _ => None,
             },
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),

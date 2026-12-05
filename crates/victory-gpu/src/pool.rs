@@ -28,9 +28,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
-/// Bytes of a block of staging buffers (PC upload memory): smaller than 64 MiB
-/// so a few long-lived staging pieces do not pin gigabytes of host RAM.
-const STAGING_BLOCK: u64 = 16 << 20;
+/// Bytes of a block of staging buffers (PC upload memory): 4 MiB so a few
+/// long-lived staging pieces do not pin hundreds of MB of host RAM.
+const STAGING_BLOCK: u64 = 4 << 20;
 
 /// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 32; 16 or 64).
 ///
@@ -52,7 +52,9 @@ pub(crate) fn block() -> u64 {
     *SIZE.get_or_init(|| block_for(std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok())))
 }
 
-/// [`block`] for a setting in MiB: 16, 32 or 64, 32 for anything else.
+/// [`block`] for a setting in MiB: 16, 32 or 64, 32 by default (balances
+/// fragmentation against sparse-block repack churn on 16+ GB cards; 8–12 GB
+/// cards can override with `VICTORY_POOL_BLOCK_MB=16`).
 fn block_for(mb: Option<u64>) -> u64 {
     match mb {
         Some(mb @ (16 | 32 | 64)) => mb << 20,
@@ -60,14 +62,15 @@ fn block_for(mb: Option<u64>) -> u64 {
     }
 }
 
-/// [`SPARE_KEPT`] in blocks of `size`: the same bytes (4 GiB).
+/// [`SPARE_KEPT`] in blocks of `size`: the same bytes (128 MiB: 8 blocks of
+/// 16 MiB, 4 of 32 MiB, 2 of 64 MiB).
 fn spare_kept(size: u64) -> usize {
     (SPARE_KEPT as u64 * BLOCK / size.max(1)) as usize
 }
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
+/// The same while the card has room ([`room`]): 128 MiB of them (was 4 GiB).
+const SPARE_KEPT: usize = 2;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 3;
@@ -209,7 +212,8 @@ fn tight(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, len: u64) -> u64 {
 
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
-/// a second, with up to 18 submissions in the air.)
+/// a second, with up to 18 submissions in the air; keeping 2.5 s prevents
+/// placed-resource VRAM aliasing corruption under stalls or bindless reads.)
 const REST: u64 = 2500;
 
 fn now() -> u64 {
@@ -221,7 +225,7 @@ pub(crate) const fn on() -> bool {
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
-/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
+/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 6;
 /// 0: none, and new blocks are used at once, as before).
 ///
 /// A page fault of lists already on the card, in a texture made the same
@@ -234,7 +238,10 @@ pub(crate) const fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        let default = if matches!(crate::host::dedicated_vram_mb(), 1..=8192) { 0 } else { 6 };
+        std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -1171,6 +1178,7 @@ pub(crate) unsafe fn texture(
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment || (try_small && info.SizeInBytes >= (64 << 10)) {
         d.Alignment = 0;
+        // SAFETY: `device` is a valid D3D12 device and `d` is a valid resource description.
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
@@ -1264,7 +1272,7 @@ mod tests {
             pool.add(i, 0);
         }
         pool.reclaim(0, SPARE_KEPT, true);
-        assert_eq!(pool.blocks(), STAGING_KEPT + 1);
+        assert_eq!(pool.blocks(), SPARE_KEPT + 1);
         pool.reclaim(REST - 1, SPARE, true);
         assert_eq!(pool.blocks(), SPARE + 1);
         assert_eq!(pool.resting.len(), 1);
@@ -1301,16 +1309,15 @@ mod tests {
     #[test]
     fn empty_blocks_are_kept_by_the_room_under_the_line() {
         const MB: u64 = 1 << 20;
-        // 15,419 MB budget, 8,000 MB in use with 10 empty blocks: the line
-        // is 13,877 MB, room 13,877 - 7,360 = 6,517 MB, half of it 50 blocks.
-        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 10, 90, BLOCK), 50);
-        // Plenty of room: no more than before.
+        // 15,419 MB budget, 8,000 MB in use with 10 empty blocks: capped at
+        // `SPARE_KEPT` (128 MiB of empty blocks) so idle heaps are returned.
+        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 10, 90, BLOCK), SPARE_KEPT);
+        // Plenty of room: no more than `SPARE_KEPT`.
         assert_eq!(spares_under(Some([24_000 * MB, 1_000 * MB, 0, 0]), true, 0, 90, BLOCK), SPARE_KEPT);
         // The budget fell to 11,353 MB with 11,728 in use: the fewest.
         assert_eq!(spares_under(Some([11_353 * MB, 11_728 * MB, 0, 0]), true, 0, 90, BLOCK), SPARE);
-        // The empty blocks themselves are not what fills the card: 40 of
-        // them (2,560 MB) at 11,000 MB in use leave 1,777 MB of room.
-        assert_eq!(spares_under(Some([11_353 * MB, 11_000 * MB, 0, 0]), true, 40, 90, BLOCK), 13);
+        // With 16 MiB blocks and moderate room, keeps up to `spare_kept(16 MiB) = 8`.
+        assert_eq!(spares_under(Some([11_353 * MB, 10_000 * MB, 0, 0]), true, 2, 90, 16 * MB), 7);
         assert_eq!(spares_under(Some([100, 10, 0, 0]), false, 0, 90, BLOCK), SPARE);
         assert_eq!(spares_under(None, true, 0, 90, BLOCK), SPARE);
     }
@@ -1552,9 +1559,9 @@ mod tests {
         assert_eq!(block_for(Some(8)), 32 << 20);
         assert_eq!(spare_kept(BLOCK), SPARE_KEPT);
         assert_eq!(spare_kept(32 << 20), 2 * SPARE_KEPT);
-        // The room kept as spares is bytes: twice the blocks of half the size.
+        // The room kept as spares is bounded by `spare_kept(size)` (128 MiB).
         const MB: u64 = 1 << 20;
-        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 20, 90, 32 * MB), 101);
+        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 20, 90, 32 * MB), spare_kept(32 * MB));
     }
 
     #[test]

@@ -298,8 +298,8 @@ fn a_title_thread_goes_on_using_the_rest_of_a_view() {
         std::thread::scope(|s| {
             let title = s.spawn(|| {
                 let mut n = 0u64;
-                // SAFETY (the block): the first page is the title's all
-                // the time; a fault would end the process.
+                // SAFETY: the first page is the title's all the time;
+                // a fault would end the process.
                 unsafe {
                     while !stop.load(Ordering::Relaxed) {
                         assert_eq!((first as *const u64).read_volatile(), n);
@@ -770,66 +770,6 @@ fn mapping_no_pages_changes_nothing() {
     assert_eq!(query(a).host.State, MEM_COMMIT);
     assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
     assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
-}
-
-/// What a title that maps and unmaps pages all the time costs the
-/// workers that write others: 24 threads look pages up, fill one and
-/// tell of it, as a request does, while one maps.
-/// `cargo test --release -p victory-hle --lib map_bench -- --ignored --nocapture`
-#[test]
-#[ignore = "a benchmark"]
-fn map_bench() {
-    use std::sync::atomic::AtomicU64;
-    use std::time::{Duration, Instant};
-    let pages = allocate(1024);
-    let a = XMemVirtualAlloc(std::ptr::null_mut(), 1024 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
-    for mapping in [false, true] {
-        let (done, waited, worst, maps) =
-            (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-        let until = Instant::now() + Duration::from_secs(3);
-        std::thread::scope(|s| {
-            if mapping {
-                s.spawn(|| {
-                    let at: Vec<*mut c_void> = (0..256).map(|i| (a + i * PAGE) as *mut c_void).collect();
-                    while Instant::now() < until {
-                        assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 256, pages.as_ptr()), 1);
-                        assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 256, std::ptr::null()), 1);
-                        maps.fetch_add(512, Ordering::Relaxed);
-                    }
-                });
-            }
-            for t in 0..24 {
-                let (pages, done, waited, worst) = (&pages, &done, &waited, &worst);
-                s.spawn(move || {
-                    let mut i = 256 + t * 16;
-                    while Instant::now() < until {
-                        let page = &pages[i..=i];
-                        i = if i == 256 + t * 16 + 15 { 256 + t * 16 } else { i + 1 };
-                        let began = Instant::now();
-                        assert!(pages_known(page, 0, PAGE));
-                        let mut window = page_window(page, 0, PAGE).unwrap();
-                        let looked = began.elapsed();
-                        window.bytes().fill(t as u8);
-                        let began = Instant::now();
-                        pages_written(page, 0, PAGE);
-                        let took = (looked + began.elapsed()).as_nanos() as u64;
-                        waited.fetch_add(took, Ordering::Relaxed);
-                        worst.fetch_max(took, Ordering::Relaxed);
-                        done.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-            }
-        });
-        let n = done.load(Ordering::Relaxed).max(1);
-        println!(
-            "mapping {mapping}: {:.0} requests/s, {:.1} us of each on lookups and notices (worst {:.1} ms); {:.0} maps/s",
-            n as f64 / 3.0,
-            waited.load(Ordering::Relaxed) as f64 / n as f64 / 1e3,
-            worst.load(Ordering::Relaxed) as f64 / 1e6,
-            maps.load(Ordering::Relaxed) as f64 / 3.0
-        );
-    }
-    assert_eq!(XMemFreePhysicalPages(1024, pages.as_ptr()), 1);
 }
 
 /// The tests that count on the copier's queue (all it was asked done

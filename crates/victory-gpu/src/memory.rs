@@ -103,19 +103,99 @@ fn one_arena() -> bool {
 fn evict_frames() -> Option<u64> {
     static FRAMES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
-        let n = std::env::var("VICTORY_MEMORY_EVICT_FRAMES").ok()?.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+        let parsed = std::env::var("VICTORY_MEMORY_EVICT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let n = match parsed {
+            Some(0) => return None,
+            Some(n) => n,
+            None => 300,
+        };
         tracing::info!(frames = n, "title memory by address: pages only read are given back when unnamed that long (VICTORY_MEMORY_EVICT_FRAMES)");
         Some(n)
     })
 }
-/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (2048): [`evict_frames`] gives pages back
-/// only while more than this is held, in pages.
+/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (scaled to GPU VRAM): [`evict_frames`] gives
+/// pages back only while more than this is held, in pages.
 fn evict_above() -> usize {
     static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAGES.get_or_init(|| {
+        let default_mb = match crate::host::dedicated_vram_mb() {
+            1..=8192 => 256,
+            8193..=12288 => 768,
+            12289..=16384 => 1024,
+            _ => 2048,
+        };
         let mb = std::env::var("VICTORY_MEMORY_EVICT_ABOVE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        (mb.unwrap_or(2048) << 20) / PAGE as usize
+        (mb.unwrap_or(default_mb) << 20) / PAGE as usize
     })
+}
+/// Pages per MiB.
+const PAGES_PER_MIB: usize = ((1 << 20) / PAGE) as usize;
+
+/// The card's memory in MiB (`0` when not known).
+fn card_mb() -> u64 {
+    crate::host::dedicated_vram_mb()
+}
+
+/// Pages of title memory by address held at most: `MOST` (3 GiB), or what a
+/// small card can spare — 512 MiB up to 6 GiB of card memory, 1,024 MiB up
+/// to 9 GiB. `VICTORY_RT_MEMORY_MB` overrides (256 to 3,072 MiB).
+fn most_pages() -> usize {
+    static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let asked = std::env::var("VICTORY_RT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        most_pages_for(card_mb(), asked)
+    })
+}
+
+fn most_pages_for(card_mb: u64, asked_mb: Option<u64>) -> usize {
+    let mb = if let Some(mb) = asked_mb {
+        mb.clamp(256, 3072)
+    } else {
+        match card_mb {
+            1..=6144 => 512,
+            6145..=9216 => 1024,
+            _ => (MOST as u64 * PAGE) >> 20,
+        }
+    };
+    mb as usize * PAGES_PER_MIB
+}
+
+/// Free pages there are, at least, when a list is recorded: `SPARE` (1,024),
+/// or 256 on a card of 9 GiB or less.
+fn spare_pages() -> usize {
+    spare_pages_for(card_mb())
+}
+
+fn spare_pages_for(card_mb: u64) -> usize {
+    match card_mb {
+        1..=9216 => 256,
+        _ => SPARE,
+    }
+}
+
+/// Pages of arena held from the faults, of one frame and in all, at most:
+/// `VICTORY_BVH_FAULTS_ALL` overrides; otherwise 128 MiB up to 6 GiB of card
+/// memory, 256 MiB up to 9 GiB, and 512 MiB above.
+fn fault_pages_all() -> usize {
+    static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let asked = std::env::var("VICTORY_BVH_FAULTS_ALL").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        fault_pages_for(card_mb(), asked)
+    })
+}
+
+fn fault_pages_for(card_mb: u64, asked: Option<usize>) -> usize {
+    if let Some(pages) = asked {
+        return pages.min(MOST);
+    }
+    let mb = match card_mb {
+        1..=6144 => 128,
+        6145..=9216 => 256,
+        _ => 512,
+    };
+    mb * PAGES_PER_MIB
 }
 /// What is compared at a time.
 const PIECE: usize = 4096;
@@ -140,7 +220,6 @@ const BACK: u64 = 256 << 10;
 /// structure that is not right goes anywhere, and 2,048 a frame took all the
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -222,7 +301,8 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// GPU-local sink swapped in for `Ready::faults` once `faulted >= FAULTS_ALL`
+    /// GPU-local sink swapped in for `Ready::faults` once `faulted` passes
+    /// [`fault_pages_all`]
     /// so unmapped-page fault stores stay in GPU L2 instead of crossing PCIe.
     fault_sink: Option<(ID3D12Resource, u64)>,
     /// Descriptor slot `n` (heap slot `base + 1 + n`): `(resource, byte_len)`.
@@ -417,9 +497,10 @@ impl Memory {
     }
 
     /// GPU virtual address for shader fault writes: switches to a GPU-local
-    /// sink once `faulted >= FAULTS_ALL` so fault stores stop crossing PCIe.
+    /// sink once `faulted` passes [`fault_pages_all`], so fault stores stop
+    /// crossing PCIe.
     fn faults_gpu(&mut self) -> u64 {
-        if self.faulted >= FAULTS_ALL && evict_frames().is_none() {
+        if self.faulted >= fault_pages_all() && evict_frames().is_none() {
             if self.fault_sink.is_none()
                 && let Some(host) = host()
                 && let Some(buf) = host.uav_buffer(u64::from(MEMORY_FAULTS) * 4)
@@ -578,9 +659,9 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        if self.pages.len() >= most_pages() {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            ONCE.call_once(|| tracing::warn!(most = most_pages(), "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
         if let Some(fp) = self.pop_free() {
@@ -1128,7 +1209,7 @@ impl Memory {
     fn take_faults(&mut self) {
         // Once the fault cap is reached and shaders write to the GPU-local sink,
         // no more pages can be mapped from faults; skip scanning the shared buffer.
-        if self.faulted >= FAULTS_ALL && self.fault_sink.is_some() {
+        if self.faulted >= fault_pages_all() && self.fault_sink.is_some() {
             return;
         }
         let mut pages = Vec::new();
@@ -1153,7 +1234,7 @@ impl Memory {
             // (One of ours given back is taken again whatever was taken from
             // faults before.)
             let ours = self.evicted.contains(&page);
-            if made < FAULTS && (ours || self.faulted < FAULTS_ALL) && self.copy_of(page).is_none() && self.map(page) {
+            if made < FAULTS && (ours || self.faulted < fault_pages_all()) && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 if ours {
                     self.evicted.remove(&page);
@@ -1413,9 +1494,9 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         return 0;
     }
     let mut changed = 0;
-    for (t, o) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)) {
-        if t != o {
-            o.copy_from_slice(t);
+    for (&t, o) in title.as_chunks::<4>().0.iter().zip(ours.as_chunks_mut::<4>().0) {
+        if t != *o {
+            *o = t;
             changed += 1;
         }
     }
@@ -1593,7 +1674,7 @@ pub(crate) fn ready(
             }
         }
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     #[cfg(feature = "diagnostics")]
     if let Some(program) = list.program_now() {
@@ -2154,5 +2235,43 @@ void main() {
             assert_eq!(u32::from_le_bytes(out[132..136].try_into().unwrap()), 0x12345678, "chunk 20 root UAV scatter word 1");
         }
         drop((heap0, heap1, heap20, reserved));
+    }
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::{MOST, PAGES_PER_MIB, SPARE, fault_pages_for, most_pages_for, spare_pages_for};
+
+    #[test]
+    fn small_cards_hold_fewer_pages() {
+        // 8 GiB card: 1,024 MiB of pages held, 256 spare, 256 MiB from faults.
+        assert_eq!(most_pages_for(8192, None), 1024 * PAGES_PER_MIB);
+        assert_eq!(spare_pages_for(8192), 256);
+        assert_eq!(fault_pages_for(8192, None), 256 * PAGES_PER_MIB);
+        // A big card: the limits as they were, but for the fault budget, which
+        // the fork sets at 512 MiB above 9 GiB.
+        assert_eq!(most_pages_for(16384, None), MOST);
+        assert_eq!(spare_pages_for(16384), SPARE);
+        assert_eq!(fault_pages_for(16384, None), 512 * PAGES_PER_MIB);
+        // The tier edges: 6 GiB and 9 GiB are in the small tier.
+        assert_eq!(most_pages_for(6144, None), 512 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(6145, None), 1024 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(9216, None), 1024 * PAGES_PER_MIB);
+        assert_eq!(fault_pages_for(6144, None), 128 * PAGES_PER_MIB);
+        assert_eq!(fault_pages_for(6145, None), 256 * PAGES_PER_MIB);
+        assert_eq!(spare_pages_for(9216), 256);
+        assert_eq!(spare_pages_for(9217), SPARE);
+        // Nothing known: the old limits.
+        assert_eq!(most_pages_for(0, None), MOST);
+        assert_eq!(spare_pages_for(0), SPARE);
+        assert_eq!(fault_pages_for(0, None), 512 * PAGES_PER_MIB);
+    }
+
+    #[test]
+    fn the_switches_clamp_and_cap() {
+        assert_eq!(most_pages_for(8192, Some(100)), 256 * PAGES_PER_MIB);
+        assert_eq!(most_pages_for(16384, Some(2048)), 2048 * PAGES_PER_MIB);
+        assert_eq!(fault_pages_for(8192, Some(usize::MAX)), MOST);
+        assert_eq!(fault_pages_for(8192, Some(64)), 64);
     }
 }

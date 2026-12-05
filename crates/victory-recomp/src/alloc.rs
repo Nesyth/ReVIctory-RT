@@ -236,6 +236,7 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
+        // SAFETY: caller guarantees `base..base + size` is the mapped title image and `pool` is valid for detours.
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
@@ -314,21 +315,25 @@ mod tests {
         let pool_base = 0x1_0000_0000u64;
 
         // Bottom allocation: size=0x30, align1=16, align2=64 -> lcm=64 -> offset 0, lo becomes 0x30.
+        // SAFETY: alignments are non-zero, `state` is a valid test `AtomicU64`, and the returned address is never dereferenced.
         let p0 = unsafe { alloc_lcm_bump_core(0x30, 0, 16, 64, 0, pool_base, &state) };
         assert_eq!(p0, Some(pool_base));
         assert_eq!(state.load(Relaxed) as u32, 0x30);
 
         // Next bottom allocation: size=0x10, align1=64, align2=32 -> aligns 0x30 up to 0x40, lo becomes 0x50.
+        // SAFETY: alignments are non-zero, `state` is a valid test `AtomicU64`, and the returned address is never dereferenced.
         let p1 = unsafe { alloc_lcm_bump_core(0x10, 0, 64, 32, 0, pool_base, &state) };
         assert_eq!(p1, Some(pool_base + 0x40));
         assert_eq!(state.load(Relaxed) as u32, 0x50);
 
         // Top allocation: size=0x90, align1=128, align2=256 -> (0x1000 - 0x90) & !0x7f = 0xf00, aligned down to 256 = 0xf00.
+        // SAFETY: alignments are non-zero, `state` is a valid test `AtomicU64`, and the returned address is never dereferenced.
         let p2 = unsafe { alloc_lcm_bump_core(0x90, 1, 128, 256, 0, pool_base, &state) };
         assert_eq!(p2, Some(pool_base + 0xf00));
         assert_eq!((state.load(Relaxed) >> 32) as u32, 0xf00);
 
         // Overflow returns None.
+        // SAFETY: alignments are non-zero, `state` is a valid test `AtomicU64`, and the returned address is never dereferenced.
         let oom = unsafe { alloc_lcm_bump_core(0x1000, 0, 16, 16, 0, pool_base, &state) };
         assert_eq!(oom, None);
     }

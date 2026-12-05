@@ -68,8 +68,8 @@ fn try_submit(hwnd: HWND) {
     };
     match check {
         Ok((clean, show_copy)) => {
-            // SAFETY: BM_GETCHECK on our own checkbox child control.
             let copy_current = if show_copy {
+                // SAFETY: BM_GETCHECK on our own checkbox child control.
                 unsafe { SendMessageW(GetDlgItem(hwnd, ID_COPY), BM_GETCHECK, 0, 0) == 1 }
             } else {
                 false

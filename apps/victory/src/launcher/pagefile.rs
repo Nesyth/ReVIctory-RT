@@ -13,7 +13,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HWND};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_MULTI_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
@@ -211,6 +212,31 @@ fn query_free_disk_mb(drive: &str) -> u64 {
     if ok == 0 { 0 } else { avail / (1024 * 1024) }
 }
 
+/// Decodes raw UTF-16LE registry bytes for `PagingFiles` (`REG_MULTI_SZ`,
+/// `REG_SZ`, or `REG_EXPAND_SZ`) into non-empty entry strings.
+fn decode_paging_files_value(kind: u32, raw: &[u8]) -> Vec<String> {
+    if raw.len() < 2 {
+        return Vec::new();
+    }
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    match kind {
+        REG_MULTI_SZ => units
+            .split(|&c| c == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect(),
+        REG_SZ | REG_EXPAND_SZ => {
+            let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+            if end == 0 {
+                Vec::new()
+            } else {
+                vec![String::from_utf16_lossy(&units[..end])]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn read_paging_files_registry() -> Vec<String> {
     let subkey = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
     let value = wide("PagingFiles");
@@ -225,18 +251,14 @@ fn read_paging_files_registry() -> Vec<String> {
     // SAFETY: querying required byte length for `PagingFiles`.
     let probe = unsafe { RegQueryValueExW(key, value.as_ptr(), null(), &mut kind, null_mut(), &mut bytes) };
     let mut out = Vec::new();
-    if probe == 0 && kind == REG_MULTI_SZ && bytes >= 2 {
-        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
-        let mut actual = (buf.len() * 2) as u32;
+    if probe == 0 && matches!(kind, REG_MULTI_SZ | REG_SZ | REG_EXPAND_SZ) && bytes >= 2 {
+        let mut buf = vec![0u8; bytes as usize];
+        let mut actual = bytes;
         // SAFETY: `buf` is sized to hold `actual` bytes.
-        let read = unsafe { RegQueryValueExW(key, value.as_ptr(), null(), &mut kind, buf.as_mut_ptr().cast(), &mut actual) };
+        let read = unsafe { RegQueryValueExW(key, value.as_ptr(), null(), &mut kind, buf.as_mut_ptr(), &mut actual) };
         if read == 0 {
-            let units = (actual as usize / 2).min(buf.len());
-            for slice in buf[..units].split(|&c| c == 0) {
-                if !slice.is_empty() {
-                    out.push(String::from_utf16_lossy(slice));
-                }
-            }
+            let len = (actual as usize).min(buf.len());
+            out = decode_paging_files_value(kind, &buf[..len]);
         }
     }
     // SAFETY: closing the key opened above.
@@ -330,8 +352,8 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
     } else if sei.hProcess.is_null() {
         ApplyOutcome::Applied
     } else {
-        // SAFETY: valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
         let mut exit_code = 1u32;
+        // SAFETY: valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
         unsafe {
             WaitForSingleObject(sei.hProcess, INFINITE);
             GetExitCodeProcess(sei.hProcess, &mut exit_code);
@@ -540,5 +562,42 @@ mod tests {
         let info = probe();
         assert!(info.phys_mb > 0);
         assert!(info.drive.ends_with(':'));
+    }
+
+    fn utf16_le_bytes(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn decodes_multi_sz_and_single_string_paging_files_values() {
+        use windows_sys::Win32::System::Registry::REG_DWORD;
+
+        let multi = utf16_le_bytes("C:\\pagefile.sys 16384 16384\0D:\\pagefile.sys 32768 49152\0\0");
+        assert_eq!(
+            decode_paging_files_value(REG_MULTI_SZ, &multi),
+            vec![r"C:\pagefile.sys 16384 16384", r"D:\pagefile.sys 32768 49152"]
+        );
+
+        let sys_managed = utf16_le_bytes("?:\\pagefile.sys\0");
+        let decoded_sys = decode_paging_files_value(REG_SZ, &sys_managed);
+        assert_eq!(decoded_sys, vec![r"?:\pagefile.sys"]);
+        assert_eq!(parse_paging_files(&decoded_sys), (0, 0, true));
+
+        let no_nul = utf16_le_bytes(r"C:\pagefile.sys 32768 49152");
+        let decoded_no_nul = decode_paging_files_value(REG_SZ, &no_nul);
+        assert_eq!(decoded_no_nul, vec![r"C:\pagefile.sys 32768 49152"]);
+        assert_eq!(parse_paging_files(&decoded_no_nul), (32_768, 49_152, false));
+
+        let trailing = utf16_le_bytes("C:\\pagefile.sys 32768 49152\0D:\\ignored.sys 1024 1024\0");
+        assert_eq!(decode_paging_files_value(REG_SZ, &trailing), vec![r"C:\pagefile.sys 32768 49152"]);
+
+        let expanded = utf16_le_bytes("C:\\pagefile.sys 0 0\0");
+        assert_eq!(decode_paging_files_value(REG_EXPAND_SZ, &expanded), vec![r"C:\pagefile.sys 0 0"]);
+
+        let mut odd = utf16_le_bytes("?:\\pagefile.sys\0");
+        odd.push(0x41);
+        assert_eq!(decode_paging_files_value(REG_SZ, &odd), vec![r"?:\pagefile.sys"]);
+        assert!(decode_paging_files_value(REG_SZ, &[0x41]).is_empty());
+        assert!(decode_paging_files_value(REG_DWORD, &sys_managed).is_empty());
     }
 }

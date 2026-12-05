@@ -241,10 +241,10 @@ impl Rec {
                 }
                 held.0.clear();
             }
-            // SAFETY: a plain copy of the descriptions; nothing is released
-            // through them (their pointers are borrowed, `ManuallyDrop`).
             for b in rest {
                 if !uav_covered(&held.0, b) {
+                    // SAFETY: a plain copy of the barrier description; nothing is released
+                    // through it because its resource pointers are borrowed via `ManuallyDrop`.
                     held.0.push(unsafe { std::ptr::read(b) });
                 }
             }

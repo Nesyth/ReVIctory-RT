@@ -96,6 +96,63 @@ cbuffer C : register(b0) { uint4 c0; uint4 c1; uint4 c2; uint4 c3; };
 ByteAddressBuffer dir : register(t0);
 RWByteAddressBuffer out0 : register(u0);
 RWByteAddressBuffer out1 : register(u1);
+// Bottom levels in use (12-05): the top level passes put the frame (c2.x; 0: not asked) in dword 6 of each row
+// they instance, and the console address of each bottom level they instance without a host copy in a ring (out2:
+// dword 0 counts, then c2.y slots of two dwords; c2.y 0: not asked), so that copies no top level names any more can
+// go for room and the ones named again be made again (`evict`, `wanted` on the host). The twins passes use out2
+// for their counts.
+RWByteAddressBuffer out2 : register(u2);
+void used(uint row) { if (c2.x != 0) out1.Store(row * 32 + 24, c2.x); }
+void wanted(uint2 blas) {
+    if (c2.y == 0) return;
+    uint k;
+    out2.InterlockedAdd(0, 1, k);
+    out2.Store2(8 + (k % c2.y) * 8, blas);
+}
+// Stand-ins (`VICTORY_RT_KEEP`, c2.z frames; 0: off): an instance whose bottom level has no host copy yet (a new
+// level of detail, a build not settled, one refused) gets the host bottom level, transform and ID the same
+// instance (the same transform words and mask) had in the last c2.z frames, instead of nothing for those frames
+// (12-05: shadows under the plane that blink while flying). out2 from c3.y: a count of stand-ins given, then c3.x
+// slots of 80 bytes: key, frame, check, ID and mask, the bottom level's address, the three rows.
+uint keep_key(uint w[12], uint salt) {
+    uint h = 2166136261u ^ salt;
+    [unroll] for (uint k = 0; k < 12; k++) h = (h ^ w[k]) * 16777619u;
+    return h | 1u;
+}
+uint keep_check(uint key, uint frame, uint idMask, uint2 pc, float4 r0, float4 r1, float4 r2) {
+    uint h = key * 0x9e3779b1u ^ frame * 0x85ebca6bu ^ idMask * 0xc2b2ae35u ^ pc.x ^ pc.y * 0x27d4eb2fu;
+    uint4 a = asuint(r0) ^ asuint(r1) * 3u ^ asuint(r2) * 5u;
+    return h ^ a.x ^ a.y * 7u ^ a.z * 11u ^ a.w * 13u;
+}
+void keep_put(uint key, uint idMask, uint2 pc, float4 r0, float4 r1, float4 r2) {
+    if (key == 0 || c2.z == 0 || c2.x == 0) return;
+    uint at = c3.y + 16 + (key % c3.x) * 80;
+    out2.Store4(at + 16, uint4(pc, asuint(r0.xy)));
+    out2.Store4(at + 32, uint4(asuint(r0.zw), asuint(r1.xy)));
+    out2.Store4(at + 48, uint4(asuint(r1.zw), asuint(r2.xy)));
+    out2.Store2(at + 64, asuint(r2.zw));
+    out2.Store4(at, uint4(key, c2.x, keep_check(key, c2.x, idMask, pc, r0, r1, r2), idMask));
+}
+bool keep_get(uint key, out uint idMask, out uint2 pc, out float4 r0, out float4 r1, out float4 r2) {
+    idMask = 0; pc = 0; r0 = 0; r1 = 0; r2 = 0;
+    if (key == 0 || c2.z == 0 || c2.x == 0) return false;
+    uint at = c3.y + 16 + (key % c3.x) * 80;
+    uint4 h = out2.Load4(at);
+    if (h.x != key || h.y == 0 || h.y > c2.x || c2.x - h.y > c2.z) return false;
+    uint4 a = out2.Load4(at + 16), b = out2.Load4(at + 32), c = out2.Load4(at + 48);
+    uint2 e = out2.Load2(at + 64);
+    pc = a.xy;
+    r0 = asfloat(uint4(a.zw, b.xy));
+    r1 = asfloat(uint4(b.zw, c.xy));
+    r2 = asfloat(uint4(c.zw, e));
+    idMask = h.w;
+    if ((pc.x | pc.y) == 0 || keep_check(key, h.y, idMask, pc, r0, r1, r2) != h.z) {
+        idMask = 0; pc = 0; r0 = 0; r1 = 0; r2 = 0;
+        return false;
+    }
+    out2.InterlockedAdd(c3.y, 1);
+    return true;
+}
 // The copies' views, from the null view on.
 RWByteAddressBuffer copies[4096] : register(u0, space1);
 
@@ -231,11 +288,99 @@ float3 offset_of(uint h[16]) {
     return o;
 }
 
+// A bottom level's rotation: with header dword 15 bits 24-29 not 0, the
+// console's builder turns the leaves by one of 64 rotations before the offset
+// and the scale (triangle loader 5062bc7a48e842f8: corner' = A corner, A[i][j]
+// = ROT[9 r + 3 j + i]), so the boxes fit geometry that lies at an angle.
+// 12-05 15:41: a diagonal bridge deck, rotated, stood at an angle in the host's
+// copy of the description path (no rotation there, only scale and offset): a
+// pitch-black shade on the deck around the car (spots.txt bridge-black).
+static const float ROT[576] = {
+    1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,  // 0
+    1.0, 0.0, 0.0, 0.0, 0.9238795, -0.38268343, 0.0, 0.38268343, 0.9238795,  // 1
+    1.0, 0.0, 0.0, 0.0, 0.70710677, -0.70710677, 0.0, 0.70710677, 0.70710677,  // 2
+    1.0, 0.0, 0.0, 0.0, 0.38268343, -0.9238795, 0.0, 0.9238795, 0.38268343,  // 3
+    0.9238795, 0.0, 0.38268343, 0.0, 1.0, 0.0, -0.38268343, 0.0, 0.9238795,  // 4
+    0.9238795, 0.0, 0.38268343, 0.1464466, 0.9238795, -0.35355338, -0.35355338, 0.38268343, 0.85355335,  // 5
+    0.9238795, 0.0, 0.38268343, 0.27059805, 0.70710677, -0.65328145, -0.27059805, 0.70710677, 0.65328145,  // 6
+    0.9238795, 0.0, 0.38268343, 0.35355338, 0.38268343, -0.85355335, -0.1464466, 0.9238795, 0.35355338,  // 7
+    0.70710677, 0.0, 0.70710677, 0.0, 1.0, 0.0, -0.70710677, 0.0, 0.70710677,  // 8
+    0.70710677, 0.0, 0.70710677, 0.27059805, 0.9238795, -0.27059805, -0.65328145, 0.38268343, 0.65328145,  // 9
+    0.70710677, 0.0, 0.70710677, 0.49999997, 0.70710677, -0.49999997, -0.49999997, 0.70710677, 0.49999997,  // 10
+    0.70710677, 0.0, 0.70710677, 0.65328145, 0.38268343, -0.65328145, -0.27059805, 0.9238795, 0.27059805,  // 11
+    0.38268343, 0.0, 0.9238795, 0.0, 1.0, 0.0, -0.9238795, 0.0, 0.38268343,  // 12
+    0.38268343, 0.0, 0.9238795, 0.35355338, 0.9238795, -0.1464466, -0.85355335, 0.38268343, 0.35355338,  // 13
+    0.38268343, 0.0, 0.9238795, 0.65328145, 0.70710677, -0.27059805, -0.65328145, 0.70710677, 0.27059805,  // 14
+    0.38268343, 0.0, 0.9238795, 0.85355335, 0.38268343, -0.35355338, -0.35355338, 0.9238795, 0.1464466,  // 15
+    0.9238795, -0.38268343, 0.0, 0.38268343, 0.9238795, 0.0, 0.0, 0.0, 1.0,  // 16
+    0.9238795, -0.38268343, 0.0, 0.35355338, 0.85355335, -0.38268343, 0.1464466, 0.35355338, 0.9238795,  // 17
+    0.9238795, -0.38268343, 0.0, 0.27059805, 0.65328145, -0.70710677, 0.27059805, 0.65328145, 0.70710677,  // 18
+    0.9238795, -0.38268343, 0.0, 0.1464466, 0.35355338, -0.9238795, 0.35355338, 0.85355335, 0.38268343,  // 19
+    0.85355335, -0.35355338, 0.38268343, 0.38268343, 0.9238795, 0.0, -0.35355338, 0.1464466, 0.9238795,  // 20
+    0.85355335, -0.35355338, 0.38268343, 0.48885238, 0.7975107, -0.35355338, -0.18019412, 0.4888524, 0.85355335,  // 21
+    0.85355335, -0.35355338, 0.38268343, 0.52059805, 0.54972804, -0.65328145, 0.020598054, 0.75683486, 0.65328145,  // 22
+    0.85355335, -0.35355338, 0.38268343, 0.4730873, 0.21825436, -0.85355335, 0.21825437, 0.909596, 0.35355338,  // 23
+    0.65328145, -0.27059805, 0.70710677, 0.38268343, 0.9238795, 0.0, -0.65328145, 0.27059805, 0.70710677,  // 24
+    0.65328145, -0.27059805, 0.70710677, 0.6035534, 0.74999994, -0.27059805, -0.45710677, 0.60355335, 0.65328145,  // 25
+    0.65328145, -0.27059805, 0.70710677, 0.73253775, 0.46193975, -0.49999997, -0.19134167, 0.84462315, 0.49999997,  // 26
+    0.65328145, -0.27059805, 0.70710677, 0.74999994, 0.1035534, -0.65328145, 0.103553385, 0.95710677, 0.27059805,  // 27
+    0.35355338, -0.1464466, 0.9238795, 0.38268343, 0.9238795, 0.0, -0.85355335, 0.35355338, 0.38268343,  // 28
+    0.35355338, -0.1464466, 0.9238795, 0.68019414, 0.7182543, -0.1464466, -0.6421339, 0.68019414, 0.35355338,  // 29
+    0.35355338, -0.1464466, 0.9238795, 0.8741514, 0.40328145, -0.27059805, -0.3329553, 0.90328145, 0.27059805,  // 30
+    0.35355338, -0.1464466, 0.9238795, 0.93502706, 0.02691266, -0.35355338, 0.02691266, 0.9888524, 0.1464466,  // 31
+    0.70710677, -0.70710677, 0.0, 0.70710677, 0.70710677, 0.0, 0.0, 0.0, 1.0,  // 32
+    0.70710677, -0.70710677, 0.0, 0.65328145, 0.65328145, -0.38268343, 0.27059805, 0.27059805, 0.9238795,  // 33
+    0.70710677, -0.70710677, 0.0, 0.49999997, 0.49999997, -0.70710677, 0.49999997, 0.49999997, 0.70710677,  // 34
+    0.70710677, -0.70710677, 0.0, 0.27059805, 0.27059805, -0.9238795, 0.65328145, 0.65328145, 0.38268343,  // 35
+    0.65328145, -0.65328145, 0.38268343, 0.70710677, 0.70710677, 0.0, -0.27059805, 0.27059805, 0.9238795,  // 36
+    0.65328145, -0.65328145, 0.38268343, 0.75683486, 0.54972804, -0.35355338, 0.020598069, 0.52059805, 0.85355335,  // 37
+    0.65328145, -0.65328145, 0.38268343, 0.6913417, 0.30865824, -0.65328145, 0.30865824, 0.6913417, 0.65328145,  // 38
+    0.65328145, -0.65328145, 0.38268343, 0.52059805, 0.020598069, -0.85355335, 0.54972804, 0.75683486, 0.35355338,  // 39
+    0.49999997, -0.49999997, 0.70710677, 0.70710677, 0.70710677, 0.0, -0.49999997, 0.49999997, 0.70710677,  // 40
+    0.49999997, -0.49999997, 0.70710677, 0.84462315, 0.46193975, -0.27059805, -0.19134167, 0.73253775, 0.65328145,  // 41
+    0.49999997, -0.49999997, 0.70710677, 0.8535533, 0.14644662, -0.49999997, 0.14644662, 0.8535533, 0.49999997,  // 42
+    0.49999997, -0.49999997, 0.70710677, 0.73253775, -0.19134167, -0.65328145, 0.46193975, 0.84462315, 0.27059805,  // 43
+    0.27059805, -0.27059805, 0.9238795, 0.70710677, 0.70710677, 0.0, -0.65328145, 0.65328145, 0.38268343,  // 44
+    0.27059805, -0.27059805, 0.9238795, 0.90328145, 0.40328145, -0.1464466, -0.3329553, 0.8741514, 0.35355338,  // 45
+    0.27059805, -0.27059805, 0.9238795, 0.9619397, 0.038060248, -0.27059805, 0.038060248, 0.9619397, 0.27059805,  // 46
+    0.27059805, -0.27059805, 0.9238795, 0.8741514, -0.3329553, -0.35355338, 0.40328145, 0.90328145, 0.1464466,  // 47
+    0.38268343, -0.9238795, 0.0, 0.9238795, 0.38268343, 0.0, 0.0, 0.0, 1.0,  // 48
+    0.38268343, -0.9238795, 0.0, 0.85355335, 0.35355338, -0.38268343, 0.35355338, 0.1464466, 0.9238795,  // 49
+    0.38268343, -0.9238795, 0.0, 0.65328145, 0.27059805, -0.70710677, 0.65328145, 0.27059805, 0.70710677,  // 50
+    0.38268343, -0.9238795, 0.0, 0.35355338, 0.1464466, -0.9238795, 0.85355335, 0.35355338, 0.38268343,  // 51
+    0.35355338, -0.85355335, 0.38268343, 0.9238795, 0.38268343, 0.0, -0.1464466, 0.35355338, 0.9238795,  // 52
+    0.35355338, -0.85355335, 0.38268343, 0.909596, 0.21825437, -0.35355338, 0.21825436, 0.4730873, 0.85355335,  // 53
+    0.35355338, -0.85355335, 0.38268343, 0.75683486, 0.020598054, -0.65328145, 0.54972804, 0.52059805, 0.65328145,  // 54
+    0.35355338, -0.85355335, 0.38268343, 0.4888524, -0.18019412, -0.85355335, 0.7975107, 0.48885238, 0.35355338,  // 55
+    0.27059805, -0.65328145, 0.70710677, 0.9238795, 0.38268343, 0.0, -0.27059805, 0.65328145, 0.70710677,  // 56
+    0.27059805, -0.65328145, 0.70710677, 0.95710677, 0.103553385, -0.27059805, 0.1035534, 0.74999994, 0.65328145,  // 57
+    0.27059805, -0.65328145, 0.70710677, 0.84462315, -0.19134167, -0.49999997, 0.46193975, 0.73253775, 0.49999997,  // 58
+    0.27059805, -0.65328145, 0.70710677, 0.60355335, -0.45710677, -0.65328145, 0.74999994, 0.6035534, 0.27059805,  // 59
+    0.1464466, -0.35355338, 0.9238795, 0.9238795, 0.38268343, 0.0, -0.35355338, 0.85355335, 0.38268343,  // 60
+    0.1464466, -0.35355338, 0.9238795, 0.9888524, 0.02691266, -0.1464466, 0.02691266, 0.93502706, 0.35355338,  // 61
+    0.1464466, -0.35355338, 0.9238795, 0.90328145, -0.3329553, -0.27059805, 0.40328145, 0.8741514, 0.27059805,  // 62
+    0.1464466, -0.35355338, 0.9238795, 0.68019414, -0.6421339, -0.35355338, 0.7182543, 0.68019414, 0.1464466,  // 63
+};
+
+uint rot_index(uint e) { return (e >> 24) & 63u; }
+
+float3x3 rot_of(uint e) {
+    uint b = rot_index(e) * 9u;
+    return float3x3(ROT[b + 0], ROT[b + 3], ROT[b + 6],
+                    ROT[b + 1], ROT[b + 4], ROT[b + 7],
+                    ROT[b + 2], ROT[b + 5], ROT[b + 8]);
+}
+
 // The host's rows of an instance of a bottom level from the title's
 // object-to-world rows: the host's bottom level is made from the leaves, so
-// leaf corner c maps to the world as the object point c / scale + offset.
+// leaf corner c maps to the world as the object point A^T (c / scale +
+// offset) (A the rotation, the identity for most).
 void to_leaves(inout float4 r0, inout float4 r1, inout float4 r2, uint h[16]) {
     float3 sc = scale_of(h[15]), o = offset_of(h);
+    if (rot_index(h[15]) != 0) {
+        float3x3 a = rot_of(h[15]);
+        r0.xyz = mul(a, r0.xyz); r1.xyz = mul(a, r1.xyz); r2.xyz = mul(a, r2.xyz);
+    }
     r0.w += dot(r0.xyz, o); r1.w += dot(r1.xyz, o); r2.w += dot(r2.xyz, o);
     r0.xyz /= sc; r1.xyz /= sc; r2.xyz /= sc;
 }
@@ -254,12 +399,22 @@ void predict(uint di, out uint d[16], out uint h[16], out uint p[32]) {
     float3 i0 = float3(c0r.x, c1r.x, c2r.x) / det;
     float3 i1 = float3(c0r.y, c1r.y, c2r.y) / det;
     float3 i2 = float3(c0r.z, c1r.z, c2r.z) / det;
-    // World to object into the leaves' scaled space: row k times scale k (a
-    // scaled one is no translation only: that walk skips the rows).
+    // World to object into the leaves' turned and scaled space: the rows
+    // turned by the bottom level's rotation (A times them), then row k times
+    // scale k (a turned or scaled one is no translation only: that walk skips
+    // the rows).
+    bool turned = rot_index(h[15]) != 0;
+    if (turned) {
+        float3x3 a = rot_of(h[15]);
+        float3 j0 = a[0].x * i0 + a[0].y * i1 + a[0].z * i2;
+        float3 j1 = a[1].x * i0 + a[1].y * i1 + a[1].z * i2;
+        float3 j2 = a[2].x * i0 + a[2].y * i1 + a[2].z * i2;
+        i0 = j0; i1 = j1; i2 = j2;
+    }
     float3 sc = scale_of(h[15]);
     i0 *= sc.x; i1 *= sc.y; i2 *= sc.z;
     [unroll] for (uint k = 0; k < 14; k++) p[k] = d[k];
-    p[14] = h[12] | (plain && all(sc == 1.0) ? 0x80000000u : 0u);
+    p[14] = h[12] | (plain && !turned && all(sc == 1.0) ? 0x80000000u : 0u);
     p[15] = (blas.x >> 8) | (blas.y << 24);
     float3 tw = asfloat(uint3(d[3], d[7], d[11]));
     float3 o = offset_of(h);
@@ -367,6 +522,13 @@ void top_live(uint j : SV_DispatchThreadID) {
     float4 r1 = asfloat(uint4(d[4], d[5], d[6], d[7]));
     float4 r2 = asfloat(uint4(d[8], d[9], d[10], d[11]));
     uint row = (d[14] | d[15]) != 0 ? row_of(uint2(d[14], d[15])) : 0xffffffffu;
+    if (row != 0xffffffffu) used(row); else if ((d[14] | d[15]) != 0) wanted(uint2(d[14], d[15]));
+    uint key = 0;
+    if ((d[14] | d[15]) != 0 && c2.z != 0) {
+        uint kw[12];
+        [unroll] for (uint k = 0; k < 12; k++) kw[k] = d[k];
+        key = keep_key(kw, (d[12] & 0xff000000u) | 1u);
+    }
     bool fine = usable(r0, r1, r2, c1.x + 24);
     to_leaves(r0, r1, r2, h);
     uint idMask = 0, contribFlags = j;
@@ -376,9 +538,12 @@ void top_live(uint j : SV_DispatchThreadID) {
         contribFlags = ((((256 + j * 128) >> 3) | 6u) & 0xffffffu) | (((d[13] >> 24) & 0xfu) << 24);
         pc = out1.Load2(row * 32 + 8);
         out1.InterlockedAdd(c1.x, 1);
+        keep_put(key, idMask, pc, r0, r1, r2);
     } else {
         r0 = 0; r1 = 0; r2 = 0;
         if ((d[14] | d[15]) != 0) out1.InterlockedAdd(c1.x + 4, 1);
+        if (row == 0xffffffffu && keep_get(key, idMask, pc, r0, r1, r2))
+            contribFlags = ((((256 + j * 128) >> 3) | 6u) & 0xffffffu) | (((d[13] >> 24) & 0xfu) << 24);
     }
     // c1.w bit 2 (`VICTORY_RT_TWINS_LATE`): the descriptions in reverse order.
     uint o = ((c1.w & 4u) != 0 ? c0.z - 1 - j : j) * 64;
@@ -433,6 +598,13 @@ void instances(uint j : SV_DispatchThreadID) {
             if (a.y == blas.y && a.x == blas.x) { row = mid; break; }
             if (a.y < blas.y || (a.y == blas.y && a.x < blas.x)) lo = mid + 1; else hi = mid;
         }
+        if (row != 0xffffffffu) used(row); else if (live) wanted(blas);
+        uint key = 0;
+        if (live && c2.z != 0) {
+            uint kw[12];
+            [unroll] for (uint k = 0; k < 12; k++) kw[k] = w[16 + k];
+            key = keep_key(kw, (w[12] & 0xff000000u) | (w[14] & 0x80000000u) | 2u);
+        }
         // World to object, as the node stores it (translation first); bit 31
         // of dword 14: translation only (the console's walk skips the matrix).
         bool moved = (w[14] & 0x80000000u) != 0;
@@ -465,8 +637,11 @@ void instances(uint j : SV_DispatchThreadID) {
             contribFlags = ((((toElements + j * 128) >> 3) | 6u) & 0xffffffu) | (((w[13] >> 24) & 0xfu) << 24);
             pc = out1.Load2(row * 32 + 8);
             out1.InterlockedAdd(c1.x, 1);
+            keep_put(key, idMask, pc, r0, r1, r2);
         } else if (live) {
             out1.InterlockedAdd(c1.x + 4, 1);
+            if (keep_get(key, idMask, pc, r0, r1, r2))
+                contribFlags = ((((toElements + j * 128) >> 3) | 6u) & 0xffffffu) | (((w[13] >> 24) & 0xfu) << 24);
         }
         if ((c1.w & 2u) != 0 && w[28] < c0.z) {
             float4 n0 = r0, n1 = r1, n2 = r2;
@@ -680,7 +855,6 @@ void leaf_check(uint i : SV_DispatchThreadID) {
 // InstanceID | mask << 24, contribution | flags << 24, bottom level);
 // out1: c0.w slots, the latest instance + 1 by key; out2 at c1.x: counts
 // (twins masked, slot collisions). c0.z: instances.
-RWByteAddressBuffer out2 : register(u2);
 
 // The key: where the bottom level's leaves start (InstanceID: one for two
 // copies of one model, whose leaf pointers, relative to their bottom level,
@@ -924,10 +1098,21 @@ struct Pass {
     twins: [ID3D12PipelineState; 5],
 }
 
+/// `VICTORY_RT_ROT=0`: the bottom levels' rotations left out (every
+/// `rot_index` 0), as before 12-05: the arm to see the bridge's shade again.
+fn pass_source() -> std::borrow::Cow<'static, str> {
+    if matches!(std::env::var_os("VICTORY_RT_ROT"), Some(v) if v == "0") {
+        SOURCE.replace("{ return (e >> 24) & 63u; }", "{ return 0u; }").into()
+    } else {
+        SOURCE.into()
+    }
+}
+
 fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let source = pass_source();
     let mut pipeline = |entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(SOURCE, entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&source, entry, s!("cs_5_1"))?;
         if root.is_none() {
             // SAFETY: a plain creation from the compiled shader.
             root = Some(unsafe { device.CreateRootSignature(0, &code) }?);
@@ -967,7 +1152,39 @@ const INPUT: u64 = 256 << 20;
 /// Bytes of the ring builds' scratch memory comes from.
 const SCRATCH: u64 = 512 << 20;
 /// Bytes of host bottom levels in all, at most.
-const BUDGET: u64 = 3 << 30;
+const BUDGET_DEFAULT: u64 = 3 << 30;
+
+/// [`BUDGET_DEFAULT`], or `VICTORY_RT_BUDGET_MB` (a test knob: a smaller
+/// budget brings the refusals of a long flight over the city into a short one).
+#[allow(non_snake_case)]
+fn BUDGET() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("VICTORY_RT_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 256)
+            .map_or(BUDGET_DEFAULT, |mb| mb << 20)
+    })
+}
+/// Frames a host bottom level no top level instanced is kept before it may go
+/// for room ([`evict`]): ~5 s at 60 frames a second.
+const EVICT_AFTER: u64 = 300;
+/// Under pressure, after those unused for [`EVICT_AFTER`]: ones unused for
+/// this many frames go too, until the table holds six eighths (12-05 flight
+/// over the city: 3.2 GB in the table, nothing unused for 300 frames, 45 % of
+/// the new builds refused for room).
+const EVICT_SOON: u64 = 30;
+/// Slots of the ring of console addresses instanced without a host copy
+/// ([`wanted`]), and of them made again in one builder list at most, and the
+/// frames before one is asked for again.
+const WANTED_SLOTS: u32 = 16384;
+/// Stand-ins ([`keep_frames`]): the byte of the wanted ring's buffer they
+/// start at (a count, then [`KEEP_SLOTS`] slots of 80 bytes).
+const KEEP_AT: u64 = (8 + WANTED_SLOTS as u64 * 8 + 15) & !15;
+const KEEP_SLOTS: u32 = 32768;
+const WANTED_PER_LIST: usize = 32;
+const WANTED_AGAIN: u64 = 600;
 /// Leaves of one bottom level, at most (the input ring's third).
 const MOST_LEAVES: u32 = (INPUT / 3 / 144) as u32;
 /// Frames a replaced structure is kept for lists still naming it: top levels
@@ -1003,6 +1220,184 @@ struct Blas {
     to_elements: u32,
     leaves: u32,
     updatable: bool,
+    /// Its place in [`arena`]'s buffers (none: a buffer of its own).
+    range: Option<arena::Range>,
+}
+
+impl Drop for Blas {
+    fn drop(&mut self) {
+        if let Some(range) = self.range.take() {
+            // Lists in flight may still trace it: the range is taken again
+            // only once every submission sent so far has run.
+            crate::host::retire(arena::Freed(range));
+        }
+    }
+}
+
+/// `VICTORY_RT_ARENA=0`: every host bottom level in a buffer of its own, as
+/// before 12-05 (two buffers made a structure, build and compacted copy).
+fn arena_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_ARENA").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The host bottom levels' card memory: ranges of a few large buffers
+/// (`CHUNK` each, a larger structure one of its own size) in place of a
+/// buffer per structure, in two pools: what is built to be compacted (gone a
+/// few frames on) apart from what stays (compacted copies, structures the
+/// title updates), so that the short-lived ones do not leave holes between
+/// the long-lived (12-05 rta1, one pool: 3.1-4.2 GB of buffers for 1.2-2.3 GB
+/// of structures). 12-05: with structures let go and made again
+/// (`VICTORY_RT_EVICT`) the route made ~140 k bottom levels in 11 minutes, two
+/// committed buffers each, and the builder lists' threads stood 50-85 ms in
+/// the slow windows.
+mod arena {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const CHUNK: u64 = 64 << 20;
+    /// Bottom levels start on 256 bytes.
+    const ALIGN: u64 = 256;
+    /// Empty buffers kept for what comes next.
+    const SPARE: usize = 2;
+
+    struct Chunk {
+        buffer: ID3D12Resource,
+        gpu: u64,
+        size: u64,
+        /// Free ranges: start, length.
+        free: BTreeMap<u64, u64>,
+        used: u64,
+    }
+
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Chunk {}
+
+    /// Pools: built to be compacted, staying.
+    pub(super) const BUILT: usize = 0;
+    pub(super) const STAYING: usize = 1;
+    static CHUNKS: [Mutex<Vec<Option<Chunk>>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+    /// Bytes of the buffers made, bytes in ranges handed out.
+    pub(super) static HELD: AtomicU64 = AtomicU64::new(0);
+    pub(super) static USED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct Range {
+        pool: usize,
+        chunk: usize,
+        offset: u64,
+        size: u64,
+    }
+
+    /// A range given back when dropped (through `crate::host::retire`).
+    pub(super) struct Freed(pub(super) Range);
+
+    impl Drop for Freed {
+        fn drop(&mut self) {
+            give(&self.0);
+        }
+    }
+
+    /// `VICTORY_RT_ARENA_FIRST_FIT=1`: the first buffer with room, its first
+    /// free range that fits (before 12-05 15:00, for A/Bs).
+    fn first_fit() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_RT_ARENA_FIRST_FIT").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// A range of at least `bytes` in `pool`: the buffer, the range's card address, the range.
+    pub(super) fn take(device: &ID3D12Device, bytes: u64, pool: usize) -> Option<(ID3D12Resource, u64, Range)> {
+        let size = bytes.max(ALIGN).next_multiple_of(ALIGN);
+        let mut chunks = CHUNKS[pool].lock().unwrap_or_else(|e| e.into_inner());
+        // The fullest buffer with room, and in it the smallest free range that
+        // fits (12-05: first fit kept nearly empty buffers alive with each new
+        // structure, 5.3 GB held for 3.35 GB used in the user's flight and the
+        // card past its budget, 1-5 fps; filled the fullest first, the sparse
+        // ones empty as their structures go and are given back).
+        // `VICTORY_RT_ARENA_FIRST_FIT=1`: as before.
+        let mut best: Option<(usize, u64, u64, u64)> = None;
+        for (i, c) in chunks.iter().enumerate() {
+            let Some(c) = c else { continue };
+            if c.size - c.used < size {
+                continue;
+            }
+            let fit = if first_fit() {
+                c.free.iter().find(|(_, s)| **s >= size)
+            } else {
+                c.free.iter().filter(|(_, s)| **s >= size).min_by_key(|(_, s)| **s)
+            };
+            let Some((&o, &s)) = fit else { continue };
+            if first_fit() {
+                best = Some((i, o, s, c.used));
+                break;
+            }
+            if best.is_none_or(|b| c.used > b.3 || (c.used == b.3 && s < b.2)) {
+                best = Some((i, o, s, c.used));
+            }
+        }
+        if let Some((i, o, s, _)) = best
+            && let Some(Some(c)) = chunks.get_mut(i)
+        {
+            c.free.remove(&o);
+            if s > size {
+                c.free.insert(o + size, s - size);
+            }
+            c.used += size;
+            USED.fetch_add(size, Relaxed);
+            return Some((c.buffer.clone(), c.gpu + o, Range { pool, chunk: i, offset: o, size }));
+        }
+        let chunk_size = size.max(CHUNK).next_multiple_of(64 << 10);
+        let buffer = super::committed(device, chunk_size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+        crate::host::name(&buffer, || format!("host ray-tracing copies: bottom levels' buffer of {} MB", chunk_size >> 20));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut free = BTreeMap::new();
+        if chunk_size > size {
+            free.insert(size, chunk_size - size);
+        }
+        let made = Chunk { buffer: buffer.clone(), gpu, size: chunk_size, free, used: size };
+        let i = match chunks.iter().position(Option::is_none) {
+            Some(i) => {
+                chunks[i] = Some(made);
+                i
+            }
+            None => {
+                chunks.push(Some(made));
+                chunks.len() - 1
+            }
+        };
+        HELD.fetch_add(chunk_size, Relaxed);
+        USED.fetch_add(size, Relaxed);
+        Some((buffer, gpu, Range { pool, chunk: i, offset: 0, size }))
+    }
+
+    fn give(r: &Range) {
+        let mut chunks = CHUNKS[r.pool].lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(c)) = chunks.get_mut(r.chunk) else { return };
+        let (mut o, mut s) = (r.offset, r.size);
+        if let Some((po, ps)) = c.free.range(..o).next_back().map(|(a, b)| (*a, *b))
+            && po + ps == o
+        {
+            c.free.remove(&po);
+            o = po;
+            s += ps;
+        }
+        if let Some(ns) = c.free.remove(&(o + s)) {
+            s += ns;
+        }
+        c.free.insert(o, s);
+        c.used -= r.size;
+        USED.fetch_sub(r.size, Relaxed);
+        if c.used == 0 && chunks.iter().flatten().filter(|c| c.used == 0).count() > SPARE {
+            // Nothing in it any more (every range came back through
+            // `retire`); lists that kept the buffer hold their own reference.
+            if let Some(gone) = chunks[r.chunk].take() {
+                HELD.fetch_sub(gone.size, Relaxed);
+            }
+        }
+    }
 }
 
 struct Tlas {
@@ -1077,6 +1472,17 @@ struct State {
     compacting: Vec<(u32, u64, Arc<Blas>, u64)>,
     /// The twin instances' slots ([`twins`]): buffer, GPU address.
     twin_slots: (ID3D12Resource, u64),
+    /// Rows of each table version, to read the frames they were instanced in.
+    version_rows: [u32; TABLE_VERSIONS as usize],
+    /// The frame each host bottom level was last instanced in (or settled),
+    /// by console address ([`harvest`]).
+    last_used: HashMap<u64, u64>,
+    /// The ring of console addresses instanced without a host copy: buffer,
+    /// mapping, GPU address; and the count read so far ([`wanted`]).
+    wanted: (ID3D12Resource, *mut u8, u64),
+    wanted_read: u32,
+    /// Console addresses asked for again, and the frame they were.
+    asked_again: HashMap<u64, u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mapped pointers are of
@@ -1086,7 +1492,7 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Counts since the start.
-static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
 const FETCHED: usize = 0;
 const BUILT: usize = 1;
 const LEAVES: usize = 2;
@@ -1104,6 +1510,33 @@ const NO_LIST: usize = 13;
 const COMPACTED: usize = 14;
 const SAVED: usize = 15;
 const LIVE_TOPS: usize = 16;
+const EVICTED: usize = 17;
+const AGAIN: usize = 18;
+// The processor's time, nanoseconds, since the last line (`say` takes them):
+// in `record` in all, waiting for the state's lock, making buffers (and how
+// many), in `build_ready`, in `compact`.
+const REC_NS: usize = 19;
+const LOCK_NS: usize = 20;
+const MADE_NS: usize = 21;
+const MADE_N: usize = 22;
+const BUILD_NS: usize = 23;
+const COMPACT_NS: usize = 24;
+/// In `evict` and `wanted`.
+const EVICT_NS: usize = 25;
+/// Copies taken out of the table when the title's new build at their address
+/// could not be copied ([`drop_stale`]).
+const STALE: usize = 26;
+/// Of [`EVICTED`], those let go after [`EVICT_SOON`] frames unused.
+const EVICTED_SOON: usize = 27;
+/// At the last [`evict`]: MB of the table's copies instanced in the last
+/// [`EVICT_SOON`] frames, and in the last [`EVICT_AFTER`].
+const SET_SOON: usize = 28;
+const SET_AFTER: usize = 29;
+
+/// Adds the time since `from` to counter `at`.
+fn took(at: usize, from: std::time::Instant) {
+    COUNTS[at].fetch_add(from.elapsed().as_nanos() as u64, Relaxed);
+}
 
 fn new_state(device: &ID3D12Device) -> Option<State> {
     let host = crate::host::host()?;
@@ -1129,10 +1562,11 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
     let scratch = ring(SCRATCH, "build scratch")?;
     let sizes = readable(device, u64::from(SIZE_SLOTS) * 8)?;
     let twin_slots = committed(device, u64::from(TWIN_SLOTS) * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let wanted = readable(device, if keep_frames() != 0 { KEEP_AT + 16 + u64::from(KEEP_SLOTS) * 80 } else { 8 + u64::from(WANTED_SLOTS) * 8 })?;
     crate::host::name(&twin_slots, || "host ray-tracing copies: twin instances' slots".to_string());
     // SAFETY: a live buffer.
     let twin_slots_gpu = unsafe { twin_slots.GetGPUVirtualAddress() };
-    tracing::info!("host ray-tracing copies (VICTORY_RT_MIRROR): made from the console's structures, at most {} MB", BUDGET >> 20);
+    tracing::info!("host ray-tracing copies (VICTORY_RT_MIRROR): made from the console's structures, at most {} MB", BUDGET() >> 20);
     Some(State {
         pass,
         headers,
@@ -1158,6 +1592,11 @@ fn new_state(device: &ID3D12Device) -> Option<State> {
         next_size: 0,
         compacting: Vec::new(),
         twin_slots: (twin_slots, twin_slots_gpu),
+        version_rows: [0; TABLE_VERSIONS as usize],
+        last_used: HashMap::new(),
+        wanted,
+        wanted_read: 0,
+        asked_again: HashMap::new(),
     })
 }
 
@@ -1208,8 +1647,12 @@ fn committed(device: &ID3D12Device, bytes: u64, state: D3D12_RESOURCE_STATES) ->
         ..Default::default()
     };
     let mut out: Option<ID3D12Resource> = None;
+    let making = std::time::Instant::now();
     // SAFETY: valid descriptions and an out pointer.
-    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out) }.ok()?;
+    let made = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out) };
+    took(MADE_NS, making);
+    COUNTS[MADE_N].fetch_add(1, Relaxed);
+    made.ok()?;
     out
 }
 
@@ -1576,6 +2019,14 @@ fn record_at(list: usize, bottoms: &[(u64, u32)], tops: &[(u64, u32, u64, bool)]
 }
 
 fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, u64, bool)]) {
+    let started = std::time::Instant::now();
+    struct Took(std::time::Instant);
+    impl Drop for Took {
+        fn drop(&mut self) {
+            took(REC_NS, self.0);
+        }
+    }
+    let _took = Took(started);
     let Some(hl) = crate::list::host_list(list) else {
         COUNTS[NO_LIST].fetch_add(1, Relaxed);
         return;
@@ -1593,7 +2044,9 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
         COUNTS[NO_LIST].fetch_add(1, Relaxed);
         return;
     };
+    let locking = std::time::Instant::now();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    took(LOCK_NS, locking);
     if guard.is_none() {
         *guard = new_state(&host.device);
     }
@@ -1616,13 +2069,26 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
     take_headers(state);
     // The bytes the host bottom levels hold, each buffer once (copies of the
     // title's structures share their source's until built on their own),
-    // counted afresh once a second (counted as they come between).
+    // counted afresh once a second (counted as they come between); with
+    // [`stale_on`] every 100 ms, and room made as often (12-05, a 1.25 GB
+    // budget over the city: 1049 MB in the table, 248 MB of it instanced in
+    // the last 300 frames, and yet 1,029 builds refused: a second of new
+    // builds filled the eighth left before the next look).
     static COUNTED: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now >= COUNTED.load(Relaxed) + 1000 {
+    if now >= COUNTED.load(Relaxed) + if stale_on() { 100 } else { 1000 } {
         COUNTED.store(now, Relaxed);
         state.live_bytes = live_bytes(state);
+        if evict_on() {
+            let evicting = std::time::Instant::now();
+            evict(state, frame);
+            took(EVICT_NS, evicting);
+        }
     }
+    let asking = std::time::Instant::now();
+    let again = if evict_on() { wanted(state, frame) } else { Vec::new() };
+    took(EVICT_NS, asking);
+    let fetch: Vec<(u64, u32)> = bottoms.iter().copied().chain(again).collect();
     // SAFETY: an open list; the pass's objects and the heap outlive it.
     unsafe {
         rec.SetComputeRootSignature(&state.pass.root);
@@ -1634,14 +2100,14 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
     uav_barrier(&rec);
     // SAFETY: a live buffer.
     let headers_gpu = unsafe { state.headers.0.GetGPUVirtualAddress() };
-    if !bottoms.is_empty() {
+    if !fetch.is_empty() {
         // SAFETY: as above.
         unsafe {
             rec.SetPipelineState(&state.pass.header);
             rec.SetComputeRootUnorderedAccessView(2, headers_gpu);
             rec.SetComputeRootUnorderedAccessView(3, headers_gpu);
         }
-        for &(dest, flags) in bottoms {
+        for &(dest, flags) in &fetch {
             let slot = state.next_slot;
             state.next_slot = (slot + 1) % HEADER_SLOTS;
             state.seq = state.seq.wrapping_add(1).max(1);
@@ -1660,8 +2126,12 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
     if leaf_check_mode() == 2 && !bottoms.is_empty() {
         leaf_check_now(state, &rec, bottoms);
     }
+    let building = std::time::Instant::now();
     build_ready(state, &device, &rec, frame, hl);
+    took(BUILD_NS, building);
+    let compacting = std::time::Instant::now();
     compact(state, &device, &rec, frame, hl);
+    took(COMPACT_NS, compacting);
     blank(state, &device, &rec, frame);
     for &(dest, n, descs, live) in tops {
         build_top(state, &device, &rec, dest, n, descs, live, frame, hl);
@@ -1684,8 +2154,55 @@ fn settle(state: &mut State, frame: u64) {
         if let Some(old) = state.blas.insert(dest, blas) {
             state.retired.push((frame, old));
         }
+        state.last_used.insert(dest, frame);
         state.table_dirty = true;
     }
+}
+
+/// The title built anew at `dest` and no copy of that build will come (refused,
+/// out of room, no structure there): the copy of what was there before leaves
+/// the table, settled or not, since a top level instancing `dest` would trace
+/// that other shape (12-05: with 45 % of the builds refused for room, shadows
+/// of shapes not there, the dark patches seen from the plane). An instance
+/// of `dest` is then without a host copy, and asked for again ([`wanted`]).
+fn drop_stale(state: &mut State, dest: u64, frame: u64) {
+    if !stale_on() {
+        return;
+    }
+    let mut gone = 0u64;
+    if let Some(old) = state.blas.remove(&dest) {
+        state.last_used.remove(&dest);
+        state.retired.push((frame, old));
+        state.table_dirty = true;
+        gone += 1;
+    }
+    for (_, _, old) in state.fresh.extract_if(.., |f| f.1 == dest) {
+        state.retired.push((frame, old));
+        gone += 1;
+    }
+    if gone > 0 {
+        COUNTS[STALE].fetch_add(1, Relaxed);
+    }
+}
+
+/// Frames an instance whose bottom level has no host copy yet keeps the one
+/// it had (`VICTORY_RT_KEEP=N`, 1 to 6; off by default): the pass's
+/// stand-ins. At most 6: a host bottom level that left the table is let go
+/// [`KEEP_FRAMES`] (16) frames later, and a top level is traced up to 8
+/// frames after its build. Needs [`evict_on`] (the frame stamps).
+fn keep_frames() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_RT_KEEP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(6);
+        if evict_on() { n } else { 0 }
+    })
+}
+
+/// [`drop_stale`] and the shorter age under pressure ([`EVICT_SOON`]), on
+/// unless `VICTORY_RT_STALE=0` (as before 12-05 14:00, for A/Bs).
+fn stale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_STALE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The newest copy of `dest`, settled or not.
@@ -1705,6 +2222,169 @@ fn live_bytes(state: &State) -> u64 {
         .filter(|b| seen.insert(Arc::as_ptr(b) as usize))
         .map(|b| b.bytes)
         .sum()
+}
+
+/// `VICTORY_RT_EVICT=0`: host bottom levels are never let go for room nor made
+/// again when a top level instances one without a copy (as before 12-05).
+fn evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_EVICT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The frames table version `version`'s rows were last instanced in (dword 6,
+/// written by the top level passes) into [`State::last_used`].
+fn harvest(state: &mut State, version: u32) {
+    let rows = state.version_rows[version as usize];
+    let at = u64::from(version) * u64::from(TABLE_ROWS) * 32;
+    for i in 0..u64::from(rows) {
+        // SAFETY: inside the mapping (a version's rows); the card writes dword 6.
+        let (lo, hi, stamp) = unsafe {
+            let r = state.table.1.add((at + i * 32) as usize).cast::<u32>();
+            (r.read_volatile(), r.add(1).read_volatile(), r.add(6).read_volatile())
+        };
+        if stamp != 0 {
+            let e = state.last_used.entry(u64::from(lo) | u64::from(hi) << 32).or_insert(0);
+            *e = (*e).max(u64::from(stamp));
+        }
+    }
+}
+
+/// Room for new host bottom levels (12-05: the 3 GB filled in two minutes of
+/// driving and every new one was refused after, ~45 % of the instances then
+/// without a host copy): once the copies hold more than seven eighths of
+/// [`BUDGET`], the ones no top level instanced for [`EVICT_AFTER`] frames go,
+/// the longest unused first, until those in the table hold five eighths. They
+/// are retired as replaced ones are (let go after [`KEEP_FRAMES`], when no
+/// submission in flight names them); a top level that names one again gets it
+/// made again ([`wanted`]).
+fn evict(state: &mut State, frame: u64) {
+    if state.live_bytes <= BUDGET() / 8 * 7 {
+        return;
+    }
+    for v in 0..TABLE_VERSIONS {
+        harvest(state, v);
+    }
+    let fresh: std::collections::HashSet<u64> = state.fresh.iter().map(|f| f.1).collect();
+    {
+        let (mut soon, mut after) = (0u64, 0u64);
+        let mut seen = std::collections::HashSet::with_capacity(state.blas.len());
+        for (d, b) in &state.blas {
+            if !seen.insert(Arc::as_ptr(b) as usize) {
+                continue;
+            }
+            let used = state.last_used.get(d).copied().unwrap_or(0);
+            if frame < used + EVICT_SOON {
+                soon += b.bytes;
+            }
+            if frame < used + EVICT_AFTER {
+                after += b.bytes;
+            }
+        }
+        COUNTS[SET_SOON].store(soon >> 20, Relaxed);
+        COUNTS[SET_AFTER].store(after >> 20, Relaxed);
+    }
+    let mut unused: Vec<(u64, u64)> = state
+        .blas
+        .keys()
+        .filter(|d| !fresh.contains(d))
+        .map(|&d| (state.last_used.get(&d).copied().unwrap_or(0), d))
+        .filter(|&(used, _)| frame >= used + if stale_on() { EVICT_SOON } else { EVICT_AFTER })
+        .collect();
+    unused.sort_unstable();
+    // Console addresses per copy: a copy shared with another address (the
+    // title's copies) frees nothing until the last one goes.
+    let mut names: HashMap<usize, u32> = HashMap::with_capacity(state.blas.len());
+    let mut held = 0u64;
+    for b in state.blas.values() {
+        let n = names.entry(Arc::as_ptr(b) as usize).or_insert(0);
+        if *n == 0 {
+            held += b.bytes;
+        }
+        *n += 1;
+    }
+    let mut gone = 0u64;
+    let mut soon = 0u64;
+    for (used, dest) in unused {
+        // The longest unused first: down to five eighths with those unused for
+        // EVICT_AFTER frames, to six eighths with the ones unused for less.
+        let long = frame >= used + EVICT_AFTER;
+        if held <= BUDGET() / 8 * if long { 5 } else { 6 } {
+            break;
+        }
+        let Some(b) = state.blas.remove(&dest) else { continue };
+        state.last_used.remove(&dest);
+        // Instanced again, it is asked for at once (not after WANTED_AGAIN).
+        state.asked_again.remove(&dest);
+        if !long {
+            soon += 1;
+        }
+        if let Some(n) = names.get_mut(&(Arc::as_ptr(&b) as usize)) {
+            *n -= 1;
+            if *n == 0 {
+                held = held.saturating_sub(b.bytes);
+            }
+        }
+        state.retired.push((frame, b));
+        gone += 1;
+    }
+    if gone > 0 {
+        state.table_dirty = true;
+        COUNTS[EVICTED].fetch_add(gone, Relaxed);
+        COUNTS[EVICTED_SOON].fetch_add(soon, Relaxed);
+    }
+}
+
+/// Console addresses the top levels instanced without a host copy since the
+/// last look, made again as after the title's own build (a header fetch: what
+/// is no structure there any more is left), each at most every
+/// [`WANTED_AGAIN`] frames and [`WANTED_PER_LIST`] in one list.
+fn wanted(state: &mut State, frame: u64) -> Vec<(u64, u32)> {
+    // SAFETY: inside the mapping; the card adds to the count.
+    let written = unsafe { state.wanted.1.cast::<u32>().read_volatile() };
+    let n = written.wrapping_sub(state.wanted_read).min(WANTED_SLOTS);
+    let start = written.wrapping_sub(n);
+    state.wanted_read = written;
+    if state.asked_again.len() > 1 << 16 {
+        state.asked_again.retain(|_, f| frame < *f + WANTED_AGAIN);
+    }
+    let mut seen = std::collections::HashSet::new();
+    // Addresses fetched, ready or built and not settled: made once, at the
+    // first address that gets this far (was three scans per address).
+    let mut busy: Option<std::collections::HashSet<u64>> = None;
+    let mut out: Vec<(u64, u32)> = Vec::new();
+    for i in 0..n {
+        let k = start.wrapping_add(i) % WANTED_SLOTS;
+        // SAFETY: inside the mapping (slot k of the ring).
+        let dest = unsafe {
+            let q = state.wanted.1.add(8 + k as usize * 8).cast::<u32>();
+            u64::from(q.read_volatile()) | u64::from(q.add(1).read_volatile()) << 32
+        };
+        if dest == 0 || !seen.insert(dest) || state.blas.contains_key(&dest) {
+            continue;
+        }
+        if state.asked_again.get(&dest).is_some_and(|&f| frame < f + WANTED_AGAIN) {
+            continue;
+        }
+        let on_way = busy.get_or_insert_with(|| {
+            state
+                .pending
+                .iter()
+                .map(|p| p.2)
+                .chain(state.ready.iter().map(|r| r.0))
+                .chain(state.fresh.iter().map(|f| f.1))
+                .collect()
+        });
+        if on_way.contains(&dest) {
+            continue;
+        }
+        state.asked_again.insert(dest, frame);
+        out.push((dest, 0));
+        if out.len() >= WANTED_PER_LIST {
+            break;
+        }
+    }
+    COUNTS[AGAIN].fetch_add(out.len() as u64, Relaxed);
+    out
 }
 
 /// Headers that came back go to [`State::ready`].
@@ -1739,6 +2419,7 @@ struct Job {
     dest: u64,
     gpu: u64,
     buffer: ID3D12Resource,
+    range: Option<arena::Range>,
     bytes: u64,
     scratch: u64,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
@@ -1774,6 +2455,9 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
         let structure = flags & 0xffff == 6 && flags & (1 << 31) != 0 && flags & (1 << 24) == 0;
         if !structure || leaves == 0 || leaves > MOST_LEAVES {
             COUNTS[NOT_A_STRUCTURE].fetch_add(1, Relaxed);
+            if build_flags & 0x20 == 0 {
+                drop_stale(state, dest, frame);
+            }
             continue;
         }
         let geometry = u64::from(leaves) * 72;
@@ -1829,11 +2513,15 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
         let bytes = info.ResultDataMaxSizeInBytes;
         if bytes == 0 {
             COUNTS[REFUSED].fetch_add(1, Relaxed);
+            if !refit {
+                drop_stale(state, dest, frame);
+            }
             continue;
         }
         let old = existing.as_ref().map_or(0, |b| b.bytes);
-        if !refit && state.live_bytes + bytes > BUDGET + old {
+        if !refit && state.live_bytes + bytes > BUDGET() + old {
             COUNTS[NO_MEMORY].fetch_add(1, Relaxed);
+            drop_stale(state, dest, frame);
             continue;
         }
         let scratch_bytes = (if refit { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes }).next_multiple_of(256);
@@ -1845,16 +2533,23 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
         let Some(scratch) = state.scratch.take(scratch_bytes) else { continue };
         scratch_batch += scratch_bytes;
         let made = match (&existing, refit) {
-            (Some(b), true) => Some((b.buffer.clone(), b.gpu, b.bytes)),
+            (Some(b), true) => Some((b.buffer.clone(), b.gpu, b.bytes, None)),
+            _ if arena_on() => {
+                let pool = if updatable { arena::STAYING } else { arena::BUILT };
+                arena::take(device, bytes, pool).map(|(buffer, gpu, range)| (buffer, gpu, bytes, Some(range)))
+            }
             _ => committed(device, bytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE).map(|buffer| {
                 crate::host::name(&buffer, || format!("host ray-tracing copies: bottom level {dest:#x}"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, gpu, bytes)
+                (buffer, gpu, bytes, None)
             }),
         };
-        let Some((buffer, gpu, bytes)) = made else {
+        let Some((buffer, gpu, bytes, range)) = made else {
             COUNTS[NO_MEMORY].fetch_add(1, Relaxed);
+            if !refit {
+                drop_stale(state, dest, frame);
+            }
             continue;
         };
         state.input_frame.0 += input_bytes;
@@ -1870,7 +2565,7 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
             rec.Dispatch(leaves.div_ceil(64), 1, 1);
         }
         geometries.push(pair);
-        jobs.push(Job { dest, gpu, buffer, bytes, scratch, flags, refit, leaves, to_elements, updatable });
+        jobs.push(Job { dest, gpu, buffer, range, bytes, scratch, flags, refit, leaves, to_elements, updatable });
     }
     state.ready.extend(later);
     if jobs.is_empty() {
@@ -1951,6 +2646,7 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
             to_elements: job.to_elements,
             leaves: job.leaves,
             updatable: job.updatable,
+            range: job.range,
         });
         // Its compacted size, for a smaller copy a few frames on.
         if !job.updatable {
@@ -1998,17 +2694,31 @@ fn compact(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsComman
         if size == 0 || size >= built.bytes {
             continue;
         }
-        let Some(buffer) = committed(device, size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) else { continue };
-        crate::host::name(&buffer, || format!("host ray-tracing copies: bottom level {dest:#x}, compacted"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let (buffer, gpu, range) = if arena_on() {
+            let Some((buffer, gpu, range)) = arena::take(device, size, arena::STAYING) else { continue };
+            (buffer, gpu, Some(range))
+        } else {
+            let Some(buffer) = committed(device, size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) else { continue };
+            crate::host::name(&buffer, || format!("host ray-tracing copies: bottom level {dest:#x}, compacted"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (buffer, gpu, None)
+        };
         // SAFETY: an open list; both structures live.
         unsafe { rec.CopyRaytracingAccelerationStructure(gpu, built.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT) };
         // Both alive at least until the list has run (12-03: a compacted copy
         // let go before its copy ran faulted the card).
         hl.keep(&buffer);
         hl.keep(&built.buffer);
-        let small = Arc::new(Blas { buffer, gpu, bytes: size, to_elements: built.to_elements, leaves: built.leaves, updatable: built.updatable });
+        let small = Arc::new(Blas {
+            buffer,
+            gpu,
+            bytes: size,
+            to_elements: built.to_elements,
+            leaves: built.leaves,
+            updatable: built.updatable,
+            range,
+        });
         // Named once its copy has surely run; the built one stands meanwhile.
         state.fresh.push((frame, dest, small));
         state.live_bytes = state.live_bytes.saturating_sub(built.bytes) + size;
@@ -2028,6 +2738,8 @@ fn table(state: &mut State) -> (u64, u32) {
     let version_bytes = u64::from(TABLE_ROWS) * 32;
     if state.table_dirty {
         state.table_version = (state.table_version + 1) % TABLE_VERSIONS;
+        harvest(state, state.table_version);
+        state.version_rows[state.table_version as usize] = rows;
         let at = u64::from(state.table_version) * version_bytes;
         // SAFETY: inside the mapping; the card reads versions in turn and
         // this one was last used TABLE_VERSIONS tables ago.
@@ -2151,6 +2863,12 @@ fn build_top(
         u32::from(top_compare() && title_descs != 0 && !live)
             | (if !live && title_descs != 0 && split("VICTORY_RT_TOP_DESCS") { 2 } else { 0 })
             | (if twins_late() { 4 } else { 0 }),
+        if evict_on() { (frame as u32).max(1) } else { 0 },
+        if evict_on() { WANTED_SLOTS } else { 0 },
+        keep_frames(),
+        0,
+        KEEP_SLOTS,
+        KEEP_AT as u32,
     ];
     if live {
         COUNTS[LIVE_TOPS].fetch_add(1, Relaxed);
@@ -2176,7 +2894,8 @@ fn build_top(
         rec.SetPipelineState(if live { &state.pass.top_live } else { &state.pass.instances });
         rec.SetComputeRootUnorderedAccessView(2, t.descs_gpu);
         rec.SetComputeRootUnorderedAccessView(3, table_gpu);
-        rec.SetComputeRoot32BitConstants(0, 8, words.as_ptr().cast(), 0);
+        rec.SetComputeRootUnorderedAccessView(5, state.wanted.2);
+        rec.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         rec.Dispatch(n.div_ceil(64), 1, 1);
     }
     uav_barrier(rec);
@@ -2540,7 +3259,7 @@ fn say() {
         c[SAVED] >> 20,
         c[TOPS],
         c[INSTANCES],
-        BUDGET >> 20,
+        BUDGET() >> 20,
         on_card[0],
         on_card[1],
         on_card[2],
@@ -2558,6 +3277,66 @@ fn say() {
         inst[10],
         inst[11],
     );
+    {
+        let ms = |i: usize| COUNTS[i].swap(0, Relaxed) as f64 / 1e6;
+        let window = if last == 0 { 5.0 } else { now.saturating_sub(last) as f64 / 1000.0 };
+        let (rec, lock, made, made_n, build, comp, ev) = (
+            ms(REC_NS),
+            ms(LOCK_NS),
+            ms(MADE_NS),
+            COUNTS[MADE_N].swap(0, Relaxed),
+            ms(BUILD_NS),
+            ms(COMPACT_NS),
+            ms(EVICT_NS),
+        );
+        tracing::info!(
+            "host ray-tracing copies' processor time, ms a second over the last {window:.1} s: in the builder lists {:.1} (waiting \
+             for the lock {:.1}; builds {:.1}, compaction {:.1}, letting go and asking again {:.1}); {:.1} buffers made a \
+             second in {:.1}; bottom levels' \
+             buffers (VICTORY_RT_ARENA) {} MB, {} MB of them in use",
+            rec / window,
+            lock / window,
+            build / window,
+            comp / window,
+            ev / window,
+            made_n as f64 / window,
+            made / window,
+            arena::HELD.load(Relaxed) >> 20,
+            arena::USED.load(Relaxed) >> 20,
+        );
+    }
+    if keep_frames() != 0 {
+        let given = {
+            let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: inside the mapping; the card adds to the count.
+            guard.as_ref().map_or(0, |s| unsafe { s.wanted.1.add(KEEP_AT as usize).cast::<u32>().read_volatile() })
+        };
+        tracing::info!(
+            "host ray-tracing copies' stand-ins (VICTORY_RT_KEEP={}): {} instances without a host copy given the bottom level \
+             they had (the count wraps at 2^32)",
+            keep_frames(),
+            given,
+        );
+    }
+    if evict_on() {
+        tracing::info!(
+            "host bottom levels (VICTORY_RT_EVICT), since the start: {} let go for room (no top level instanced them for {} \
+             frames; {} of them for {} to {}), {} asked for again (instanced without a host copy), {} taken out of the table \
+             for a new build of the title's not copied (refused, no room); in the table at the last look {} MB instanced in \
+             the last {} frames, {} MB in the last {}",
+            c[EVICTED],
+            EVICT_AFTER,
+            c[EVICTED_SOON],
+            EVICT_SOON,
+            EVICT_AFTER,
+            c[AGAIN],
+            c[STALE],
+            c[SET_SOON],
+            EVICT_SOON,
+            c[SET_AFTER],
+            EVICT_AFTER,
+        );
+    }
     // The first instance whose rows are apart: description, node, header.
     if inst[9] != 0 {
         let n: [u32; 66] = {

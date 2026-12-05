@@ -30,6 +30,11 @@ impl LiveBool {
 
     #[inline]
     pub(crate) fn get(&self) -> bool {
+        // Diagnostics: a switch named in VICTORY_AB goes by the A/B phase (frame generation's cost in one scene).
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(on) = crate::ab::pick(self.name) {
+            return on;
+        }
         match self.state.load(Relaxed) {
             0 => self.begin() == 2,
             s => s == 2,

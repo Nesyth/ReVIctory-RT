@@ -363,6 +363,9 @@ pub(super) fn normalise(value: i64, min: i64, max: i64) -> f32 {
 pub(super) use host::Pads;
 
 #[cfg(windows)]
+mod trainer;
+
+#[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -551,10 +554,14 @@ mod host {
                     tracing::warn!(error = %e, "no HID pads: the thread looking for them could not start");
                 }
             }
+            // LOCAL: an in-game trainer's menu or flight takes the pads
+            // over (it reads them over HID itself; see `trainer`).
+            let menu = super::trainer::menu_open();
             let pads = super::super::lock(&self.pads);
             pads.iter()
                 .filter(|p| p.connected.load(Ordering::Relaxed))
                 .filter_map(|p| Some((p.id, (*super::super::lock(&p.state))?)))
+                .map(|(id, pad)| (id, if menu { PadState::default() } else { super::trainer::flying(pad) }))
                 .collect()
         }
 

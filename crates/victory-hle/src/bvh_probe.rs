@@ -29,14 +29,15 @@ use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
 /// The builder's exports the probe wraps, in [`ORIGINAL`]'s order.
-const NAMES: [&str; 3] = [
+const NAMES: [&str; 4] = [
     "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
     "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
     "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+    "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
 ];
 
 /// The DLL's own addresses of [`NAMES`].
-static ORIGINAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
 /// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module).
 fn on() -> bool {
@@ -295,6 +296,68 @@ unsafe fn geometries(i: &Inputs) -> Vec<GeometryDesc> {
     }
 }
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct PrebuildInfo {
+    result: u64,
+    scratch: u64,
+    update_scratch: u64,
+}
+
+type PrebuildFn = extern "system" fn(usize, *const Inputs, *const u8, *mut PrebuildInfo);
+
+/// The sizes the builder gives for a bottom level's memory (the title
+/// allocates what it says): the first few said, and the least bytes a
+/// triangle over the run, against the 64-byte leaf a triangle of a host
+/// build of our own would write (A3.2).
+extern "system" fn prebuild(this: usize, inputs: *const Inputs, stream: *const u8, out: *mut PrebuildInfo) {
+    let original = ORIGINAL[3].load(Ordering::Relaxed);
+    // SAFETY: as in `build`.
+    let f: PrebuildFn = unsafe { std::mem::transmute::<usize, PrebuildFn>(original) };
+    f(this, inputs, stream, out);
+    if inputs.is_null() || out.is_null() {
+        return;
+    }
+    // SAFETY: the title's pointers, valid for the call.
+    let (i, o) = unsafe { (*inputs, *out) };
+    if i.kind == TOP {
+        return;
+    }
+    // SAFETY: as above.
+    let g = unsafe { geometries(&i) };
+    let triangles: u64 = g
+        .iter()
+        .filter(|g| g.kind == TRIANGLES)
+        .map(|g| u64::from(if g.index_format == NO_INDICES { g.vertex_count } else { g.index_count }) / 3)
+        .sum();
+    if triangles == 0 {
+        return;
+    }
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    static LEAST: Mutex<(f64, u64, u64)> = Mutex::new((f64::MAX, 0, 0));
+    let per = o.result as f64 / triangles as f64;
+    let mut least = LEAST.lock().unwrap_or_else(|e| e.into_inner());
+    let new_least = per < least.0;
+    if new_least {
+        *least = (per, triangles, o.result);
+    }
+    drop(least);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 16 || new_least {
+        tracing::info!(
+            "structure builder (VICTORY_BVH_PROBE): sizes for a bottom level of {} triangles in {} geometries (flags {:#x}): \
+             {} bytes ({per:.1} a triangle; a leaf a triangle needs 64 + a header), scratch {}, update scratch {}{}",
+            triangles,
+            g.len(),
+            i.flags,
+            o.result,
+            o.scratch,
+            o.update_scratch,
+            if new_least { " (the least a triangle so far)" } else { "" },
+        );
+    }
+}
+
 type BuildFn = extern "system" fn(usize, usize, u32, *const BatchedDesc2);
 type CopyFn = extern "system" fn(usize, usize, u64, u64, u32);
 type RehydrateFn = extern "system" fn(usize, usize, u32, *const BuildDesc, *const u64) -> i32;
@@ -538,7 +601,8 @@ fn wrap(dll: &str, name: &str, address: usize) -> usize {
     match i {
         0 => build as BuildFn as usize,
         1 => copy as CopyFn as usize,
-        _ => rehydrate as RehydrateFn as usize,
+        2 => rehydrate as RehydrateFn as usize,
+        _ => prebuild as PrebuildFn as usize,
     }
 }
 

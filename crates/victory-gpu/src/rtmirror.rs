@@ -89,8 +89,8 @@ pub fn on() -> bool {
 static OFF: AtomicBool = AtomicBool::new(false);
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), DescriptorTable(UAV(u0, space=1, numDescriptors=4096))"
-cbuffer C : register(b0) { uint4 c0; uint4 c1; };
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), UAV(u0), UAV(u1), DescriptorTable(UAV(u0, space=1, numDescriptors=4096))"
+cbuffer C : register(b0) { uint4 c0; uint4 c1; uint4 c2; uint4 c3; };
 // The title-memory directory: per 64 KiB page, the copy holding it and the
 // page's byte in that copy.
 ByteAddressBuffer dir : register(t0);
@@ -521,6 +521,148 @@ void instances(uint j : SV_DispatchThreadID) {
     out0.Store4(at + 32, asuint(r2));
     out0.Store4(at + 48, uint4(idMask, contribFlags, pc.x, pc.y));
 }
+uint2 sub(uint2 a, uint b) { return uint2(a.x - b, a.y - (a.x < b ? 1u : 0u)); }
+
+// A 16-bit value of title memory at a 2-byte aligned address.
+uint ld16(uint2 a) {
+    uint w = ld(a);
+    return (a.x & 2u) != 0 ? w >> 16 : w & 0xffffu;
+}
+
+// The leaf check (`VICTORY_RT_LEAF_CHECK=1`, A3.2): the title's geometry
+// decoded as the console's builder decodes it (its geometry loader's DXIL,
+// `measure/builder1205/5062bc7a48e842f8.ll`), against the leaves it built.
+// c2.xy: the index buffer; c2.zw: the vertices; c1.y: the index format;
+// c1.z: the vertex format; c1.w: the stride; c3.xy: the transform (3x4) or
+// 0; c3.z: the geometry's index; c3.w: its flags.
+
+// The vertex numbers of triangle `p`. Index format 0x35 (R16_TYPELESS) is
+// packed: a 12-byte header (dword 0: blocks in its low 17 bits; dword 1:
+// triangles), 16 bytes a block (its first vertex's slot in the pool: dword
+// 1's low 16 bits and dword 0's bit 14 as bit 16), a dword a triangle (its
+// block in bits 21-31, its three corners' slots in the block 7 bits each),
+// then the pool of 16-bit vertex numbers.
+uint3 tri_of(uint p) {
+    uint2 ib = c2.xy;
+    if (c1.y == 42) return uint3(ld(add(ib, p * 12)), ld(add(ib, p * 12 + 4)), ld(add(ib, p * 12 + 8)));
+    if (c1.y == 57) return uint3(ld16(add(ib, p * 6)), ld16(add(ib, p * 6 + 2)), ld16(add(ib, p * 6 + 4)));
+    if (c1.y == 53) {
+        uint h0 = ld(ib), h1 = ld(add(ib, 4));
+        uint tbl = ((h0 & 0x1ffffu) << 4) | 12u;
+        uint t = ld(add(ib, tbl + p * 4));
+        uint block = ((t >> 21) << 4) | 12u;
+        uint b0 = ld(add(ib, block)), b1 = ld(add(ib, block + 4));
+        uint first = (b1 & 0xffffu) | ((b0 << 2) & 0x10000u);
+        uint pool = tbl + h1 * 4 + first * 2;
+        return uint3(ld16(add(ib, pool + (t & 127u) * 2)),
+                     ld16(add(ib, pool + ((t >> 7) & 127u) * 2)),
+                     ld16(add(ib, pool + ((t >> 14) & 127u) * 2)));
+    }
+    return uint3(p * 3, p * 3 + 1, p * 3 + 2);
+}
+
+// Vertex `v`. Format 16 with stride 8 is packed: x in bits 8-31 of dword 0,
+// y in bits 0-7 of dword 0 and 0-15 of dword 1 (high), z in bits 16-31 of
+// dword 1; scaled and biased by the 32 bytes before the vertices (bias xyz,
+// the axes' order, scale xyz); order 0: (z, y, x), 1: (y, z, x), else as is.
+float3 vertex_of(uint v) {
+    uint2 va = add(c2.zw, v * c1.w);
+    if (c1.z == 16) {
+        uint2 h = sub(c2.zw, 32);
+        float3 bias = asfloat(uint3(ld(h), ld(add(h, 4)), ld(add(h, 8))));
+        uint order = ld(add(h, 12));
+        float3 scale = asfloat(uint3(ld(add(h, 16)), ld(add(h, 20)), ld(add(h, 24))));
+        uint d0 = ld(va), d1 = ld(add(va, 4));
+        float3 q = float3(d0 >> 8, ((d1 & 0xffffu) << 8) | (d0 & 0xffu), d1 >> 16);
+        float3 p = q * scale + bias;
+        return order == 0 ? p.zyx : (order == 1 ? float3(p.y, p.z, p.x) : p);
+    }
+    return asfloat(uint3(ld(va), ld(add(va, 4)), ld(add(va, 8))));
+}
+
+float3 transformed(float3 p) {
+    if ((c3.x | c3.y) == 0) return p;
+    uint2 m = c3.xy;
+    float4 r0 = asfloat(uint4(ld(m), ld(add(m, 4)), ld(add(m, 8)), ld(add(m, 12))));
+    float4 r1 = asfloat(uint4(ld(add(m, 16)), ld(add(m, 20)), ld(add(m, 24)), ld(add(m, 28))));
+    float4 r2 = asfloat(uint4(ld(add(m, 32)), ld(add(m, 36)), ld(add(m, 40)), ld(add(m, 44))));
+    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+
+// Equal but for rounding: relative to each value and to the triangle's
+// largest coordinate `m` (the loader's unfused multiply-add of packed
+// positions differs in the last bits; lc1: a 0.009 beside 208).
+bool near3(float3 a, float3 b, float m) {
+    return all(abs(a - b) <= 1e-4 * max(abs(a), abs(b)) + 1e-5 * m + 1e-6);
+}
+
+// A corner's slot in the leaf (as the geometry loader stores them): by its
+// two bits of dword 15.
+uint slot_of(uint c) { return c == 0 ? 2u : (c == 1 ? 0u : 1u); }
+
+// c0.xy: the bottom level; c0.z: its leaves (at most); c0.w:
+// offsetToElements, or ~0 to read it and the leaves from the header (the
+// check in the builder's own list, `VICTORY_RT_LEAF_CHECK=2`); c1.x: the
+// byte of this class's counts in out1 (see `leaf_check_said`).
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void leaf_check(uint i : SV_DispatchThreadID) {
+    uint leaves = c0.z, toElements = c0.w;
+    if (toElements == 0xffffffffu) {
+        leaves = min(leaves, ld(add(c0.xy, 12)));
+        toElements = ld(add(c0.xy, 52));
+    }
+    if (i >= leaves) return;
+    uint b = c1.x;
+    uint n, at = place(add(c0.xy, toElements + i * 64), n);
+    if (n == 0) return;
+    uint w[16];
+    [unroll] for (uint j = 0; j < 4; j++) {
+        uint4 q = copies[NonUniformResourceIndex(n)].Load4(at + j * 16);
+        w[j * 4] = q.x; w[j * 4 + 1] = q.y; w[j * 4 + 2] = q.z; w[j * 4 + 3] = q.w;
+    }
+    if (w[13] == 0xffffffffu || (w[12] | w[13] | w[14] | w[15]) == 0) return;
+    if ((w[12] >> 8) != c3.z) return;
+    out1.InterlockedAdd(b, 1);
+    uint h[16];
+    [unroll] for (uint k = 0; k < 16; k++) h[k] = ld(add(c0.xy, k * 4));
+    if (((h[15] >> 24) & 63u) != 0) { out1.InterlockedAdd(b + 16, 1); return; }
+    if ((w[12] & 0x80u) != 0) out1.InterlockedAdd(b + 20, 1);
+    uint3 ix = tri_of(w[13]);
+    float3 sc = scale_of(h[15]), o = offset_of(h);
+    float3 e0 = (transformed(vertex_of(ix.x)) - o) * sc;
+    float3 e1 = (transformed(vertex_of(ix.y)) - o) * sc;
+    float3 e2 = (transformed(vertex_of(ix.z)) - o) * sc;
+    uint c = w[15] & 3u, c2b = (w[15] >> 2) & 3u, x = c ^ 3u;
+    uint sA = slot_of(c), sB = slot_of(c2b), sC = x == c2b ? 2u : (x - c2b == 1u ? 0u : 1u);
+    float3 la = asfloat(uint3(w[sA * 3], w[sA * 3 + 1], w[sA * 3 + 2]));
+    float3 lb = asfloat(uint3(w[sB * 3], w[sB * 3 + 1], w[sB * 3 + 2]));
+    float3 lc = asfloat(uint3(w[sC * 3], w[sC * 3 + 1], w[sC * 3 + 2]));
+    float3 big = max(max(abs(e0), abs(e1)), abs(e2));
+    float m = max(max(big.x, big.y), big.z);
+    bool same = near3(la, e0, m) && near3(lb, e1, m) && near3(lc, e2, m);
+    bool flipped = !same && near3(la, e2, m) && near3(lb, e1, m) && near3(lc, e0, m);
+    uint r = same ? 0u : (flipped ? 4u : 8u);
+    out1.InterlockedAdd(b + 4 + r, 1);
+    if (c1.y == 53) out1.InterlockedAdd(b + 256 + ((ld(c2.xy) >> 29) & 7u) * 12 + r, 1);
+    out1.InterlockedAdd(b + 352 + (c3.w & 3u) * 12 + r, 1);
+    if (!same && !flipped) {
+        uint seen;
+        out1.InterlockedAdd(b + 28, 1, seen);
+        if (seen == 0) {
+            uint d[40];
+            d[0] = i; d[1] = w[12]; d[2] = w[13]; d[3] = w[14]; d[4] = w[15];
+            d[5] = ix.x; d[6] = ix.y; d[7] = ix.z; d[8] = h[15];
+            d[9] = asuint(e0.x); d[10] = asuint(e0.y); d[11] = asuint(e0.z);
+            d[12] = asuint(e1.x); d[13] = asuint(e1.y); d[14] = asuint(e1.z);
+            d[15] = asuint(e2.x); d[16] = asuint(e2.y); d[17] = asuint(e2.z);
+            [unroll] for (uint k = 0; k < 12; k++) d[18 + k] = w[k];
+            d[30] = c2.x; d[31] = c2.y; d[32] = c2.z; d[33] = c2.w;
+            [unroll] for (uint k = 0; k < 6; k++) d[34 + k] = h[4 + k];
+            [unroll] for (uint k = 0; k < 40; k++) out1.Store(b + 32 + k * 4, d[k]);
+        }
+    }
+}
 "#;
 
 struct Pass {
@@ -529,6 +671,7 @@ struct Pass {
     leaves: ID3D12PipelineState,
     instances: ID3D12PipelineState,
     top_live: ID3D12PipelineState,
+    leaf_check: ID3D12PipelineState,
 }
 
 fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
@@ -550,7 +693,8 @@ fn make_pass(device: &ID3D12Device) -> windows::core::Result<Pass> {
     };
     let (header, leaves, instances) = (pipeline(s!("header"))?, pipeline(s!("leaves"))?, pipeline(s!("instances"))?);
     let top_live = pipeline(s!("top_live"))?;
-    Ok(Pass { header, leaves, instances, top_live, root: root.ok_or_else(windows::core::Error::empty)? })
+    let leaf_check = pipeline(s!("leaf_check"))?;
+    Ok(Pass { header, leaves, instances, top_live, leaf_check, root: root.ok_or_else(windows::core::Error::empty)? })
 }
 
 /// Header slots in the ring the processor reads (80 bytes each: 64 of
@@ -583,8 +727,12 @@ const COMPACT_AFTER: u64 = 3;
 const COMMIT_FLOOR: u64 = 6 << 30;
 /// The counts buffer: the passes' counts, then (64 bytes in) the native
 /// walks' (`SLOT_RT_COUNTS`): 128 walks of 64 bytes from byte 160, the
-/// first mismatches' spill at byte 8448.
-const COUNTS_BYTES: u64 = 16384;
+/// first mismatches' spill at byte 8448; the leaf check's from
+/// [`CHECK_AT`].
+const COUNTS_BYTES: u64 = 32768;
+/// The leaf check's counts: four classes of 512 bytes (see
+/// [`leaf_check_said`]).
+const CHECK_AT: u32 = 16384;
 
 struct Blas {
     buffer: ID3D12Resource,
@@ -905,6 +1053,13 @@ pub fn build(list: usize, builds: &[RtBuild]) {
             if b.flags & 0x20 == 0 {
                 b.geometries.iter().for_each(sample_indices);
             }
+            if b.flags & 0x20 == 0 && leaf_check_on() {
+                let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+                let map = check.get_or_insert_with(HashMap::new);
+                if map.len() < 4096 {
+                    map.insert(b.dest, b.geometries.clone());
+                }
+            }
             bottoms.push((b.dest, b.flags));
         }
     }
@@ -966,6 +1121,139 @@ fn sample_indices(g: &RtGeometry) {
         first.join(" "),
         floats.join(" ")
     );
+}
+
+/// The leaf check (`VICTORY_RT_LEAF_CHECK`, A3.2): each fresh bottom
+/// level's leaves against the title's geometry as decoded by [`SOURCE`]'s
+/// `tri_of` and `vertex_of`; counts in the log. Changes nothing. 1: after
+/// the leaf pass, when the header is back (a frame or two after the build);
+/// 2: in the builder's own list, right after its dispatches (vertices the
+/// title rewrites each frame as they were for the build).
+fn leaf_check_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_RT_LEAF_CHECK").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+fn leaf_check_on() -> bool {
+    leaf_check_mode() != 0
+}
+
+/// The geometry descriptions of fresh bottom levels for the leaf check, by
+/// structure.
+static CHECK: Mutex<Option<HashMap<u64, Vec<RtGeometry>>>> = Mutex::new(None);
+
+/// The leaf check in the builder's own list (`VICTORY_RT_LEAF_CHECK=2`): the
+/// fresh bottom levels just built, their leaves and elements read from their
+/// headers by the pass, at most as many leaves as triangles.
+fn leaf_check_now(state: &State, rec: &ID3D12GraphicsCommandList4, bottoms: &[(u64, u32)]) {
+    let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = check.as_mut() else { return };
+    // SAFETY: a live buffer.
+    let counts_gpu = unsafe { state.counts.0.GetGPUVirtualAddress() };
+    let mut set = false;
+    for &(dest, flags) in bottoms {
+        if flags & 0x20 != 0 {
+            continue;
+        }
+        let Some(gs) = map.remove(&dest) else { continue };
+        let triangles: u64 = gs
+            .iter()
+            .map(|g| u64::from(if g.index_format == 0 { g.vertex_count } else { g.index_count }) / 3)
+            .sum();
+        let most = triangles.min(u64::from(MOST_LEAVES)) as u32;
+        if most == 0 {
+            continue;
+        }
+        if !set {
+            set = true;
+            // SAFETY: an open list; the pass and the counts outlive it.
+            unsafe {
+                rec.SetPipelineState(&state.pass.leaf_check);
+                rec.SetComputeRootUnorderedAccessView(2, counts_gpu);
+                rec.SetComputeRootUnorderedAccessView(3, counts_gpu);
+            }
+        }
+        for (k, g) in gs.iter().enumerate() {
+            let words: [u32; 16] = [
+                dest as u32,
+                (dest >> 32) as u32,
+                most,
+                0xffff_ffff,
+                CHECK_AT + check_class(g) * 512,
+                g.index_format,
+                g.vertex_format,
+                g.vertex_stride as u32,
+                g.index_buffer as u32,
+                (g.index_buffer >> 32) as u32,
+                g.vertex_start as u32,
+                (g.vertex_start >> 32) as u32,
+                g.transform as u32,
+                (g.transform >> 32) as u32,
+                k as u32,
+                g.flags,
+            ];
+            // SAFETY: as above.
+            unsafe {
+                rec.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                rec.Dispatch(most.div_ceil(64), 1, 1);
+            }
+        }
+    }
+}
+
+/// The leaf check's class of a geometry (its counts' place): 0 vertex
+/// format 6 with index format 57, 1 format 6 with 53, 2 format 16 with 53,
+/// 3 the rest.
+fn check_class(g: &RtGeometry) -> u32 {
+    match (g.vertex_format, g.index_format) {
+        (6, 57) => 0,
+        (6, 53) => 1,
+        (16, 53) => 2,
+        _ => 3,
+    }
+}
+
+/// The leaf check's counts, a line a class: leaves of the class checked,
+/// as decoded, with the first and third corners swapped, other; skipped
+/// (the structure's leaves rotated: header dword 15 bits 24-29), paired
+/// (two triangles); per top 3 bits of a packed index header and per
+/// geometry flags, as decoded / swapped / other; the first other leaf.
+fn leaf_check_said(counts: *const u8) {
+    const NAMES: [&str; 4] = ["vertices 6 indices 57", "vertices 6 indices 53", "vertices 16 indices 53", "other formats"];
+    for (class, name) in NAMES.iter().enumerate() {
+        // SAFETY: inside the counts mapping; the card adds to it.
+        let r = |k: usize| unsafe { counts.add(CHECK_AT as usize + class * 512 + k * 4).cast::<u32>().read_volatile() };
+        if r(0) == 0 {
+            continue;
+        }
+        let triple = |at: usize| format!("{}/{}/{}", r(at), r(at + 1), r(at + 2));
+        let headers: Vec<String> = (0..8).map(|k| format!("{k}: {}", triple(64 + k * 3))).collect();
+        let flags: Vec<String> = (0..4).map(|k| format!("{k}: {}", triple(88 + k * 3))).collect();
+        let f = |k: usize| f32::from_bits(r(8 + k));
+        let first = if r(7) > 0 {
+            let w: Vec<String> = (0..12).map(|k| format!("{:.4}", f32::from_bits(r(26 + k)))).collect();
+            format!(
+                "leaf {} dwords 12-15 {:#x} {:#x} {:#x} {:#x}, vertices {} {} {}, scale {:#x}; decoded ({:.4} {:.4} {:.4}) ({:.4} {:.4} {:.4}) ({:.4} {:.4} {:.4});                  leaf corners {}; indices {:#x}{:08x} vertices {:#x}{:08x}; bounds {:.3} {:.3} {:.3} to {:.3} {:.3} {:.3}",
+                r(8), r(9), r(10), r(11), r(12), r(13), r(14), r(15), r(16),
+                f(9), f(10), f(11), f(12), f(13), f(14), f(15), f(16), f(17),
+                w.join(" "),
+                r(39), r(38), r(41), r(40),
+                f32::from_bits(r(42)), f32::from_bits(r(43)), f32::from_bits(r(44)),
+                f32::from_bits(r(45)), f32::from_bits(r(46)), f32::from_bits(r(47)),
+            )
+        } else {
+            "none".to_owned()
+        };
+        tracing::info!(
+            "leaf check (VICTORY_RT_LEAF_CHECK), {name}: {} leaves, {} as decoded, {} first and third corners swapped, {} other; \
+             {} skipped (rotated), {} paired; by packed header bits 29-31 (as decoded/swapped/other) {}; by geometry flags {}; first other: {first}",
+            r(0), r(1), r(2), r(3), r(4), r(5), headers.join(", "), flags.join(", "),
+        );
+    }
 }
 
 /// The title had `list` rehydrate the packed structures `(address, _)`:
@@ -1099,6 +1387,9 @@ fn record(list: crate::object::This, bottoms: &[(u64, u32)], tops: &[(u64, u32, 
             }
             COUNTS[FETCHED].fetch_add(1, Relaxed);
         }
+    }
+    if leaf_check_mode() == 2 && !bottoms.is_empty() {
+        leaf_check_now(state, &rec, bottoms);
     }
     build_ready(state, &device, &rec, frame, hl);
     compact(state, &device, &rec, frame, hl);
@@ -1339,6 +1630,45 @@ fn build_ready(state: &mut State, device: &ID3D12Device5, rec: &ID3D12GraphicsCo
     }
     transition(rec, &state.input.buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     uav_barrier(rec);
+    if leaf_check_mode() == 1 {
+        let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = check.as_mut() {
+            // SAFETY: an open list; the pass and the counts outlive it.
+            unsafe {
+                rec.SetPipelineState(&state.pass.leaf_check);
+                rec.SetComputeRootUnorderedAccessView(2, counts_gpu);
+                rec.SetComputeRootUnorderedAccessView(3, counts_gpu);
+            }
+            for job in jobs.iter().filter(|j| !j.refit) {
+                let Some(gs) = map.remove(&job.dest) else { continue };
+                for (k, g) in gs.iter().enumerate() {
+                    let words: [u32; 16] = [
+                        job.dest as u32,
+                        (job.dest >> 32) as u32,
+                        job.leaves,
+                        job.to_elements,
+                        CHECK_AT + check_class(g) * 512,
+                        g.index_format,
+                        g.vertex_format,
+                        g.vertex_stride as u32,
+                        g.index_buffer as u32,
+                        (g.index_buffer >> 32) as u32,
+                        g.vertex_start as u32,
+                        (g.vertex_start >> 32) as u32,
+                        g.transform as u32,
+                        (g.transform >> 32) as u32,
+                        k as u32,
+                        g.flags,
+                    ];
+                    // SAFETY: as above.
+                    unsafe {
+                        rec.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                        rec.Dispatch(job.leaves.div_ceil(64), 1, 1);
+                    }
+                }
+            }
+        }
+    }
     for job in jobs {
         COUNTS[LEAVES].fetch_add(u64::from(job.leaves), Relaxed);
         if job.refit {
@@ -1709,6 +2039,12 @@ fn say() {
     if now < last + 5_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
+    if leaf_check_on() {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_ref() {
+            leaf_check_said(s.counts.1);
+        }
+    }
     let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
     let (structures, mb, ready, pending, tops, on_card, inst) = {
         let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1974,7 +2310,7 @@ mod tests {
     /// host copies start.
     #[test]
     fn passes_compile() {
-        for entry in [s!("header"), s!("leaves"), s!("instances"), s!("top_live")] {
+        for entry in [s!("header"), s!("leaves"), s!("instances"), s!("top_live"), s!("leaf_check")] {
             if let Err(e) = crate::host::compile(super::SOURCE, entry, s!("cs_5_1")) {
                 panic!("{e}");
             }

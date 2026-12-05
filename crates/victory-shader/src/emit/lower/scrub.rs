@@ -1,7 +1,9 @@
 //! `VICTORY_NAN_SCRUB`: NaN does not reach the host's render targets or image
 //! stores from the translated program.
 //!
-//! Off by default (`0`). `1` scrubs pixel colour outputs and 32-bit
+//! On by default here (`1`; `0` turns it off: 12-05, the lobby's milky
+//! white light, measured/inplace at-nanlobby.jpg against at-baselobby.jpg,
+//! 31.4 against 31.0 fps). `1` scrubs pixel colour outputs and 32-bit
 //! `image_store` values: a value known to be a float (or a known float
 //! pattern) becomes `0.0` where it is a NaN, and for stores an infinity is
 //! kept as written (volumetric and distance sentinels) while a NaN is not.
@@ -21,10 +23,11 @@ use super::*;
 const HALF_MAX_BITS: u32 = 65504.0f32.to_bits();
 
 /// `VICTORY_NAN_SCRUB`'s mode: `0` off, `1` pixel outputs and float image
-/// stores, `2` every 32-bit image store. Takes the value so a test can say it.
+/// stores (also when unset), `2` every 32-bit image store. Takes the value
+/// so a test can say it.
 fn parse_mode(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
-        Some("1") => 1,
+        None | Some("1") => 1,
         Some("2") => 2,
         _ => 0,
     }
@@ -190,8 +193,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mode_is_off_unless_one_or_two() {
-        assert_eq!(parse_mode(None), 0);
+    fn the_mode_is_one_unless_zero_two_or_unknown() {
+        assert_eq!(parse_mode(None), 1);
         assert_eq!(parse_mode(Some("0")), 0);
         assert_eq!(parse_mode(Some("1")), 1);
         assert_eq!(parse_mode(Some(" 2 ")), 2);

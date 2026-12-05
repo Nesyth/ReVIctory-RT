@@ -4,10 +4,10 @@
 //! The console's pixel outputs are held to `[-65024, 65024]`. A value beyond
 //! the largest finite 16-bit float (`65504`) becomes `+Inf` in a 16-bit float
 //! host target, which tonemapping turns into black blobs or glitter, and a
-//! NaN becomes a white spike. With `VICTORY_HDR_CLAMP` set to anything but
-//! `0` (unset: off) every pixel float colour output is held to that range and
-//! its NaN becomes `0.0`. Off by default so translations are unchanged unless
-//! asked for; the fork this comes from has it on by default.
+//! NaN becomes a white spike. Unless `VICTORY_HDR_CLAMP=0` every pixel float
+//! colour output is held to that range and its NaN becomes `0.0`. On by
+//! default here, as in the fork this comes from (12-05: with
+//! `VICTORY_NAN_SCRUB` it takes the lobby's milky white light away).
 //!
 //! Ported from MiniVI's `crates/victory-shader/src/emit/hdr.rs`.
 
@@ -16,11 +16,11 @@ use super::*;
 /// The console's largest pixel output magnitude.
 const HDR_MAX: f32 = 65024.0;
 
-/// Whether pixel float colour outputs are clamped (`VICTORY_HDR_CLAMP`; off
-/// unless set to anything but `0`).
+/// Whether pixel float colour outputs are clamped (`VICTORY_HDR_CLAMP`; on
+/// unless set to `0`).
 pub fn hdr_clamp_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
 }
 
 impl Lower<'_> {

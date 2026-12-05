@@ -242,6 +242,11 @@ if ($RayTracing) {
     $settings.VICTORY_BVH_GEOMETRY = '1'; $settings.VICTORY_SLOT_COPY_LATE = '1'; $settings.VICTORY_BVH_BARRIER = '1'
     # Native RT: the host's own structures and the trace programs' walks on DXR ray queries.
     $settings.VICTORY_RT_MIRROR = '1'; $settings.VICTORY_RT_NATIVE = '1'
+    # Hardware RT (2026-12-05): the console builder's builds answered with DXR structures (the builder itself off),
+    # the traversal loops lifted to ray queries. At the parking spot and in flight the same fps as without it, the
+    # same picture, 1.6-1.8 GB less of the card's memory and less RAM; in play fewer visual faults. -More
+    # @{ VICTORY_HW_RT = '0' } goes back to the console builder (its first run translates the programs again).
+    $settings.VICTORY_HW_RT = '1'
     # Legacy products in data mode, 512 lists in the air. Not VICTORY_CARD_STEPS_IN_PLACE: two sessions with it
     # and VICTORY_WC_CARD ended in a driver reset (2026-12-03); at the parking spot (2026-12-04, after the
     # upstream merge) 33.5 fps without them against 34.0-34.7 with them.

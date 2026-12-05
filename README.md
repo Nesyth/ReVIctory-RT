@@ -467,7 +467,18 @@ rebuilt and traversed in the layer ([docs/fork-ray-tracing.md](docs/fork-ray-tra
 
 - The console builder's structure fixes from Whiplash-AMD are on with it
   (`VICTORY_BVH_GEOMETRY`, `VICTORY_SLOT_COPY_LATE`, `VICTORY_BVH_BARRIER`).
-- `VICTORY_RT_MIRROR=1` with `VICTORY_RT_NATIVE=1` (experimental) builds the host's own
+- **Hardware ray tracing, on by default** (`VICTORY_HW_RT=1`, set by `play.ps1` and the
+  launcher): the console builder's builds are answered with DXR structures of the card's
+  own (the builder itself is off), and the trace programs' traversal loops are lifted to
+  ray queries. Measured on an RX 7900 XTX: the same frame rate as the console builder,
+  the same picture, 1.6-1.8 GB less of the card's memory and less RAM; in play fewer
+  visual faults. The structures' budget is a tenth of the card's memory, at most 1.5 GB
+  (4 GB on cards with 28 GB or more; `VICTORY_HW_RT_BLAS_BUDGET_MB` sets it); past it the
+  least recently used are let go and built again when named. Its translations differ, so
+  the first run with it, and the first after `-More @{ VICTORY_HW_RT = '0' }` (back to the
+  console builder), translates the programs again. `VICTORY_HW_RT_BUILT_GATE=1` (a test
+  switch) binds a top level only once a list that built it has run.
+- `VICTORY_RT_MIRROR=1` with `VICTORY_RT_NATIVE=1` (on in `play.ps1`) builds the host's own
   DXR structures from the console's and runs the trace programs' walks on hardware ray
   queries. Its translations differ, so the first run with it translates again.
 

@@ -2106,12 +2106,14 @@ pub(crate) fn title_texture_bytes(this: This) -> u64 {
 /// Off unless `VICTORY_DIRECT_ALIAS=1` (this fork, 2026-12-04): on the RX 7900 XTX the
 /// driver says it supports the cast, and with it the city was black but for the lights'
 /// flares (parking spot, merged build 44156ee); with it off the picture is right.
+/// `VICTORY_DIRECT_ALIAS=2`: the same, the castable textures also made for simultaneous
+/// access ([`direct_alias_simultaneous`]).
 #[cfg(windows)]
 fn relaxed_format_casting() -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var_os("VICTORY_DIRECT_ALIAS").is_none_or(|v| v != "1") {
+        if std::env::var("VICTORY_DIRECT_ALIAS").ok().is_none_or(|v| v != "1" && v != "2") {
             return false;
         }
         let Some(host) = crate::host::host() else {
@@ -2135,6 +2137,17 @@ fn relaxed_format_casting() -> bool {
         );
         supported
     })
+}
+
+/// Whether the castable `R32_UINT` textures are made with
+/// `D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS` (`VICTORY_DIRECT_ALIAS=2`). A guess
+/// at the black city of `=1`: the card's colour compression kept for a texture written
+/// as `R32_UINT` and read as `R9G9B9E5_SHAREDEXP`; simultaneous access textures are made
+/// without it on AMD's driver.
+#[cfg(windows)]
+fn direct_alias_simultaneous() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DIRECT_ALIAS").is_ok_and(|v| v.trim() == "2"))
 }
 
 /// If `this` is a placed `R9G9B9E5_SHAREDEXP` view aliasing a written
@@ -4079,7 +4092,11 @@ fn host_texture_as(
                 Format: base_desc.Format,
                 SampleDesc: base_desc.SampleDesc,
                 Layout: base_desc.Layout,
-                Flags: base_desc.Flags,
+                Flags: if direct_alias_simultaneous() {
+                    base_desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                } else {
+                    base_desc.Flags
+                },
                 SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
             };
             const CASTABLE_TYPED: [DXGI_FORMAT; 2] = [DXGI_FORMAT(42), DXGI_FORMAT(67)];

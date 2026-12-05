@@ -335,6 +335,11 @@ if ($GpuOpt) {
     $settings.VICTORY_SHADER_OPT = '255'; $settings.VICTORY_FAST_MATH = '1'
     $settings.VICTORY_NATIVE_FP16 = '1'; $settings.VICTORY_MESH_SPLIT = '0'
     $settings.VICTORY_JOIN_BORROW = '1'
+    # Views the title reads as R9G9B9E5 of textures it writes as R32_UINT: cast on the texture itself (castable
+    # formats, made for simultaneous access, so without the card's colour compression: with it, =1, the city was
+    # black on 2026-12-04) instead of 68 copies a frame through a buffer; at the parking spot ~19.4 ms against
+    # ~20.4 at equal draws over three runs, the same picture (2026-12-05).
+    $settings.VICTORY_DIRECT_ALIAS = '2'
     $settings.VICTORY_RECOMP = '2'
     if (-not $RayTracing) { $settings.VICTORY_RT_PRESET = 'nort' }
 }

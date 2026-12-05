@@ -77,6 +77,8 @@ const GPU_OPT: Set = &[
     ("VICTORY_MESH_SPLIT", "0"),
     ("VICTORY_JOIN_BORROW", "1"),
     ("VICTORY_RECOMP", "2"),
+    // Views read as R9G9B9E5 of textures written as R32_UINT, cast without a copy (play.ps1).
+    ("VICTORY_DIRECT_ALIAS", "2"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
 /// NVIDIA compatibility overrides (`VICTORY_NVIDIA=1`, auto-enabled on NVIDIA

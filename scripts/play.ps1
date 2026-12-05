@@ -246,10 +246,10 @@ if ($RayTracing) {
     # and VICTORY_WC_CARD ended in a driver reset (2026-12-03); at the parking spot (2026-12-04, after the
     # upstream merge) 33.5 fps without them against 34.0-34.7 with them.
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_LATE_WAIT_LISTS = '512'
-    # The title's write-combined heap in the card's memory at the title's address (resizable BAR; it falls back
-    # to the copies without it): on the merged build 12 + 29 minutes of the route without a driver reset or the
-    # tree flicker, ~3 GB less commit, fewer seconds under 20 fps (2026-12-05).
-    $settings.VICTORY_WC_CARD = '1'
+    # Not VICTORY_WC_CARD (the title's write-combined heap in the card's memory at the title's address): on the
+    # merged build it gave ~3 GB less commit and fewer seconds under 20 fps on the route, but the whole sky
+    # flickered brighter and darker while the camera turned (2026-12-05, three boots at the parking spot: with it
+    # twice flickering, without it steady), as under DXR on 2026-12-04.
     # Not VICTORY_INPLACE=2 / VICTORY_POOL_COMMIT=1 (2026-12-04, merged build): the PC's free memory fell from
     # ~15 GB to 0.4-1.7 GB within seconds in the world (heaps opened on title memory lock its pages), 19.6 fps.
 }
